@@ -1693,11 +1693,12 @@ fn merges_body(program: &Program, mode: MergeMode, function: &Function) -> bool 
 }
 
 fn flow_fns(flow: &FlowConstraint) -> impl Iterator<Item = FnId> + '_ {
+    use trace_ir::CallReturnBinding;
     let args = match flow {
         FlowConstraint::BindCallable { args, .. } => args.as_slice(),
         _ => &[][..],
     };
-    let callee = match flow {
+    let (one, declarations) = match flow {
         FlowConstraint::AddrOfFn { callee, .. }
         | FlowConstraint::ArrayFnMember { callee, .. }
         | FlowConstraint::CallReturnResolved { callee, .. }
@@ -1705,14 +1706,22 @@ fn flow_fns(flow: &FlowConstraint) -> impl Iterator<Item = FnId> + '_ {
         | FlowConstraint::BindCallable {
             target: trace_ir::BindTarget::Function(callee),
             ..
-        } => Some(*callee),
-        // A call follows the function it is written in: dropped with it in
-        // `valid_flow`, replayed with it in `MergeMode::SymbolsOnly`.
-        FlowConstraint::CallReturn { caller, .. } => *caller,
-        _ => None,
+        } => (Some(*callee), &[][..]),
+        // A call follows the function it is written in.
+        FlowConstraint::CallReturn {
+            caller, binding, ..
+        } => (
+            *caller,
+            match binding.as_deref() {
+                Some(CallReturnBinding::InitializerDeclarations(declarations)) => {
+                    declarations.as_slice()
+                }
+                _ => &[],
+            },
+        ),
+        _ => (None, &[][..]),
     };
-    callee
-        .into_iter()
+    one.into_iter().chain(declarations.iter().copied())
         .chain(args.iter().copied().filter_map(|arg| match arg {
             trace_ir::BoundArg::Function(function) => Some(function),
             _ => None,
@@ -2040,20 +2049,32 @@ fn remap_flow(
             dst,
             callee_name,
             caller,
-            occurrence,
-        } => FlowConstraint::CallReturn {
-            dst: rv(*dst),
-            callee_name: callee_name.clone(),
-            caller: caller.map(rf),
-            occurrence: occurrence.as_deref().map(|&occurrence| {
-                let mut occurrence = occurrence;
-                occurrence.span.file = map_file(occurrence.span.file);
-                if let Some(span) = &mut occurrence.expansion_span {
-                    span.file = map_file(span.file);
-                }
-                Box::new(occurrence)
-            }),
-        },
+            binding,
+        } => {
+            use trace_ir::CallReturnBinding;
+            FlowConstraint::CallReturn {
+                dst: rv(*dst),
+                callee_name: callee_name.clone(),
+                caller: caller.map(rf),
+                binding: binding.as_deref().map(|binding| {
+                    Box::new(match binding {
+                        CallReturnBinding::Occurrence(occurrence) => {
+                            let mut occurrence = *occurrence;
+                            occurrence.span.file = map_file(occurrence.span.file);
+                            if let Some(span) = &mut occurrence.expansion_span {
+                                span.file = map_file(span.file);
+                            }
+                            CallReturnBinding::Occurrence(occurrence)
+                        }
+                        CallReturnBinding::InitializerDeclarations(declarations) => {
+                            CallReturnBinding::InitializerDeclarations(
+                                declarations.iter().copied().map(rf).collect(),
+                            )
+                        }
+                    })
+                }),
+            }
+        }
         FlowConstraint::CallReturnResolved { dst, callee } => FlowConstraint::CallReturnResolved {
             dst: rv(*dst),
             callee: rf(*callee),
