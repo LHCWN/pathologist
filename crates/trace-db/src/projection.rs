@@ -702,9 +702,9 @@ DROP TABLE projected_call_provenance;
 UPDATE variables_data SET kind='local' WHERE kind='param' AND fn_id IN (SELECT lambda_fn_id FROM lambda_owners);
 UPDATE variables_data SET fn_id=(SELECT owner_fn_id FROM lambda_owners WHERE lambda_fn_id=fn_id)
 WHERE fn_id IN (SELECT lambda_fn_id FROM lambda_owners);
--- A function location is a callable value, not an ownership fact. Preserve
+-- A function or bound location represents a callable value. Preserve
 -- its node and flow without claiming that it points to the lexical parent.
--- Scope the relabeling and unlinking to actual fn: location nodes; other nodes
+-- Scope the relabeling and unlinking to callable location nodes. Other nodes
 -- in the lambda (variables, call_target nodes) are remapped to the owner.
 INSERT INTO strings(id, text)
 SELECT (SELECT coalesce(max(id), 0) + 1 FROM strings), '{ANONYMOUS_CALLABLE}'
@@ -713,17 +713,17 @@ WHERE NOT EXISTS (SELECT 1 FROM strings WHERE text = '{ANONYMOUS_CALLABLE}')
     SELECT 1 FROM flow_nodes_data n
     WHERE n.fn_id IN (SELECT lambda_fn_id FROM lambda_owners)
       AND n.kind_id = (SELECT id FROM strings WHERE text = 'loc')
-      AND n.label_id IN (SELECT id FROM strings WHERE text LIKE 'fn:%')
+      AND n.label_id IN (SELECT id FROM strings WHERE text LIKE 'fn:%' OR text LIKE 'bind:%')
 );
 UPDATE flow_nodes_data
 SET label_id = (SELECT max(id) FROM strings WHERE text = '{ANONYMOUS_CALLABLE}'),
     fn_id = NULL
 WHERE fn_id IN (SELECT lambda_fn_id FROM lambda_owners)
   AND kind_id = (SELECT id FROM strings WHERE text = 'loc')
-  AND label_id IN (SELECT id FROM strings WHERE text LIKE 'fn:%');
+  AND label_id IN (SELECT id FROM strings WHERE text LIKE 'fn:%' OR text LIKE 'bind:%');
 -- Only a name ending at the generated segment is the lambda itself.
 UPDATE locations SET desc = '{ANONYMOUS_CALLABLE}'
-WHERE kind = 'Function' AND desc GLOB '{LAMBDA_NAME}'
+WHERE kind IN ('Function', 'Bound') AND desc GLOB '{LAMBDA_NAME}'
   AND rtrim(desc, '0123456789:') GLOB '*::$lambda';
 
 UPDATE flow_nodes_data

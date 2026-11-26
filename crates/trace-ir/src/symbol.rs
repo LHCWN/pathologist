@@ -3812,6 +3812,17 @@ impl SymbolTable {
                 .is_some_and(|&p| self.variable_by_id(p).map(|v| v.name.as_str()) == Some("this"))
     }
 
+    /// An in-class prototype can omit parameters in the symbol table even
+    /// when its definition has an implicit receiver.
+    pub fn is_member_function(&self, fid: FnId) -> bool {
+        let f = self.function(fid);
+        if f.params.is_empty() {
+            f.is_cpp && f.declared_in_class
+        } else {
+            self.has_this_param(fid)
+        }
+    }
+
     pub fn variable_by_id(&self, id: VarId) -> Option<&Variable> {
         self.variables.get(id.0 as usize).filter(|v| v.id == id)
     }
