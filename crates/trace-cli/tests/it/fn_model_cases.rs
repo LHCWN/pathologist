@@ -2069,6 +2069,99 @@ template<> Tag* Alloc::malloc<>(int value) { return &specialized; }
     assert!(result.points_to[&pag.var_node[&dst]].contains(&expected));
 }
 
+#[test]
+fn allocator_specialization_owner_type_alias_selects_the_explicit_specialization() {
+    let dir = scratch(&[(
+        "owner.cpp",
+        r#"
+struct Tag {};
+Tag primary, specialized;
+template<class T> struct Alloc;
+template<> struct Alloc<int> {
+    template<class... P>
+    static Tag* malloc(P... args, int value) { return &primary; }
+};
+using Key = int;
+template<> Tag* Alloc<Key>::malloc(int value) { return &specialized; }
+Tag* result = Alloc<int>::malloc<>(7);
+"#,
+    )]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let (pag, result) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    let dst = only_variable(&program, "result");
+    let expected = pag.var_location[&only_variable(&program, "specialized")];
+    assert_eq!(result.points_to[&pag.var_node[&dst]].len(), 1);
+    assert!(result.points_to[&pag.var_node[&dst]].contains(&expected));
+}
+
+#[test]
+fn allocator_specialization_alias_owner_keeps_cv_distinct() {
+    let dir = scratch(&[(
+        "owner.cpp",
+        r#"
+struct Tag {};
+Tag primary, const_specialized;
+template<class T> struct Alloc;
+template<> struct Alloc<const int> {
+    template<class... P>
+    static Tag* malloc(P... args, int value) { return &primary; }
+};
+using ConstKey = const int;
+template<> Tag* Alloc<ConstKey>::malloc(int value) { return &const_specialized; }
+Tag* result = Alloc<const int>::malloc<>(7);
+"#,
+    )]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let (pag, result) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    let dst = only_variable(&program, "result");
+    let expected = pag.var_location[&only_variable(&program, "const_specialized")];
+    assert_eq!(result.points_to[&pag.var_node[&dst]].len(), 1);
+    assert!(result.points_to[&pag.var_node[&dst]].contains(&expected));
+}
+
+#[test]
+fn allocator_specialization_owner_recorded_through_a_type_alias() {
+    let dir = scratch(&[(
+        "owner.cpp",
+        r#"
+struct Tag {};
+Tag primary, specialized;
+template<class T> struct Alloc;
+using Key = int;
+template<> struct Alloc<Key> {
+    template<class... P>
+    static Tag* malloc(P... args, int value) { return &primary; }
+};
+template<> Tag* Alloc<int>::malloc(int value) { return &specialized; }
+Tag* result = Alloc<int>::malloc<>(7);
+"#,
+    )]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let (pag, result) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    let dst = only_variable(&program, "result");
+    let expected = pag.var_location[&only_variable(&program, "specialized")];
+    assert_eq!(result.points_to[&pag.var_node[&dst]].len(), 1);
+    assert!(result.points_to[&pag.var_node[&dst]].contains(&expected));
+}
+
 fn assert_allocator_return_candidates(root: &std::path::Path, tags: &[&str]) {
     let program = build_program(root, &default_opts(root)).unwrap();
     let (pag, result) = analyze_with_options(

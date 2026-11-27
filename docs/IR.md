@@ -178,7 +178,12 @@ explicit template argument types or integral literal values rule out a
 specialization before arity ranking, including for static member templates.
 An in-class declaration of a member specialization can select its definition
 in another translation unit. When recognizing an out-of-class specialization,
-an explicitly specialized owner does not consume a template prefix.
+an explicitly specialized owner does not consume a template prefix. That owner
+comparison resolves a whole template argument spelled through a type alias on
+either side: `using Key = int;` makes a `template<> struct Alloc<Key>` and an
+out-of-class `Alloc<Key>` the same recorded owner as `Alloc<int>`, while a
+spelling the substitution leaves alone, such as `Alloc<const int>`, stays a
+distinct key.
 Integral literals also retain their
 deduced type for `auto` template parameters. Each uncertain specialization
 is ranked independently alongside the ordinary candidates. A separate pass
