@@ -5960,7 +5960,7 @@ fn lower_struct_specifier(
         } else {
             reg_name.clone()
         };
-        if let Some(owner) = explicit_class_specialization_key(&head, spelling) {
+        for owner in explicit_class_specialization_keys(program, ctx, &head, spelling) {
             program.types.note_explicit_class_specialization(owner);
         }
     }
@@ -27375,8 +27375,9 @@ fn allocator_template_metadata(
                     ctx,
                     &normalize_qualified(type_name_before_template(spelling)),
                 );
-                explicit_class_specialization_key(&head, spelling)
-                    .is_none_or(|owner| !program.types.has_explicit_class_specialization(&owner))
+                !explicit_class_specialization_keys(program, ctx, &head, spelling)
+                    .into_iter()
+                    .any(|owner| program.types.has_explicit_class_specialization(&owner))
             })
             .count();
         // A template prefix for each owner can specialize an ordinary
@@ -27425,11 +27426,125 @@ fn allocator_template_metadata(
     }))
 }
 
-/// Preserve the exact arguments. The general template spelling used for
-/// receiver substitution drops qualifiers that can distinguish owners here.
-fn explicit_class_specialization_key(head: &str, spelling: &str) -> Option<String> {
-    let arguments = &spelling[spelling.find('<')?..];
-    Some(format!("{head}{}", normalize_spacing(arguments)))
+/// The keys an explicitly specialized class owner is recorded and looked
+/// up under: the literal template arguments of its spelling, and those
+/// arguments with a whole type alias resolved to the type it stands for.
+/// `using Key = int;` lets a member definition spell the owner
+/// `Alloc<Key>` where `template<> struct Alloc<int>` declared it, and
+/// the reverse. The exact argument spelling is preserved otherwise: the
+/// general template spelling used for receiver substitution drops
+/// qualifiers that can distinguish owners here, so `Alloc<const int>`
+/// and `Alloc<int>` stay distinct keys.
+fn explicit_class_specialization_keys(
+    program: &Program,
+    ctx: &LowerContext,
+    head: &str,
+    spelling: &str,
+) -> Vec<String> {
+    let Some(open) = spelling.find('<') else {
+        return Vec::new();
+    };
+    let literal = format!("{head}{}", normalize_spacing(&spelling[open..]));
+    let Some((arguments, tail)) = first_angle_group(&spelling[open..]) else {
+        return vec![literal];
+    };
+    let mut resolved = String::new();
+    let mut aliased = false;
+    for (index, argument) in split_template_arguments(arguments).into_iter().enumerate() {
+        if index > 0 {
+            resolved.push(',');
+        }
+        if let Some(spelling) = aliased_template_argument(program, ctx, argument) {
+            aliased = true;
+            resolved.push_str(&spelling);
+        } else {
+            resolved.push_str(argument.trim());
+        }
+    }
+    if !aliased {
+        return vec![literal];
+    }
+    vec![
+        literal,
+        format!("{head}{}", normalize_spacing(&format!("<{resolved}>{tail}"))),
+    ]
+}
+
+/// The type a whole template argument spells when it names a type
+/// alias: `Key` with `using Key = int;` is `int`, with any qualifiers
+/// the use site adds kept in front of it. An alias with no recorded
+/// spelling (a class), or any other argument — a template-id, a
+/// pointer, an integral — does not resolve, so owners those spellings
+/// distinguish stay distinct.
+fn aliased_template_argument(
+    program: &Program,
+    ctx: &LowerContext,
+    argument: &str,
+) -> Option<String> {
+    let trimmed = argument.trim();
+    let mut qualifiers = String::new();
+    let mut rest = trimmed;
+    while let Some(tail) = ["const ", "volatile "]
+        .iter()
+        .find_map(|qualifier| rest.strip_prefix(qualifier))
+    {
+        qualifiers.push_str(&rest[..rest.len() - tail.len()]);
+        rest = tail.trim_start();
+    }
+    if rest.is_empty() || !rest.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') {
+        return None;
+    }
+    let name = normalize_qualified(rest);
+    let spelling = find_alias_in_scope(program, ctx, &name, |candidate, _| {
+        program.types.resolve_alias(candidate)?;
+        program
+            .types
+            .alias_type_spelling(candidate)
+            .filter(|spelling| !spelling.is_empty())
+            .map(|spelling| spelling.to_string())
+    })?;
+    Some(format!("{qualifiers}{spelling}"))
+}
+
+/// The first balanced `<...>` group of a template spelling: its
+/// arguments, and the text from its closing `>` on, so
+/// `Outer<int>::Inner` keeps `>::Inner` untouched.
+fn first_angle_group(spelling: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (index, ch) in spelling.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&spelling[1..index], &spelling[index + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The comma-separated arguments of a template argument list, split at
+/// its own nesting level only.
+fn split_template_arguments(arguments: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in arguments.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&arguments[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&arguments[start..]);
+    parts
 }
 
 fn integral_literal_type(text: &str, value: i128) -> Option<trace_ir::IntegralLiteralType> {
