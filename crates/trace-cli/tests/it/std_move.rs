@@ -1850,3 +1850,198 @@ template<class T> void run(B<T>&& x, D<T>& d) {
         .collect();
     assert_eq!(targets, [("B::f", Some(true))]);
 }
+
+#[test]
+fn adjusted_array_parameters_have_lvalue_elements() {
+    let (p, a) = analyze(
+        r#"
+struct S {
+    S(const S&) {}
+    S(S&&) {}
+    void call() & {}
+    void call() && {}
+};
+void one(S items[2]) {
+    auto&& r = std::move(items)[0];
+    std::forward<decltype(r)>(r).call();
+    S copy = std::move(items)[0];
+}
+void two(S items[2][3]) {
+    auto&& r = std::move(items)[0][0];
+    std::forward<decltype(r)>(r).call();
+    S copy = std::move(items)[0][0];
+}
+"#,
+    );
+    for caller in ["one", "two"] {
+        assert_reference_target(&p, &a, caller, "S::S", false);
+        assert_eq!(
+            method_qualifiers(&p, &a, caller, "S::call"),
+            [(false, Some(false))]
+        );
+    }
+}
+
+fn method_qualifiers(
+    program: &Program,
+    analysis: &AnalysisResult,
+    caller: &str,
+    name: &str,
+) -> Vec<(bool, Option<bool>)> {
+    let mut qualifiers: Vec<_> = analysis
+        .call_edges
+        .iter()
+        .filter_map(|edge| {
+            let f = program.symbols.function_by_id(edge.callee)?;
+            (program.symbols.function(edge.caller).name == caller && f.name == name)
+                .then_some((f.is_const_member, f.ref_qualifier))
+        })
+        .collect();
+    qualifiers.sort_unstable();
+    qualifiers.dedup();
+    qualifiers
+}
+
+#[test]
+fn projected_unknown_glvalues_retain_both_constructors() {
+    let (p, a) = analyze(
+        r#"
+struct S { S(const S&) {} S(S&&) {} };
+struct H { S s; };
+template<class T> void array(S (&items)[2]) { S copy = std::forward<T>(items)[0]; }
+template<class T> void choice(S (&items)[2], S& other, bool c) {
+    S copy = c ? std::forward<T>(items)[0] : other;
+}
+template<class T> void member(H& h) { S copy = std::forward<T>(h).s; }
+"#,
+    );
+    for caller in ["array", "choice", "member"] {
+        let categories: std::collections::BTreeSet<_> = a
+            .call_edges
+            .iter()
+            .filter_map(|edge| {
+                let f = p.symbols.function_by_id(edge.callee)?;
+                (p.symbols.function(edge.caller).name == caller && f.name == "S::S")
+                    .then(|| f.parameter_references.first()?.map(|r| r.rvalue))
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(categories, [false, true].into(), "{caller}");
+    }
+}
+
+#[test]
+fn dependent_member_references_and_forwarding_constness_stay_conservative() {
+    let (p, a) = analyze(
+        r#"
+struct S {
+    void call() & {}
+    void call() && {}
+    void call() const & {}
+    void call() const && {}
+};
+template<class T> struct Traits;
+template<class T> struct Box { using type = S&; };
+template<class T> void traits(typename Traits<T>::type&& x, S& s) {
+    std::forward<decltype(x)>(s).call();
+}
+template<class T> void box(typename Box<T>::type&& x, S& s) {
+    std::forward<decltype(x)>(s).call();
+}
+template<class T> void named(T&& x, const S& s) {
+    std::forward<decltype(x)>(s).call();
+}
+void abbreviated(auto&& x, const S& s) {
+    std::forward<decltype(x)>(s).call();
+}
+"#,
+    );
+    for caller in ["traits", "box"] {
+        assert!(
+            method_qualifiers(&p, &a, caller, "S::call").contains(&(false, Some(false))),
+            "{caller}"
+        );
+    }
+    for caller in ["named", "abbreviated"] {
+        let qualifiers = method_qualifiers(&p, &a, caller, "S::call");
+        assert!(
+            qualifiers.contains(&(true, Some(false))),
+            "{caller}: {qualifiers:?}"
+        );
+        assert!(
+            qualifiers.contains(&(true, Some(true))),
+            "{caller}: {qualifiers:?}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_subobject_assignment_layouts_keep_copy_fallback() {
+    let (p, a) = analyze(
+        r#"
+struct NoMove { NoMove& operator=(NoMove&&) = delete; };
+template<class T> struct Box { T value; };
+struct A {
+    Box<NoMove> b;
+    A& operator=(const A&) { return *this; }
+    A& operator=(A&&) = default;
+};
+struct B {
+    union { int x; NoMove m; };
+    B& operator=(const B&) { return *this; }
+    B& operator=(B&&) = default;
+};
+void wrapped(A& a, A& b) { a = std::move(b); }
+void anonymous(B& a, B& b) { a = std::move(b); }
+"#,
+    );
+    assert_reference_target(&p, &a, "wrapped", "A::operator=", false);
+    assert_reference_target(&p, &a, "anonymous", "B::operator=", false);
+}
+
+#[test]
+fn member_decltype_and_address_of_keep_chained_result_types() {
+    let (p, a) = analyze(
+        r#"
+struct L { void left() {} };
+struct R { void right() {} };
+struct M {
+    L pick() & { return {}; }
+    R pick() && { return {}; }
+    L pick() const && { return {}; }
+};
+struct H { M value; M& ref; const M fixed; };
+void value(H& h) { std::forward<decltype(h.value)>(h.value).pick().right(); }
+void reference(H& h) { std::forward<decltype(h.ref)>(h.ref).pick().left(); }
+void constant(H& h) { std::forward<decltype(h.fixed)>(h.fixed).pick().left(); }
+L pick(int*&) { return {}; }
+R pick(int*&&) { return {}; }
+void pointer(int& n) {
+    auto&& r = &n;
+    pick(std::forward<decltype(r)>(r)).right();
+}
+"#,
+    );
+    for (caller, expected, rejected) in [
+        ("value", "R::right", "L::left"),
+        ("reference", "L::left", "R::right"),
+        ("constant", "L::left", "R::right"),
+        ("pointer", "R::right", "L::left"),
+    ] {
+        assert_edge(&p, &a, caller, expected);
+        assert!(!has_any_edge(&p, &a, caller, rejected));
+    }
+    assert_eq!(
+        method_qualifiers(&p, &a, "value", "M::pick"),
+        [(false, Some(true))]
+    );
+    assert_eq!(
+        method_qualifiers(&p, &a, "reference", "M::pick"),
+        [(false, Some(false))]
+    );
+    assert_eq!(
+        method_qualifiers(&p, &a, "constant", "M::pick"),
+        [(true, Some(true))]
+    );
+    assert_reference_target(&p, &a, "pointer", "pick", true);
+}

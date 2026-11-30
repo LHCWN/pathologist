@@ -701,6 +701,8 @@ C++-aware only where it must be — everything else reuses the C machinery.
   A defaulted move assignment may also be implicitly deleted. When subobject
   assignment viability is uncertain, assignment lowering retains a viable
   user-provided copy overload as a possible fallback.
+  Layouts with dependent fields and anonymous union members can require
+  this fallback.
   A member that is an array of a class, nested arrays
   included, constructs its elements: an empty list (`m_arr{}`) records the
   element's default constructor, and a non-empty list initializes the
@@ -866,9 +868,13 @@ C++-aware only where it must be — everything else reuses the C machinery.
   `decltype`, yields an lvalue. A local `auto&&` collapses according to its
   initializer's category, so `decltype(r)` names an lvalue reference when
   `r` was initialized from an lvalue. Built-in array subscripts inherit the
-  array operand's category. Pointer subscripts yield lvalues.
+  array operand's category. Pointer subscripts, including subscripts of
+  adjusted array parameters, yield lvalues. Built-in address-of expressions
+  yield prvalues.
   A resolved `decltype` supplies the referent
   type and qualification, including applicable explicit qualifiers.
+  Unparenthesized member access uses the member's declared type, including
+  its reference category and qualifiers.
   `std::move` and forwarding through a known
   value or rvalue reference type yield rvalues. Dependent and unresolved
   forward types retain both possible categories, including `decltype` of
@@ -876,7 +882,8 @@ C++-aware only where it must be — everything else reuses the C machinery.
   dependent class specialization, such as `B<T>&&`, keeps its declared
   class and rvalue category. Copy initialization
   retains possible constructor edges through comma and conditional glvalues
-  with an unresolved forwarding category. Known receiver categories
+  with an unresolved forwarding category, including array and member
+  projections. Known receiver categories
   narrow ref-qualified members for call edges and return flow. Known
   arguments can rank edges when another argument is unknown, while static
   result inference still requires agreement among the viable overloads. Unknown

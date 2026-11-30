@@ -649,7 +649,6 @@ impl FnModel {
 #[derive(Debug, Default)]
 pub(crate) struct AllocationTargets {
     sites: FxHashMap<(FnId, VarId, Option<CallOccurrence>), Vec<FnId>>,
-    model_names: FxHashSet<String>,
 }
 
 impl AllocationTargets {
@@ -681,7 +680,7 @@ impl AllocationTargets {
         };
         // Ordinary lookup can name a different namespace than the target
         // selected by ADL. Its leaf identifies the allocation candidate index.
-        let name = if self.has_allocator_leaf(name) {
+        let name = if trace_ir::is_allocator_name(name) {
             if let Some(selected) =
                 caller.and_then(|caller| self.sites.get(&(caller, dst, occurrence)))
             {
@@ -692,11 +691,6 @@ impl AllocationTargets {
             name
         };
         Cow::Owned(program.symbols.call_return_candidates(caller, dst, name))
-    }
-
-    fn has_allocator_leaf(&self, name: &str) -> bool {
-        self.model_names
-            .contains(name.rsplit("::").next().unwrap_or(name))
     }
 }
 
@@ -792,19 +786,7 @@ impl<'m> ModelLookup<'m> {
     }
 
     fn collect_allocation_targets(&self) -> AllocationTargets {
-        let mut targets = AllocationTargets {
-            model_names: self
-                .models
-                .c_api_models
-                .iter()
-                .filter(|name| self.is_builtin_allocator(name))
-                .cloned()
-                .collect(),
-            ..AllocationTargets::default()
-        };
-        if targets.model_names.is_empty() {
-            return targets;
-        }
+        let mut targets = AllocationTargets::default();
         for site in &self.program.symbols.call_sites {
             let Some(dst) = site
                 .return_dst
@@ -821,7 +803,7 @@ impl<'m> ModelLookup<'m> {
                 .map_or(spelling, |(name, _)| name);
             // ADL can select a namespace's own overload even when the
             // return fact names the global allocator from ordinary lookup.
-            if !targets.has_allocator_leaf(name) {
+            if !trace_ir::is_allocator_name(name) {
                 continue;
             }
             let occurrence = (self.program.symbols.variable(dst).temp

@@ -703,6 +703,7 @@ pub struct FieldQualification {
     pub cv: CvQualification,
     pub is_mutable: bool,
     pub is_reference: bool,
+    pub is_rvalue_reference: bool,
 }
 
 type ContainerMembers = BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>;
@@ -756,6 +757,7 @@ pub struct TypeTable {
     defined_structs: FxHashSet<std::sync::Arc<str>>,
     /// Exact spellings of explicitly specialized C++ class owners.
     explicit_class_specializations: FxHashSet<Arc<str>>,
+    incomplete_assignment_layouts: FxHashSet<Arc<str>>,
     /// Class names lowering guessed for a type it could not resolve
     /// ([`note_guessed_class`](Self::note_guessed_class)): while no unit
     /// declares such a name, a descriptor of it registers no tag.
@@ -854,6 +856,7 @@ impl TypeTable {
             declared_structs: FxHashSet::default(),
             defined_structs: FxHashSet::default(),
             explicit_class_specializations: FxHashSet::default(),
+            incomplete_assignment_layouts: FxHashSet::default(),
             guessed_tags: FxHashSet::default(),
             untagged: FxHashMap::default(),
             descriptors: descriptor_pool(),
@@ -1981,6 +1984,14 @@ impl TypeTable {
         self.explicit_class_specializations.contains(owner)
     }
 
+    pub fn note_incomplete_assignment_layout(&mut self, name: &str) {
+        self.incomplete_assignment_layouts.insert(name.into());
+    }
+
+    pub fn has_incomplete_assignment_layout(&self, name: &str) -> bool {
+        self.incomplete_assignment_layouts.contains(name)
+    }
+
     pub fn merge_struct_declarations(&mut self, other: &Self) {
         self.constructor_epoch += 1;
         for name in &other.declared_structs {
@@ -1993,6 +2004,10 @@ impl TypeTable {
         extend_missing(
             &mut self.explicit_class_specializations,
             &other.explicit_class_specializations,
+        );
+        extend_missing(
+            &mut self.incomplete_assignment_layouts,
+            &other.incomplete_assignment_layouts,
         );
         extend_missing(&mut self.guessed_tags, &other.guessed_tags);
         for (specialization, element) in &other.template_element_types {

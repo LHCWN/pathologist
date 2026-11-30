@@ -66,7 +66,8 @@ from the call site or from the declarations retained for a file-scope
 initializer. This includes a C allocator found by ADL when ordinary lookup
 found a declaration in another namespace. Each call's own targets determine
 whether it has a real return flow or uses the summary, even when several calls
-assign to the same variable. Undeclared
+assign to the same variable. Target selection also applies when a custom
+model overrides the built-in allocator summary. Undeclared
 callees and explicitly configured models can still match by name.
 
 Not matched: a member a subclass inherits from a base the unit never declares,

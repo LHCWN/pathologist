@@ -190,14 +190,19 @@ fail. Calls without a template-id also treat retained specializations as
 uncertain. With one primary whose single pack
 expands into the function parameter list, a specialization's parameter
 count bounds its template argument count. A primary whose arguments cannot
-be deduced from its parameters or return type or supplied by defaults gives
+be deduced from its type specifier and full declarator or supplied by defaults gives
 each specialization a complete written list. This distinguishes
-specializations with different pack lengths. Unresolved
+specializations with different pack lengths. Distinct nonempty written
+argument lists stay separate even when completeness is unknown. Unresolved
 arguments and potentially deducible or defaulted arguments retain possible
 matches. Lowering retains the
-selected C++ declarations and the values lowered for each explicit formal slot. Lowering aligns written actuals across
+selected C++ declarations and the values lowered for each explicit formal slot.
+Result type inference uses the same specialization candidates.
+Lowering aligns written actuals across
 pack slots before choosing an address or a value. Omitted defaults bind
-directly to their own formal slots. PAG construction matches the declarations
+directly to their own formal slots. A selected specialization uses default
+expressions from its identified primary when their formal slots align.
+PAG construction matches the declarations
 in the destination's file and link target before wiring and expanding returns. Export uses the same targets to attribute argument and return flow.
 
 When only a callee name is available, file-scope direct reference-getter

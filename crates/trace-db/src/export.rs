@@ -1093,8 +1093,21 @@ fn function_signature(func: &trace_ir::Function, program: &Program) -> String {
         Some(true) => sig.push_str(" &&"),
         None => {}
     }
-    if func.is_member_template {
+    // The template identity the in-memory redeclaration check uses
+    // (`Function::same_template_signature`): an ordinary overload, a
+    // template, and each written specialization are distinct functions,
+    // and cross-database relinking compares the whole signature. The
+    // marker precedes the ` [refs=...]` suffix, so it stays part of the
+    // storage signature `split_signature_references` compares.
+    if func.is_member_template
+        || (func.is_free_function_template && trace_ir::is_allocator_name(&func.name))
+    {
         sig.push_str(" <template>");
+    }
+    if let Some(arguments) = func.allocator_specialization_args() {
+        sig.push_str(" <specialized");
+        sig.push_str(&trace_ir::specialization_identity(arguments));
+        sig.push('>');
     }
     if func.is_cpp {
         if let Some(params) = program.symbols.explicit_params(func) {

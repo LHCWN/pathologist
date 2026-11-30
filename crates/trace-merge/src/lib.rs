@@ -504,8 +504,34 @@ fn prefer_definitions(
     }
 }
 
+/// A selected allocator template must never relink to a different template
+/// identity, even in the name fallback for differently spelled storage types.
+fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> bool {
+    fn identity(signature: &str) -> &str {
+        let (storage, _) = trace_ir::split_signature_references(signature);
+        if let Some((_, specialization)) = storage.rsplit_once(" <specialized") {
+            return specialization;
+        }
+        if storage.ends_with(" <template>") {
+            "<template>"
+        } else {
+            ""
+        }
+    }
+    if !trace_ir::is_allocator_name(name) {
+        return true;
+    }
+    let (a, b) = (identity(a), identity(b));
+    a == b
+        || (a == ">" && b.starts_with('<') && b != "<template>")
+        || (b == ">" && a.starts_with('<') && a != "<template>")
+}
+
 fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a DefRecord>, bool) {
     let (signature, references) = trace_ir::split_signature_references(signature);
+    let name = signature
+        .split_once('(')
+        .map_or(signature, |(name, _)| name);
     let bare_sig = signature.strip_suffix(" <template>").unwrap_or(signature);
     let bare_sig = bare_sig
         .strip_suffix(" &&")
@@ -513,11 +539,21 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         .unwrap_or(bare_sig);
     let bare_sig = bare_sig.strip_suffix(" const").unwrap_or(bare_sig);
     if !signature.contains('(') || bare_sig.ends_with("(...)") {
-        return (defs.iter().collect(), true);
+        return (
+            defs.iter()
+                .filter(|def| {
+                    allocator_template_signatures_compatible(name, signature, &def.signature)
+                })
+                .collect(),
+            true,
+        );
     }
     let mut same_type = Vec::new();
     let mut other_type = Vec::new();
     for def in defs {
+        if !allocator_template_signatures_compatible(name, signature, &def.signature) {
+            continue;
+        }
         let (candidate, candidate_references) =
             trace_ir::split_signature_references(&def.signature);
         if trace_ir::signature_references_compatible(references, candidate_references) {
