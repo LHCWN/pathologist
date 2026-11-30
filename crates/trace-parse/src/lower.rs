@@ -28205,12 +28205,18 @@ fn allocator_template_metadata(
                 .is_some_and(|ty| is_placeholder_type(ctx, ty)),
         );
     }
+    let return_type = find_function_declarator(decl)
+        .and_then(|decl| {
+            decl.children(&mut decl.walk())
+                .find(|child| child.cached_kind() == "trailing_return_type")
+        })
+        .or_else(|| declared_return_type_node(node));
     Some(Box::new(trace_ir::AllocatorTemplate::Primary {
         deduced_types: deduced_types.into_boxed_slice(),
         trailing_pack: pack,
         pack_expands_into_parameters: non_deduced_pack,
         written_arguments_complete: !defaults
-            && declared_return_type_node(node).is_none_or(|ty| {
+            && return_type.is_none_or(|ty| {
                 !spelling_is_dependent(ctx, source, ty, node_text(source, &ty), Spelling::Source)
             })
             && find_params(decl).is_some_and(|params| {

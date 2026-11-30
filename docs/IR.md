@@ -190,8 +190,9 @@ fail. Calls without a template-id also treat retained specializations as
 uncertain. With one primary whose single pack
 expands into the function parameter list, a specialization's parameter
 count bounds its template argument count. A primary whose arguments cannot
-be deduced or defaulted gives each specialization a complete written list,
-which distinguishes specializations with different pack lengths. Unresolved
+be deduced from its parameters or return type or supplied by defaults gives
+each specialization a complete written list. This distinguishes
+specializations with different pack lengths. Unresolved
 arguments and potentially deducible or defaulted arguments retain possible
 matches. Lowering retains the
 selected C++ declarations and the values lowered for each explicit formal slot. Lowering aligns written actuals across
