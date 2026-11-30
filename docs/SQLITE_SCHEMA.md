@@ -475,9 +475,10 @@ query them.
 **Index:** `functions(name)`
 
 The signature marks C++ member templates and free allocator templates with
-` <template>`. Allocator
-specializations use ` <specialized<args>>`, with `?` for an unresolved
-written argument and ` <specialized>` when the declaration relies on
+` <template>`. Allocator specializations use ` <specialized<args>>`, with
+`?` for an unresolved written argument. The identity includes arguments
+that lowering can deduce directly from the formal parameters. An empty
+identity uses ` <specialized>` when the declaration relies entirely on
 deduction. A deduced integral argument includes its type, for example
 `1:Int` or `1:UnsignedInt`. Cross-database name fallback for allocator calls
 requires compatible template identity. A specialization with an unwritten
