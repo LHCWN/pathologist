@@ -2276,3 +2276,25 @@ template<> Tag* free_allocator::malloc<long>(int) { return &two; }
         );
     }
 }
+
+#[test]
+fn allocator_specialization_can_deduce_arguments_from_a_trailing_return() {
+    let dir = scratch(&[(
+        "main.cpp",
+        r#"
+namespace app {
+struct Tag {};
+Tag specialized;
+template<class T> auto malloc(int) -> T*;
+template<class T> auto malloc(int) -> T* { return nullptr; }
+template<> auto malloc(int) -> Tag* { return &specialized; }
+}
+auto* global = app::malloc<app::Tag>(7);
+auto* local() {
+    auto* p = app::malloc<app::Tag>(7);
+    return p;
+}
+"#,
+    )]);
+    assert_allocator_return_candidates(dir.path(), &["specialized"]);
+}
