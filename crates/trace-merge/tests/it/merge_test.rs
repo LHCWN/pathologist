@@ -4987,6 +4987,11 @@ void run() { app::malloc<1>(0); }
 void missing() { app::malloc<3>(0); }
 namespace app { template<> int* calloc(int); }
 void deduced() { app::calloc<int>(0); }
+namespace app {
+template<class T, class U> int* realloc(T, U);
+template<> int* realloc<int>(int, long);
+}
+void partially_written() { app::realloc<int, long>(0, 1L); }
 "#,
         ),
         (
@@ -4999,6 +5004,9 @@ template<> int* malloc<1u>(int) { return nullptr; }
 template<> int* malloc<2>(int) { return nullptr; }
 template<> int* malloc<1>(int) { return nullptr; }
 template<> int* calloc<int>(int) { return nullptr; }
+template<class T, class U> int* realloc(T, U);
+template<> int* realloc<int, short>(int, short) { return nullptr; }
+template<> int* realloc<int, long>(int, long) { return nullptr; }
 }
 "#,
         ),
@@ -5009,6 +5017,20 @@ template<> int* calloc<int>(int) { return nullptr; }
         let db = tmp.path().join(format!("{name}.db"));
         analyze_repo(&repo, &db);
         inputs.push(db);
+    }
+    // The completed identity is the same string in both databases, so the
+    // relink below can compare it as part of the callee signature.
+    let identity = "app::realloc(int, long) <specialized<int,long>>";
+    for db in &inputs {
+        let conn = Connection::open(db).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM functions WHERE name = 'app::realloc' AND signature = ?1",
+                [identity],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{identity} in {}", db.display());
     }
     let out = tmp.path().join("out.db");
     merge_databases(
@@ -5025,8 +5047,8 @@ template<> int* calloc<int>(int) { return nullptr; }
             "SELECT caller.name, callee.signature, callee.line_start FROM call_edges e
          JOIN functions caller ON caller.id = e.caller_fn_id
          JOIN functions callee ON callee.id = e.callee_fn_id
-         WHERE caller.name IN ('run', 'missing', 'deduced')
-           AND callee.name IN ('app::malloc', 'app::calloc') AND callee.is_defined = 1
+         WHERE caller.name IN ('run', 'missing', 'deduced', 'partially_written')
+           AND callee.name IN ('app::malloc', 'app::calloc', 'app::realloc') AND callee.is_defined = 1
          ORDER BY caller.name, callee.line_start",
         )
         .unwrap();
@@ -5044,10 +5066,88 @@ template<> int* calloc<int>(int) { return nullptr; }
                 9
             ),
             (
+                "partially_written".into(),
+                "app::realloc(int, long) <specialized<int,long>>".into(),
+                12
+            ),
+            (
                 "run".into(),
                 "app::malloc(int) <specialized<1:Int>>".into(),
                 8
             ),
         ]
+    );
+}
+
+#[test]
+fn separate_databases_relink_allocator_primary_templates() {
+    let tmp = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    let common = "namespace app { template<class T> int* malloc(int); }\n";
+    for (name, source) in [
+        (
+            "caller",
+            r#"
+void run() { app::malloc<char>(0); }
+"#,
+        ),
+        (
+            "provider",
+            r#"
+namespace app {
+int* malloc(int) { return nullptr; }
+template<class T> int* malloc(int) { return nullptr; }
+}
+"#,
+        ),
+    ] {
+        let repo = tmp.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("code.cpp"), format!("{common}{source}")).unwrap();
+        let db = tmp.path().join(format!("{name}.db"));
+        analyze_repo(&repo, &db);
+        inputs.push(db);
+    }
+    // The primary template carries the same identity marker in both
+    // databases; the ordinary overload keeps its own bare signature.
+    for db in &inputs {
+        let conn = Connection::open(db).unwrap();
+        let signature: String = conn
+            .query_row(
+                "SELECT signature FROM functions
+                 WHERE name = 'app::malloc' AND signature LIKE '% <template>'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(signature, "app::malloc(int) <template>");
+    }
+    let out = tmp.path().join("out.db");
+    merge_databases(
+        &inputs,
+        &MergeOptions {
+            output: out.clone(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    let conn = Connection::open(out).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT callee.signature, callee.line_start FROM call_edges e
+         JOIN functions caller ON caller.id = e.caller_fn_id
+         JOIN functions callee ON callee.id = e.callee_fn_id
+         WHERE caller.name = 'run' AND callee.name = 'app::malloc' AND callee.is_defined = 1",
+        )
+        .unwrap();
+    let targets: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        targets,
+        [("app::malloc(int) <template>".into(), 5)],
+        "the call must relink to the template definition, not the ordinary overload"
     );
 }

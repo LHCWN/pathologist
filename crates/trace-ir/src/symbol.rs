@@ -208,9 +208,8 @@ impl AllocatorTemplateArgument {
     }
 }
 
-/// The exported identity of an allocator template-id: the written
-/// specialization arguments, `?` where one is unknown, and nothing for a
-/// declaration that relies on deduction. The same string in two databases
+/// The exported identity of an allocator template-id: the known argument
+/// list with `?` for unknown entries. The same string in two databases
 /// names the same specialization, so relinking compares it as part of the
 /// function signature.
 pub fn specialization_identity(arguments: &[Option<AllocatorTemplateArgument>]) -> String {
@@ -237,6 +236,9 @@ pub enum AllocatorTemplate {
     Primary {
         /// Parameters which deduce the type of a non-type argument.
         deduced_types: Box<[bool]>,
+        /// Explicit formal slots that directly spell a type template
+        /// parameter as their whole type, indexed by template argument.
+        direct_type_formals: Box<[Option<usize>]>,
         /// The final template parameter is a pack.
         trailing_pack: bool,
         /// The known layout expands the pack once into each function slot.
@@ -244,8 +246,8 @@ pub enum AllocatorTemplate {
         /// Arguments cannot be deduced or filled by defaults.
         written_arguments_complete: bool,
     },
-    /// Written arguments before any unknown-length expansion, or an empty
-    /// slice when the specialization relies on deduction.
+    /// Written arguments before any unknown-length expansion, completed
+    /// when the remaining types can be read directly from the declaration.
     Specialization {
         arguments: Box<[Option<AllocatorTemplateArgument>]>,
         complete: bool,

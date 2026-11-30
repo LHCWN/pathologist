@@ -28267,25 +28267,44 @@ fn allocator_template_metadata(
             return None;
         }
         let arguments = callee_template_argument_list(leaf);
-        let candidates = program
+        let mut candidates = program
             .symbols
             .resolve_function_candidates(name, Some(ctx.current_file));
+        // An overload with an incompatible formal arity does not prevent
+        // identifying the primary this declaration completes from.
+        if let Some(formals) = find_params(decl)
+            .map(|params| param_list_shape(program, ctx, source, params).declared())
+        {
+            candidates.retain(|&id| {
+                allocator_primary_arity_compatible(program.symbols.function(id), formals)
+            });
+        }
         let primary = sole_allocator_primary(program, &candidates);
-        let args = allocator_template_arguments(program, ctx, source, arguments, primary);
-        let complete = primary.is_some_and(|primary| {
-            matches!(
-                primary.allocator_template.as_deref(),
-                Some(trace_ir::AllocatorTemplate::Primary {
-                    written_arguments_complete: true,
-                    ..
-                })
-            )
-        }) && arguments.is_none_or(|list| {
+        let mut args = allocator_template_arguments(program, ctx, source, arguments, primary);
+        let whole_list = arguments.is_none_or(|list| {
             list.named_children(&mut list.walk())
                 .filter(|n| n.cached_kind() != "comment")
                 .count()
                 == args.len()
         });
+        let mut complete = whole_list
+            && primary.is_some_and(|primary| {
+                matches!(
+                    primary.allocator_template.as_deref(),
+                    Some(trace_ir::AllocatorTemplate::Primary {
+                        written_arguments_complete: true,
+                        ..
+                    })
+                )
+            });
+        if whole_list {
+            if let Some(suffix) =
+                deduced_allocator_argument_suffix(program, ctx, source, decl, primary, args.len())
+            {
+                args.extend(suffix.into_iter().map(Some));
+                complete = true;
+            }
+        }
         return Some(Box::new(trace_ir::AllocatorTemplate::Specialization {
             arguments: args.into_boxed_slice(),
             complete,
@@ -28319,6 +28338,11 @@ fn allocator_template_metadata(
     }
     Some(Box::new(trace_ir::AllocatorTemplate::Primary {
         deduced_types: deduced_types.into_boxed_slice(),
+        direct_type_formals: if pack {
+            Box::default()
+        } else {
+            direct_allocator_type_formals(source, decl, template)
+        },
         trailing_pack: pack,
         pack_expands_into_parameters: non_deduced_pack,
         written_arguments_complete: !defaults
@@ -28333,6 +28357,88 @@ fn allocator_template_metadata(
                 Spelling::Source,
             ),
     }))
+}
+
+/// Normalize a deduction such as `malloc<int>(int, long)` against
+/// `template<class T, class U> malloc(T, U)`. More complex deductions and
+/// packs keep their written arguments.
+fn direct_allocator_type_formals(source: &str, decl: Node, template: Node) -> Box<[Option<usize>]> {
+    let Some(params) = find_params(decl) else {
+        return Box::default();
+    };
+    template
+        .named_children(&mut template.walk())
+        .filter(|param| param.cached_kind() != "comment")
+        .map(|param| {
+            if !matches!(
+                param.cached_kind(),
+                "type_parameter_declaration" | "optional_type_parameter_declaration"
+            ) {
+                return None;
+            }
+            let name = template_parameter_name(param)?;
+            params
+                .named_children(&mut params.walk())
+                .filter(|formal| formal.cached_kind() != "comment")
+                .position(|formal| {
+                    bare_allocator_parameter_type(formal)
+                        .is_some_and(|ty| node_text(source, &ty) == node_text(source, &name))
+                })
+        })
+        .collect()
+}
+
+fn bare_allocator_parameter_type(param: Node<'_>) -> Option<Node<'_>> {
+    let ty = param.cached_field("type")?;
+    let name = param.cached_field("declarator");
+    let default = param.cached_field("default_value");
+    (name.is_none_or(|name| name.cached_kind() == "identifier")
+        && param.named_children(&mut param.walk()).all(|child| {
+            child == ty
+                || Some(child) == name
+                || Some(child) == default
+                || child.cached_kind() == "comment"
+        }))
+    .then_some(ty)
+}
+
+fn deduced_allocator_argument_suffix(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    decl: Node,
+    primary: Option<&Function>,
+    written: usize,
+) -> Option<Vec<trace_ir::AllocatorTemplateArgument>> {
+    let trace_ir::AllocatorTemplate::Primary {
+        direct_type_formals,
+        ..
+    } = primary?.allocator_template.as_deref()?
+    else {
+        return None;
+    };
+    if written >= direct_type_formals.len() {
+        return None;
+    }
+    let params = find_params(decl)?;
+    let formals: Vec<_> = params
+        .named_children(&mut params.walk())
+        .filter(|formal| formal.cached_kind() != "comment")
+        .collect();
+    direct_type_formals[written..]
+        .iter()
+        .map(|&slot| {
+            let formal = *formals.get(slot?)?;
+            bare_allocator_parameter_type(formal)?;
+            let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
+            // A cv-qualified or reference alias does not directly identify
+            // the by-value template argument.
+            if spelling.contains(['*', '&']) || strip_cv(&spelling) != spelling {
+                return None;
+            }
+            concrete_allocator_type_argument(program, spelling)
+        })
+        .collect()
 }
 
 /// Qualify each template argument in its declaration scope, retaining the
@@ -28437,15 +28543,22 @@ fn allocator_template_arguments(
             // The coarse flow type cannot distinguish unsigned, cv,
             // or distinct reference types.
             let spelling = container_elements::type_spelling(program, ctx, source, arg)?;
-            let (base, _) = split_pointer_suffix(&spelling);
-            let base = strip_cv(base);
-            let concrete = is_fundamental_type_name(base)
-                && !matches!(base, "auto" | "nullptr_t")
-                && !trace_ir::is_standard_integer_type_name(base)
-                || program.types.declares_class(base) && !base.contains('<');
-            concrete.then_some(trace_ir::AllocatorTemplateArgument::Type(spelling))
+            concrete_allocator_type_argument(program, spelling)
         })
         .collect()
+}
+
+fn concrete_allocator_type_argument(
+    program: &Program,
+    spelling: String,
+) -> Option<trace_ir::AllocatorTemplateArgument> {
+    let (base, _) = split_pointer_suffix(&spelling);
+    let base = strip_cv(base);
+    let concrete = is_fundamental_type_name(base)
+        && !matches!(base, "auto" | "nullptr_t")
+        && !trace_ir::is_standard_integer_type_name(base)
+        || program.types.declares_class(base) && !base.contains('<');
+    concrete.then_some(trace_ir::AllocatorTemplateArgument::Type(spelling))
 }
 
 fn allocator_template_candidates(
@@ -28524,15 +28637,32 @@ fn allocator_template_candidates(
     (candidates, uncertain)
 }
 
+/// A fixed parameter list must have `formals` slots to denote the
+/// declaration being matched. A pack can expand to additional slots, so
+/// a pack candidate stays a possible primary. Used both when completing a
+/// written template argument list and when binding omitted defaults.
+fn allocator_primary_arity_compatible(candidate: &trace_ir::Function, formals: u32) -> bool {
+    candidate.explicit_arity.is_none_or(|primary| {
+        primary == formals || (!candidate.pack_positions.is_empty() && primary < formals)
+    })
+}
+
 /// Explicit specializations inherit their primary's default argument expressions.
 fn allocator_default_source(program: &Program, ctx: &LowerContext, callee: FnId) -> FnId {
     let function = program.symbols.function(callee);
     if function.allocator_specialization_args().is_none() {
         return callee;
     }
-    let candidates = program
+    let mut candidates = program
         .symbols
         .resolve_function_candidates(&function.name, Some(ctx.current_file));
+    // An overload with an incompatible formal arity does not prevent
+    // identifying the primary.
+    if let Some(formals) = function.explicit_arity {
+        candidates.retain(|&id| {
+            allocator_primary_arity_compatible(program.symbols.function(id), formals)
+        });
+    }
     sole_allocator_primary(program, &candidates)
         .filter(|primary| primary.pack_positions.is_empty())
         .map_or(callee, |primary| primary.id)

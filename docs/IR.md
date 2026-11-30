@@ -192,16 +192,22 @@ expands into the function parameter list, a specialization's parameter
 count bounds its template argument count. A primary whose arguments cannot
 be deduced from its type specifier and full declarator or supplied by defaults gives
 each specialization a complete written list. This distinguishes
-specializations with different pack lengths. Distinct nonempty written
-argument lists stay separate even when completeness is unknown. Unresolved
-arguments and potentially deducible or defaulted arguments retain possible
-matches. Lowering retains the
-selected C++ declarations and the values lowered for each explicit formal slot.
-Result type inference uses the same specialization candidates.
-Lowering aligns written actuals across
+specializations with different pack lengths. For a primary unique among
+overloads with a compatible formal arity, lowering can complete trailing
+deduced type arguments from explicit formals that directly name those
+type parameters. This gives declarations that spell out those arguments
+the same identity. Different nonempty written list lengths stay separate
+when lowering cannot complete the arguments. Unresolved, potentially
+deducible, and defaulted arguments retain possible matches. Lowering
+retains the selected C++ declarations and the values lowered for each
+explicit formal slot. Result type inference uses the same specialization
+candidates. Lowering aligns written actuals across
 pack slots before choosing an address or a value. Omitted defaults bind
 directly to their own formal slots. A selected specialization uses default
 expressions from its identified primary when their formal slots align.
+Overloads with an incompatible formal arity do not prevent identifying
+that primary, whether completing a written argument list or binding
+omitted defaults.
 PAG construction matches the declarations
 in the destination's file and link target before wiring and expanding returns. Export uses the same targets to attribute argument and return flow.
 
