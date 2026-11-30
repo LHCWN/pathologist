@@ -159,21 +159,22 @@ explicit template argument types or integral literal values rule out a
 specialization before arity ranking, including for static member templates.
 An in-class declaration of a member specialization can select its definition
 in another translation unit. When recognizing an out-of-class specialization,
-an explicitly specialized owner does not consume a template prefix. That owner
-comparison resolves a whole template argument spelled through a type alias on
-either side: `using Key = int;` makes a `template<> struct Alloc<Key>` and an
-out-of-class `Alloc<Key>` the same recorded owner as `Alloc<int>`, while a
-spelling the substitution leaves alone, such as `Alloc<const int>`, stays a
-distinct key.
-Integral literals also retain their
-deduced type for `auto` template parameters. Each uncertain specialization
+an explicitly specialized owner does not consume a template prefix. Owner
+matching uses alias-aware argument spellings and canonical type qualifiers.
+For example, `Alloc<Key>` with `using Key = int` matches `Alloc<int>`, and
+`Alloc<int const>` matches `Alloc<const int>`. The latter remains distinct
+from `Alloc<int>`. Integral literals retain their deduced type for `auto`
+template parameters. Each uncertain specialization
 is ranked independently alongside the ordinary candidates. A separate pass
 with no uncertain specializations preserves the primary when those matches
 fail. Calls without a template-id also treat retained specializations as
 uncertain. With one primary whose single pack
 expands into the function parameter list, a specialization's parameter
-count bounds its template argument count. Unknown or omitted arguments
-retain possible matches. Lowering retains the
+count bounds its template argument count. A primary whose arguments cannot
+be deduced or defaulted gives each specialization a complete written list,
+which distinguishes specializations with different pack lengths. Unresolved
+arguments and potentially deducible or defaulted arguments retain possible
+matches. Lowering retains the
 selected C++ declarations and the values lowered for each explicit formal slot. Lowering aligns written actuals across
 pack slots before choosing an address or a value. Omitted defaults bind
 directly to their own formal slots. PAG construction matches the declarations

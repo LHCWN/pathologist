@@ -179,10 +179,15 @@ pub enum AllocatorTemplate {
         trailing_pack: bool,
         /// The known layout expands the pack once into each function slot.
         pack_expands_into_parameters: bool,
+        /// Arguments cannot be deduced or filled by defaults.
+        written_arguments_complete: bool,
     },
     /// Written arguments before any unknown-length expansion, or an empty
     /// slice when the specialization relies on deduction.
-    Specialization(Box<[Option<AllocatorTemplateArgument>]>),
+    Specialization {
+        arguments: Box<[Option<AllocatorTemplateArgument>]>,
+        complete: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -343,7 +348,7 @@ impl Function {
 
     pub fn allocator_specialization_args(&self) -> Option<&[Option<AllocatorTemplateArgument>]> {
         match self.allocator_template.as_deref()? {
-            AllocatorTemplate::Specialization(args) => Some(args),
+            AllocatorTemplate::Specialization { arguments, .. } => Some(arguments),
             AllocatorTemplate::Primary { .. } => None,
         }
     }
@@ -369,50 +374,88 @@ impl Function {
     pub fn specialization_matches_template_args(
         &self,
         written: &[Option<AllocatorTemplateArgument>],
+        written_count_known: bool,
         primary: Option<&Self>,
     ) -> Option<bool> {
         let Some(args) = self.allocator_specialization_args() else {
             return Some(true);
         };
-        let limit = primary.and_then(|primary| {
-            let AllocatorTemplate::Primary {
-                deduced_types,
-                trailing_pack,
-                pack_expands_into_parameters,
-            } = primary.allocator_template.as_deref()?
-            else {
-                return None;
-            };
-            let limit = if *trailing_pack {
-                if !pack_expands_into_parameters {
+        let complete = matches!(
+            self.allocator_template.as_deref(),
+            Some(AllocatorTemplate::Specialization { complete: true, .. })
+        );
+        let call_count_is_exact = written_count_known
+            && primary.is_some_and(|f| {
+                f.allocator_template.as_deref().is_some_and(|t| {
+                    matches!(
+                        t,
+                        AllocatorTemplate::Primary {
+                            written_arguments_complete: true,
+                            ..
+                        }
+                    )
+                })
+            });
+        let limit = complete.then_some(args.len()).or_else(|| {
+            primary.and_then(|primary| {
+                let AllocatorTemplate::Primary {
+                    deduced_types,
+                    trailing_pack,
+                    pack_expands_into_parameters,
+                    ..
+                } = primary.allocator_template.as_deref()?
+                else {
                     return None;
-                }
-                let elements = self.explicit_arity?.checked_sub(primary.explicit_arity?)?;
-                deduced_types.len() - 1 + elements as usize
-            } else {
-                deduced_types.len()
-            };
-            (limit >= args.len()).then_some(limit)
+                };
+                let limit = if *trailing_pack {
+                    if !pack_expands_into_parameters {
+                        return None;
+                    }
+                    let elements = self.explicit_arity?.checked_sub(primary.explicit_arity?)?;
+                    deduced_types.len() - 1 + elements as usize
+                } else {
+                    deduced_types.len()
+                };
+                (limit >= args.len()).then_some(limit)
+            })
         });
-        if limit.is_some_and(|limit| written.len() > limit)
+        if (complete && call_count_is_exact && args.len() != written.len())
+            || limit.is_some_and(|limit| written.len() > limit)
             || !specialization_arguments_agree(args, written)
         {
             return Some(false);
         }
-        (limit == Some(written.len())
+        (written_count_known
+            && limit == Some(written.len())
             && args.len() == written.len()
             && args.iter().zip(written).all(|(a, b)| a.is_some() && a == b))
         .then_some(true)
     }
 
+    pub fn same_template_signature(&self, other: &Self) -> bool {
+        self.is_member_template == other.is_member_template
+            && self.is_free_function_template == other.is_free_function_template
+            && self.same_allocator_specialization(other)
+    }
+
     fn same_allocator_specialization(&self, other: &Self) -> bool {
         match (
-            self.allocator_specialization_args(),
-            other.allocator_specialization_args(),
+            self.allocator_template.as_deref(),
+            other.allocator_template.as_deref(),
         ) {
-            (Some(a), Some(b)) => specialization_arguments_agree(a, b),
-            (None, None) => true,
-            _ => false,
+            (
+                Some(AllocatorTemplate::Specialization {
+                    arguments: a,
+                    complete: ac,
+                }),
+                Some(AllocatorTemplate::Specialization {
+                    arguments: b,
+                    complete: bc,
+                }),
+            ) => ((!ac && !bc) || a.len() == b.len()) && specialization_arguments_agree(a, b),
+            (Some(AllocatorTemplate::Specialization { .. }), _)
+            | (_, Some(AllocatorTemplate::Specialization { .. })) => false,
+            _ => true,
         }
     }
 
@@ -897,8 +940,24 @@ fn absorb_redeclaration(
         func.allocator_template.as_deref(),
     ) {
         (
-            Some(AllocatorTemplate::Specialization(known)),
-            Some(AllocatorTemplate::Specialization(new)),
+            Some(AllocatorTemplate::Primary {
+                written_arguments_complete: known,
+                ..
+            }),
+            Some(AllocatorTemplate::Primary {
+                written_arguments_complete: new,
+                ..
+            }),
+        ) => *known &= new,
+        (
+            Some(AllocatorTemplate::Specialization {
+                arguments: known,
+                complete,
+            }),
+            Some(AllocatorTemplate::Specialization {
+                arguments: new,
+                complete: new_complete,
+            }),
         ) => {
             let mut combined = known.to_vec();
             combined.resize(combined.len().max(new.len()), None);
@@ -908,6 +967,7 @@ fn absorb_redeclaration(
                 }
             }
             *known = combined.into_boxed_slice();
+            *complete |= new_complete;
         }
         (None, Some(new)) => existing.allocator_template = Some(Box::new(new.clone())),
         _ => {}
@@ -2276,14 +2336,19 @@ impl SymbolTable {
                 // explicit arity and are still two overloads.
                 let variadic_ok = !both_cpp || existing.variadic == func.variadic;
                 let arity_ok = variadic_ok
-                    && if existing.params.is_empty() || func.params.is_empty() {
+                    && if existing.params.is_empty()
+                        || func.params.is_empty()
+                        || (both_cpp && func.allocator_specialization_args().is_some())
+                    {
                         // A parameterless side matches any list, except
                         // that two C++ declarations of different arity
                         // are overloads: an in-class prototype lowers no
                         // parameter variables, and `Get()` swallowed
                         // `Get(Mode&)` and its definition's callers. The
                         // counts exclude `this`, so a body lowered
-                        // without its class in view still merges.
+                        // without its class in view still merges. This also
+                        // lets an allocator specialization prototype without
+                        // the synthetic receiver meet its member definition.
                         !both_cpp
                             || existing
                                 .explicit_arity
@@ -3277,7 +3342,7 @@ impl SymbolTable {
             |id| {
                 let candidate = self.function(id);
                 selected.variadic == candidate.variadic
-                    && selected.same_allocator_specialization(candidate)
+                    && selected.same_template_signature(candidate)
                     && selected
                         .explicit_arity
                         .zip(candidate.explicit_arity)

@@ -1707,3 +1707,118 @@ void move(Movable& owner) { Movable dst = std::move(owner); }
     assert_reference_target(&p, &a, "copy", "Owner::Owner", false);
     assert!(!has_any_edge(&p, &a, "move", "Movable::Movable"));
 }
+
+#[test]
+fn dependent_forwarding_references_preserve_decltype_and_compound_glvalue_candidates() {
+    let (p, a) = analyze(
+        r#"
+struct S {
+    S(const S&) {}
+    S(S&&) {}
+    void call() & {}
+    void call() && {}
+};
+void sink(S&) {}
+void sink(S&&) {}
+template<class T> void named(T&& x, S& s) {
+    std::forward<decltype(x)>(s).call();
+    sink(std::forward<decltype(x)>(s));
+}
+void abbreviated(auto&& x, S& s) {
+    std::forward<decltype(x)>(s).call();
+    sink(std::forward<decltype(x)>(s));
+}
+template<class T> void comma(S& s) {
+    S copy = (0, std::forward<T>(s));
+}
+template<class T> void conditional(bool choose, S& s, S& other) {
+    S copy = choose ? std::forward<T>(s) : std::move(other);
+}
+"#,
+    );
+    for (caller, callee) in [
+        ("named", "S::call"),
+        ("named", "sink"),
+        ("abbreviated", "S::call"),
+        ("abbreviated", "sink"),
+        ("comma", "S::S"),
+        ("conditional", "S::S"),
+    ] {
+        let targets: std::collections::BTreeSet<_> = a
+            .call_edges
+            .iter()
+            .filter_map(|edge| {
+                let target = p.symbols.function_by_id(edge.callee)?;
+                (p.symbols.function(edge.caller).name == caller && target.name == callee).then(
+                    || {
+                        target.ref_qualifier.or_else(|| {
+                            target
+                                .parameter_references
+                                .first()
+                                .copied()
+                                .flatten()
+                                .map(|reference| reference.rvalue)
+                        })
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            [Some(false), Some(true)].into(),
+            "{caller} -> {callee}"
+        );
+    }
+}
+
+#[test]
+fn subscript_of_xvalue_array_collapses_auto_reference_to_rvalue() {
+    let (p, a) = analyze(
+        r#"
+struct S { void call() & {} void call() && {} };
+void array(S (&items)[2]) {
+    auto&& r = std::move(items)[0];
+    std::forward<decltype(r)>(r).call();
+}
+void pointer(S* items) {
+    auto&& r = std::move(items)[0];
+    std::forward<decltype(r)>(r).call();
+}
+"#,
+    );
+    for (caller, expected) in [("array", true), ("pointer", false)] {
+        let targets: Vec<_> = a
+            .call_edges
+            .iter()
+            .filter_map(|edge| {
+                let target = p.symbols.function_by_id(edge.callee)?;
+                (p.symbols.function(edge.caller).name == caller && target.name == "S::call")
+                    .then_some(target.ref_qualifier)
+            })
+            .collect();
+        assert_eq!(targets, [Some(expected)], "{caller}");
+    }
+}
+
+#[test]
+fn implicitly_deleted_move_assignment_keeps_the_copy_body() {
+    let (p, a) = analyze(
+        r#"
+struct M { M& operator=(M&&) = delete; };
+struct S {
+    M m;
+    S& operator=(const S&) { return *this; }
+    S& operator=(S&&) = default;
+};
+void deleted_move(S& a, S& b) { a = std::move(b); }
+struct Plain {
+    int field;
+    Plain& operator=(const Plain&) { return *this; }
+    Plain& operator=(Plain&&) = default;
+};
+void viable_move(Plain& a, Plain& b) { a = std::move(b); }
+"#,
+    );
+    assert_reference_target(&p, &a, "deleted_move", "S::operator=", false);
+    assert!(!has_any_edge(&p, &a, "viable_move", "Plain::operator="));
+}
