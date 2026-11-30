@@ -2108,7 +2108,7 @@ fn allocator_specialization_alias_owner_keeps_cv_distinct() {
 struct Tag {};
 Tag primary, const_specialized;
 template<class T> struct Alloc;
-template<> struct Alloc<const int> {
+template<> struct Alloc<int const> {
     template<class... P>
     static Tag* malloc(P... args, int value) { return &primary; }
 };
@@ -2181,5 +2181,98 @@ fn assert_allocator_return_candidates(root: &std::path::Path, tags: &[&str]) {
             let expected = pag.var_location[&only_variable(&program, tag)];
             assert!(pointees.contains(&expected), "missing {tag}: {pointees:?}");
         }
+    }
+}
+
+#[test]
+fn allocator_specializations_preserve_identity_and_cross_tu_selection() {
+    let dir = scratch(&[
+        (
+            "api.hpp",
+            r#"
+#pragma once
+struct Tag {};
+struct Arena {
+    static Tag* malloc(Tag*);
+    template<class T> static Tag* malloc(Tag*);
+};
+struct Special {
+    template<class... T> static Tag* malloc(int);
+};
+template<> Tag* Special::malloc<int>(int);
+template<> Tag* Special::malloc<int, long>(int);
+namespace free_allocator {
+    template<class... T> Tag* malloc(int);
+    template<> Tag* malloc<int>(int);
+    template<> Tag* malloc<long>(int);
+}
+"#,
+        ),
+        (
+            "caller.cpp",
+            r#"
+#include "api.hpp"
+Tag wrong;
+Tag one;
+template<> Tag* free_allocator::malloc<int>(int) { return &one; }
+template<class T> void run() {
+    auto* p = free_allocator::malloc<T>(7);
+}
+Tag* selected = Arena::malloc<int>(&wrong);
+Tag* first = Special::malloc<int>(7);
+Tag* second = Special::malloc<int, long>(7);
+"#,
+        ),
+        (
+            "impl.cpp",
+            r#"
+#include "api.hpp"
+Tag correct, special_int, special_int_long, two;
+Tag* Arena::malloc(Tag* value) { return value; }
+template<class T> Tag* Arena::malloc(Tag*) { return &correct; }
+template<> Tag* Special::malloc<int>(int) { return &special_int; }
+template<> Tag* Special::malloc<int, long>(int) { return &special_int_long; }
+template<> Tag* free_allocator::malloc<long>(int) { return &two; }
+"#,
+        ),
+    ]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let members: Vec<_> = program
+        .symbols
+        .functions
+        .iter()
+        .filter(|f| f.name == "Special::malloc" && f.allocator_specialization_args().is_some())
+        .collect();
+    assert_eq!(members.len(), 2, "{members:?}");
+    assert!(members.iter().all(|f| f.is_defined), "{members:?}");
+    let (pag, result) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    for (dst, tag) in [
+        ("selected", "correct"),
+        ("first", "special_int"),
+        ("second", "special_int_long"),
+    ] {
+        let dst = only_variable(&program, dst);
+        let expected = pag.var_location[&only_variable(&program, tag)];
+        assert_eq!(
+            result.points_to[&pag.var_node[&dst]]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [expected],
+            "expected {tag}"
+        );
+    }
+    let pointees = &result.points_to[&pag.var_node[&local_variable(&program, "run", "p")]];
+    for tag in ["one", "two"] {
+        assert!(
+            pointees.contains(&pag.var_location[&only_variable(&program, tag)]),
+            "missing {tag}"
+        );
     }
 }

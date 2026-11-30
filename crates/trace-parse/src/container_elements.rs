@@ -2292,7 +2292,7 @@ pub(super) fn known_specialization(
     instantiated_owner(program, ctx, &format!("{class}<{}>", args.join(",")), class)
 }
 
-fn template_argument_spellings(
+pub(super) fn template_argument_spellings(
     program: &Program,
     ctx: &LowerContext,
     source: &str,
