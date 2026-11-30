@@ -169,6 +169,50 @@ pub enum IntegralLiteralType {
     UnsignedLongLong,
 }
 
+/// Names whose selected call occurrences control allocator return flow.
+pub fn is_allocator_name(name: &str) -> bool {
+    matches!(
+        name.rsplit("::").next(),
+        Some("malloc" | "calloc" | "realloc")
+    )
+}
+
+impl AllocatorTemplateArgument {
+    /// The one spelling of a written template argument in exported
+    /// signatures ([`crate::specialization_identity`]). A deduced integral
+    /// keeps both its value and deduced type.
+    fn identity_spelling(&self) -> String {
+        match self {
+            AllocatorTemplateArgument::Type(name) => name.clone(),
+            AllocatorTemplateArgument::Integer(value) => value.to_string(),
+            AllocatorTemplateArgument::DeducedInteger(value, kind) => format!("{value}:{kind:?}"),
+        }
+    }
+}
+
+/// The exported identity of an allocator template-id: the written
+/// specialization arguments, `?` where one is unknown, and nothing for a
+/// declaration that relies on deduction. The same string in two databases
+/// names the same specialization, so relinking compares it as part of the
+/// function signature.
+pub fn specialization_identity(arguments: &[Option<AllocatorTemplateArgument>]) -> String {
+    if arguments.is_empty() {
+        return String::new();
+    }
+    let mut identity = String::from("<");
+    for (index, argument) in arguments.iter().enumerate() {
+        if index > 0 {
+            identity.push(',');
+        }
+        match argument {
+            Some(argument) => identity.push_str(&argument.identity_spelling()),
+            None => identity.push('?'),
+        }
+    }
+    identity.push('>');
+    identity
+}
+
 /// Extra declaration facts for matching allocator template-ids.
 #[derive(Debug, Clone)]
 pub enum AllocatorTemplate {
@@ -452,7 +496,10 @@ impl Function {
                     arguments: b,
                     complete: bc,
                 }),
-            ) => ((!ac && !bc) || a.len() == b.len()) && specialization_arguments_agree(a, b),
+            ) => {
+                (a.len() == b.len() || (!ac && !bc && (a.is_empty() || b.is_empty())))
+                    && specialization_arguments_agree(a, b)
+            }
             (Some(AllocatorTemplate::Specialization { .. }), _)
             | (_, Some(AllocatorTemplate::Specialization { .. })) => false,
             _ => true,
@@ -2323,6 +2370,8 @@ impl SymbolTable {
                         || existing.ref_qualifier != func.ref_qualifier
                         || !Self::reference_forms_alike(existing, func)
                         || existing.is_member_template != func.is_member_template
+                        || (is_allocator_name(&func.name)
+                            && existing.is_free_function_template != func.is_free_function_template)
                         || !existing.same_allocator_specialization(func)
                     {
                         return false;

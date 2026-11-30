@@ -4971,3 +4971,83 @@ struct C {
         .unwrap();
     assert_eq!(targets, [signature]);
 }
+
+#[test]
+fn separate_databases_relink_selected_allocator_specializations() {
+    let tmp = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    let common =
+        "namespace app { template<auto N> int* malloc(int); template<class T> T* calloc(int); }\n";
+    for (name, source) in [
+        (
+            "caller",
+            r#"
+namespace app { template<> int* malloc<1>(int); template<> int* malloc<3>(int); }
+void run() { app::malloc<1>(0); }
+void missing() { app::malloc<3>(0); }
+namespace app { template<> int* calloc(int); }
+void deduced() { app::calloc<int>(0); }
+"#,
+        ),
+        (
+            "provider",
+            r#"
+namespace app {
+int* malloc(int) { return nullptr; }
+template<auto N> int* malloc(int) { return nullptr; }
+template<> int* malloc<1u>(int) { return nullptr; }
+template<> int* malloc<2>(int) { return nullptr; }
+template<> int* malloc<1>(int) { return nullptr; }
+template<> int* calloc<int>(int) { return nullptr; }
+}
+"#,
+        ),
+    ] {
+        let repo = tmp.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("code.cpp"), format!("{common}{source}")).unwrap();
+        let db = tmp.path().join(format!("{name}.db"));
+        analyze_repo(&repo, &db);
+        inputs.push(db);
+    }
+    let out = tmp.path().join("out.db");
+    merge_databases(
+        &inputs,
+        &MergeOptions {
+            output: out.clone(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    let conn = Connection::open(&out).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT caller.name, callee.signature, callee.line_start FROM call_edges e
+         JOIN functions caller ON caller.id = e.caller_fn_id
+         JOIN functions callee ON callee.id = e.callee_fn_id
+         WHERE caller.name IN ('run', 'missing', 'deduced')
+           AND callee.name IN ('app::malloc', 'app::calloc') AND callee.is_defined = 1
+         ORDER BY caller.name, callee.line_start",
+        )
+        .unwrap();
+    let targets: Vec<(String, String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            (
+                "deduced".into(),
+                "app::calloc(int) <specialized<int>>".into(),
+                9
+            ),
+            (
+                "run".into(),
+                "app::malloc(int) <specialized<1:Int>>".into(),
+                8
+            ),
+        ]
+    );
+}

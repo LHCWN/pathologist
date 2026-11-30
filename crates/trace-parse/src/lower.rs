@@ -31,6 +31,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+use trace_ir::is_allocator_name;
 use trace_ir::{
     is_anonymous_tag, BoundArg, CallOccurrence, CallReturnBinding, CallSite, CallSiteDetails, ContainerModels,
     Diagnostic, DiagnosticSeverity, FieldId, FlowConstraint, FnId, Function, Linkage, Program,
@@ -5986,6 +5987,9 @@ fn lower_struct_specifier(
         let has_body = node.cached_field("body").is_some();
         if has_body {
             program.types.define_struct(&reg_name);
+            if ctx.template_depth.get() > 0 && !has_empty_template_prefix(node) {
+                program.types.note_incomplete_assignment_layout(&reg_name);
+            }
         } else {
             program.types.declare_struct(&reg_name);
         }
@@ -6174,6 +6178,13 @@ fn lower_struct_specifier(
                     // `class Inner { ... };` and `class Inner;` declare a
                     // type and no field.
                     if is_cpp_class && child.cached_field("declarator").is_none() {
+                        if child.cached_field("type").is_some_and(|ty| {
+                            ty.cached_kind() == "union_specifier"
+                                && ty.cached_field("name").is_none()
+                                && ty.cached_field("body").is_some()
+                        }) {
+                            program.types.note_incomplete_assignment_layout(&reg_name);
+                        }
                         if let Some(spec) = child
                             .cached_field("type")
                             .filter(|t| is_named_class_specifier(*t))
@@ -6243,6 +6254,14 @@ fn lower_struct_specifier(
                                         cv,
                                         is_mutable,
                                         is_reference: is_ref,
+                                        is_rvalue_reference: is_ref
+                                            && declared_reference_kind(
+                                                program,
+                                                ctx,
+                                                source,
+                                                Some(declarator),
+                                                child.cached_field("type"),
+                                            ) == Some(true),
                                     },
                                 );
                                 if declaration_callable_returns_reference(
@@ -9400,10 +9419,16 @@ fn lower_parameter(
         // A dependent class specialization such as B<T> still names the
         // reference's class. A dependent alias without a known referent
         // can still be a reference type.
-        let can_collapse = parameter_has_placeholder_type(ctx, node)
-            || (dependent
-                && !class_spelling_of_desc(program.types.get(type_id).desc.as_ref())
-                    .is_some_and(|name| program.types.declares_class(name)));
+        let nominal_class = dependent
+            && node.cached_field("type").is_some_and(|ty| {
+                matches!(ty.cached_kind(), "template_type" | "qualified_identifier")
+                    && initializer_callee_template_leaf(ty)
+                        .is_some_and(|leaf| leaf.cached_kind() == "template_type")
+                    && class_spelling_of_desc(program.types.get(type_id).desc.as_ref())
+                        .is_some_and(|name| program.types.declares_class(name))
+            });
+        let can_collapse =
+            parameter_has_placeholder_type(ctx, node) || (dependent && !nominal_class);
         if reference
             && can_collapse
             && declarator.is_some_and(|decl| declarator_pointer_depth(decl) == 0)
@@ -10080,24 +10105,38 @@ fn call_result_among(
             return None;
         }
     }
-    let spells_template_args = callee_spells_template_args(func);
-    let candidates = select_call_overloads(
-        OverloadChoice::Result,
-        program,
-        candidates,
-        args,
-        null_constants,
-        &move_argument_references(program, ctx, source, value),
-        receiver_is_const,
-        receiver_is_rvalue,
-        spells_template_args,
-        (receiver_is_const.is_none() || receiver_is_rvalue.is_none())
-            && call_has_forwarded_receiver(program, ctx, source, value),
-    );
+    let allocator = candidates
+        .iter()
+        .any(|&id| is_allocator_name(&program.symbols.function(id).name));
+    let spells_template_args = !allocator && callee_spells_template_args(func);
+    let (candidates, uncertain) = if allocator {
+        allocator_template_candidates(program, ctx, source, func, candidates)
+    } else {
+        (candidates, Vec::new())
+    };
+    let references = move_argument_references(program, ctx, source, value);
+    let candidates = rank_with_uncertain_specializations(candidates, &uncertain, |candidates| {
+        select_call_overloads(
+            OverloadChoice::Result,
+            program,
+            candidates,
+            args,
+            null_constants,
+            &references,
+            receiver_is_const,
+            receiver_is_rvalue,
+            spells_template_args,
+            (receiver_is_const.is_none() || receiver_is_rvalue.is_none())
+                && call_has_forwarded_receiver(program, ctx, source, value),
+        )
+    });
     agreed(candidates.iter().map(|&f| {
         let function = program.symbols.function(f);
         let arity = method_explicit_arity(program, f)?;
-        if !arity_takes(function, arity, args.len()) {
+        let defaults = program
+            .symbols
+            .function(allocator_default_source(program, ctx, f));
+        if !arity_takes(function, arity, args.len()) && !arity_takes(defaults, arity, args.len()) {
             return None;
         }
         let desc = program.types.get(function.return_type).desc.as_ref();
@@ -11462,6 +11501,9 @@ fn receiver_value_category(
             } else {
                 receiver_value_category(program, ctx, source, base, false)
             }
+        }
+        "pointer_expression" if pointer_op(source, node).as_deref() == Some("&") => {
+            builtin_address_operand_type(program, ctx, source, node).map(|_| true)
         }
         "pointer_expression" if deref_operand(source, node).is_some() => {
             let operand = receiver_desc(program, ctx, source, node.cached_field("argument")?)?;
@@ -14149,6 +14191,13 @@ fn local_type(
     decl: Node,
     value: Option<Node>,
 ) -> trace_ir::TypeId {
+    if is_placeholder_type(ctx, type_node) && declares_reference(decl) {
+        if let Some(pointee) = value.and_then(|value| {
+            builtin_address_operand_type(program, ctx, source, peel_expression(value))
+        }) {
+            return program.types.ptr_to(pointee);
+        }
+    }
     let inferred = value
         .filter(|_| is_placeholder_type(ctx, type_node))
         .and_then(|value| auto_initializer_type(program, ctx, source, value));
@@ -15737,7 +15786,21 @@ fn initializer_glvalue(
     match value.cached_kind() {
         "call_expression" => call_return_reference_category(program, ctx, source, value).map(Some),
         "field_expression" | "subscript_expression" => {
-            receiver_value_category(program, ctx, source, value, false).map(Some)
+            if let Some(category) = receiver_value_category(program, ctx, source, value, false) {
+                return Some(Some(category));
+            }
+            let base = value.cached_field("argument")?;
+            let desc = receiver_desc(program, ctx, source, base)?;
+            let inherits_category = if value.cached_kind() == "subscript_expression" {
+                matches!(desc, TypeDesc::Array { .. })
+            } else {
+                !is_arrow_access(value)
+                    && desc.is_class_like()
+                    && member_declared_qualification(program, ctx, source, value).is_some()
+            };
+            inherits_category
+                .then(|| initializer_glvalue(program, ctx, source, base))
+                .flatten()
         }
         "comma_expression" => {
             initializer_glvalue(program, ctx, source, value.cached_field("right")?)
@@ -15959,7 +16022,9 @@ fn subobjects_have_simple_assignment(
     let Some(ty) = program.types.class_type_id(class) else {
         return false;
     };
-    if !program.types.is_struct_defined(class) {
+    if !program.types.is_struct_defined(class)
+        || program.types.has_incomplete_assignment_layout(class)
+    {
         return false;
     }
     memo.insert(class.to_owned(), false);
@@ -18766,23 +18831,26 @@ fn collect_call_at_node_inner(
             receiver: None,
             tu: Some(ctx.current_file),
         });
+        let default_source = allocator_default_source(program, ctx, t);
         let local_defaults = (ctx.is_cpp && peel_expression(func).cached_kind() == "identifier")
             .then(|| {
                 ctx.default_scopes
                     .iter()
                     .rev()
-                    .find_map(|scope| scope.get(&t))
+                    .find_map(|scope| scope.get(&default_source))
                     .cloned()
             })
             .flatten();
-        if ctx.is_cpp && (local_defaults.is_some() || program.default_arguments.contains_key(&t)) {
+        if ctx.is_cpp
+            && (local_defaults.is_some() || program.default_arguments.contains_key(&default_source))
+        {
             program
                 .symbols
                 .call_sites
                 .last_mut()
                 .unwrap()
                 .details_mut()
-                .pending_defaults = Some((t, argc as u32));
+                .pending_defaults = Some((default_source, argc as u32));
             if let Some(defaults) = local_defaults {
                 let id = program.symbols.call_sites.last().unwrap().id;
                 ctx.call_default_bindings.insert(id, defaults);
@@ -27079,11 +27147,9 @@ impl MoveForward<'_> {
             .and_then(|ty| {
                 let base = ty.cached_field("type").unwrap_or(ty);
                 if base.cached_kind() == "decltype"
-                    && base
-                        .named_child(0)
-                        .filter(|&operand| is_name(operand))
-                        .and_then(|operand| lookup_var_node(program, ctx, source, operand))
-                        .is_some_and(|id| ctx.forwarding_reference_parameters.contains(&id))
+                    && base.named_child(0).is_some_and(|operand| {
+                        is_forwarding_reference_name(program, ctx, source, operand)
+                    })
                 {
                     return None;
                 }
@@ -27122,17 +27188,24 @@ impl MoveForward<'_> {
                 return cv.pointee_const;
             }
             let operand_arrow = arrow && added_pointers == 0;
+            if is_forwarding_reference_name(program, ctx, source, operand) {
+                return None;
+            }
             if !operand_arrow
                 && declaration_has_const(source, ty)
                 && decltype_reference_kind(program, ctx, source, operand) == Some(None)
             {
                 return Some(true);
             }
-            // An unparenthesized member access can have a different
-            // qualification from the one inherited from its object.
-            return (operand.cached_kind() != "field_expression")
-                .then(|| receiver_is_const(program, ctx, source, operand, operand_arrow))
-                .flatten();
+            if operand.cached_kind() == "field_expression" {
+                let cv = member_declared_qualification(program, ctx, source, operand)?.cv;
+                return if operand_arrow {
+                    cv.pointee_const
+                } else {
+                    Some(cv.object_const)
+                };
+            }
+            return receiver_is_const(program, ctx, source, operand, operand_arrow);
         }
         if spelling_is_dependent(ctx, source, ty, node_text(source, &base), Spelling::Source)
             || type_referent_desc(program, ctx, source, ty).is_none()
@@ -27180,6 +27253,17 @@ impl MoveForward<'_> {
     }
 }
 
+fn is_forwarding_reference_name(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    operand: Node,
+) -> bool {
+    is_name(operand)
+        && lookup_var_node(program, ctx, source, operand)
+            .is_some_and(|id| ctx.forwarding_reference_parameters.contains(&id))
+}
+
 /// A known value type is `Some(None)`; a known reference records its category.
 fn decltype_reference_kind(
     program: &Program,
@@ -27210,7 +27294,12 @@ fn decltype_reference_kind(
         return (!ctx.reference_bindings.contains(&var.id)).then_some(None);
     }
     if operand.cached_kind() == "field_expression" {
-        return None;
+        let qualification = member_declared_qualification(program, ctx, source, operand)?;
+        return Some(
+            qualification
+                .is_reference
+                .then_some(qualification.is_rvalue_reference),
+        );
     }
     if let Some(rvalue) = initializer_glvalue(program, ctx, source, operand) {
         return rvalue.map(Some);
@@ -27231,7 +27320,23 @@ fn move_operand_desc(
         "number_literal" | "char_literal" | "true" | "false" | "string_literal" | "nullptr" => {
             Some(known_arg_type(program, ctx, source, operand))
         }
-        _ => receiver_desc(program, ctx, source, operand),
+        _ => {
+            let desc = receiver_desc(program, ctx, source, operand)?;
+            // Array parameters adjust to pointers here. Keep the stored
+            // array shape for consumers such as recovered range-for loops.
+            match desc {
+                TypeDesc::Array { elem, .. }
+                    if is_name(operand)
+                        && lookup_var_node(program, ctx, source, operand).is_some_and(|id| {
+                            program.symbols.variable(id).storage == StorageClass::Param
+                                && !ctx.reference_vars.contains(&id)
+                        }) =>
+                {
+                    Some(TypeDesc::Ptr(elem))
+                }
+                desc => Some(desc),
+            }
+        }
     }
 }
 
@@ -27564,31 +27669,21 @@ fn allocator_template_metadata(
                 .is_some_and(|ty| is_placeholder_type(ctx, ty)),
         );
     }
-    let return_type = find_function_declarator(decl)
-        .and_then(|decl| {
-            decl.children(&mut decl.walk())
-                .find(|child| child.cached_kind() == "trailing_return_type")
-        })
-        .or_else(|| declared_return_type_node(node));
     Some(Box::new(trace_ir::AllocatorTemplate::Primary {
         deduced_types: deduced_types.into_boxed_slice(),
         trailing_pack: pack,
         pack_expands_into_parameters: non_deduced_pack,
         written_arguments_complete: !defaults
-            && return_type.is_none_or(|ty| {
+            && declared_return_type_node(node).is_none_or(|ty| {
                 !spelling_is_dependent(ctx, source, ty, node_text(source, &ty), Spelling::Source)
             })
-            && find_params(decl).is_some_and(|params| {
-                !params.named_children(&mut params.walk()).any(|param| {
-                    spelling_is_dependent(
-                        ctx,
-                        source,
-                        param,
-                        node_text(source, &param),
-                        Spelling::Source,
-                    )
-                })
-            }),
+            && !spelling_is_dependent(
+                ctx,
+                source,
+                decl,
+                node_text(source, &decl),
+                Spelling::Source,
+            ),
     }))
 }
 
@@ -27614,7 +27709,9 @@ fn explicit_class_specialization_key(
         let prefix = &source[start..arguments.start_byte()];
         if key.is_empty() {
             let head = normalize_qualified(prefix);
-            if let Some(declared) = declared_head.filter(|_| !head.contains("::")) {
+            if let Some(declared) =
+                declared_head.filter(|_| qualified.id() == last.id() && !head.contains("::"))
+            {
                 key.push_str(declared);
             } else {
                 key.push_str(&qualify_class_name(program, ctx, &head));
@@ -27779,6 +27876,20 @@ fn allocator_template_candidates(
     (candidates, uncertain)
 }
 
+/// Explicit specializations inherit their primary's default argument expressions.
+fn allocator_default_source(program: &Program, ctx: &LowerContext, callee: FnId) -> FnId {
+    let function = program.symbols.function(callee);
+    if function.allocator_specialization_args().is_none() {
+        return callee;
+    }
+    let candidates = program
+        .symbols
+        .resolve_function_candidates(&function.name, Some(ctx.current_file));
+    sole_allocator_primary(program, &candidates)
+        .filter(|primary| primary.pack_positions.is_empty())
+        .map_or(callee, |primary| primary.id)
+}
+
 fn initializer_allocation_binding(
     program: &mut Program,
     ctx: &mut LowerContext,
@@ -27832,10 +27943,6 @@ fn initializer_allocation_binding(
         })
         .collect();
     Some(CallReturnBinding::InitializerDeclarations(calls))
-}
-
-fn is_allocator_name(name: &str) -> bool {
-    matches!(last_segment_of(name), "malloc" | "calloc" | "realloc")
 }
 
 fn is_symbol_lookup_callee(name: &str) -> bool {
@@ -28864,6 +28971,19 @@ fn pointer_arg(node: Node) -> Option<Node> {
         .or_else(|| node.named_child(0))
 }
 
+fn builtin_address_operand_type(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    node: Node,
+) -> Option<TypeDesc> {
+    if pointer_op(source, node).as_deref() != Some("&") {
+        return None;
+    }
+    let operand = receiver_desc(program, ctx, source, pointer_arg(node)?)?;
+    (!operand.is_class_like() && !matches!(operand, TypeDesc::Unknown)).then_some(operand)
+}
+
 fn is_deref_lhs(source: &str, node: Node) -> bool {
     pointer_op(source, node).as_deref() == Some("*")
 }
@@ -29773,11 +29893,12 @@ fn initializer_call_arguments(
     };
     let origin = node_expansion_span(program, ctx, call)
         .unwrap_or_else(|| node_call_span(program, ctx, call));
+    let default_source = allocator_default_source(program, ctx, callee);
     args.extend(
         lower_default_arguments(
             program,
             ctx,
-            callee,
+            default_source,
             supplied,
             origin,
             None,
@@ -31838,6 +31959,28 @@ fn declaration_has_qualifier(source: &str, node: Node, qualifier: &str) -> bool 
                     .children(&mut child.walk())
                     .any(|c| node_text(source, &c) == qualifier))
     })
+}
+
+fn member_declared_qualification(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    field: Node,
+) -> Option<trace_ir::FieldQualification> {
+    if let Some(var) = static_member_access(program, ctx, source, field) {
+        return Some(trace_ir::FieldQualification {
+            cv: var_cv(program, ctx, var),
+            ..Default::default()
+        });
+    }
+    let base = field.cached_field("argument")?;
+    let class = if is_arrow_access(field) {
+        resolve_operator_arrow(program, receiver_desc(program, ctx, source, base)?)?
+    } else {
+        infer_static_class(program, ctx, source, base)?
+    };
+    let name = field.cached_field("field")?;
+    field_qualification_upward(program, &class, node_text(source, &name))
 }
 
 fn field_qualification_upward(

@@ -265,7 +265,11 @@ pub(super) fn reconstruct(
             .is_some_and(|selected| {
                 let (_, selected_refs) = trace_ir::split_signature_references(&selected.signature);
                 let (_, candidate_refs) = trace_ir::split_signature_references(&b.signature);
-                !trace_ir::signature_references_compatible(selected_refs, candidate_refs)
+                !super::allocator_template_signatures_compatible(
+                    &selected.name,
+                    &selected.signature,
+                    &b.signature,
+                ) || !trace_ir::signature_references_compatible(selected_refs, candidate_refs)
             })
         {
             continue;

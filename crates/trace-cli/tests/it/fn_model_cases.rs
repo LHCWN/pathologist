@@ -2298,3 +2298,253 @@ auto* local() {
     )]);
     assert_allocator_return_candidates(dir.path(), &["specialized"]);
 }
+
+#[test]
+fn nested_allocator_specialization_uses_its_declared_owner() {
+    let dir = scratch(&[(
+        "nested.cpp",
+        r#"
+namespace app {
+struct Tag {};
+Tag primary, specialized;
+template<class T> struct Outer;
+template<> struct Outer<int> { template<class T> struct Inner; };
+template<> struct Outer<int>::Inner<int> {
+    template<class... P> static Tag* malloc(P... args, int value) { return &primary; }
+};
+template<> Tag* Outer<int>::Inner<int>::malloc(int) { return &specialized; }
+}
+auto* global = app::Outer<int>::Inner<int>::malloc<>(7);
+auto* local() { auto* p = app::Outer<int>::Inner<int>::malloc<>(7); return p; }
+"#,
+    )]);
+    assert_allocator_return_candidates(dir.path(), &["specialized"]);
+}
+
+#[test]
+fn allocator_specialization_arguments_can_be_deduced_from_wrapped_declarators() {
+    let dir = scratch(&[(
+        "wrapped.cpp",
+        r#"
+struct Tag {};
+Tag array[4];
+Tag* helper(int) { return nullptr; }
+namespace fn_result {
+template<class T> Tag* (*malloc(T))(int) { return nullptr; }
+template<> Tag* (*malloc(int))(int) { return &helper; }
+}
+namespace array_result {
+template<int N> Tag (*malloc(int))[N] { return nullptr; }
+template<> Tag (*malloc(int))[4] { return &array; }
+}
+void run() {
+    auto f = fn_result::malloc<int>(7);
+    f(0);
+    auto p = array_result::malloc<4>(7);
+}
+"#,
+    )]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let (pag, result) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    for name in ["fn_result::malloc", "array_result::malloc"] {
+        assert!(
+            result.call_edges.iter().any(|e| {
+                fn_name(&program, e.caller) == "run"
+                    && program.symbols.function_by_id(e.callee).is_some_and(|f| {
+                        f.name == name && f.allocator_specialization_args().is_some()
+                    })
+            }),
+            "{name}"
+        );
+    }
+    let p = local_variable(&program, "run", "p");
+    let array = pag.var_location[&only_variable(&program, "array")];
+    assert!(result.points_to[&pag.var_node[&p]].contains(&array));
+    assert_eq!(indirect_targets(&program, &result, "run"), ["helper"]);
+}
+
+#[test]
+fn allocator_specialization_pack_lengths_without_complete_primary_metadata() {
+    let dir = scratch(&[
+        (
+            "api.hpp",
+            r#"
+#pragma once
+struct Tag {};
+namespace deduced {
+template<class T, class... U> Tag* malloc(T);
+template<> Tag* malloc<int>(int);
+template<> Tag* malloc<int, long>(int);
+}
+struct Arena {
+    template<class... U> static Tag* malloc(int);
+    template<class T> static Tag* malloc(int, int);
+};
+template<> Tag* Arena::malloc<int>(int);
+template<> Tag* Arena::malloc<int, long>(int);
+"#,
+        ),
+        (
+            "caller.cpp",
+            r#"
+#include "api.hpp"
+Tag one, member_one;
+template<> Tag* deduced::malloc<int>(int) { return &one; }
+template<> Tag* Arena::malloc<int>(int) { return &member_one; }
+Tag* global = deduced::malloc<int, long>(7);
+Tag* member_global = Arena::malloc<int, long>(7);
+auto* local() { auto* p = deduced::malloc<int, long>(7); return p; }
+auto* member_local() { auto* p = Arena::malloc<int, long>(7); return p; }
+"#,
+        ),
+        (
+            "impl.cpp",
+            r#"
+#include "api.hpp"
+Tag two, member_two;
+template<> Tag* deduced::malloc<int, long>(int) { return &two; }
+template<> Tag* Arena::malloc<int, long>(int) { return &member_two; }
+"#,
+        ),
+    ]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let (pag, result) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    for (dst, tag) in [
+        (only_variable(&program, "global"), "two"),
+        (local_variable(&program, "local", "p"), "two"),
+        (only_variable(&program, "member_global"), "member_two"),
+        (local_variable(&program, "member_local", "p"), "member_two"),
+    ] {
+        let expected = pag.var_location[&only_variable(&program, tag)];
+        assert!(
+            result.points_to[&pag.var_node[&dst]].contains(&expected),
+            "{tag}"
+        );
+    }
+    for name in ["deduced::malloc", "Arena::malloc"] {
+        let mut lengths: Vec<_> = program
+            .symbols
+            .functions
+            .iter()
+            .filter(|f| f.is_defined && f.name == name)
+            .filter_map(|f| f.allocator_specialization_args().map(<[_]>::len))
+            .collect();
+        lengths.sort_unstable();
+        assert_eq!(lengths, [1, 2], "{name}");
+    }
+}
+
+#[test]
+fn allocator_primary_and_ordinary_functions_keep_distinct_symbols() {
+    let dir = scratch(&[(
+        "main.cpp",
+        r#"
+namespace app {
+struct Tag {};
+Tag expected, ordinary;
+Tag* malloc(int) { return &ordinary; }
+template<int N = 0> Tag* malloc(int);
+template<int N> Tag* malloc(int) { return &expected; }
+}
+auto* global = app::malloc<>(0);
+auto* local() { auto* p = app::malloc<>(0); return p; }
+"#,
+    )]);
+    assert_allocator_return_candidates(dir.path(), &["expected"]);
+}
+
+#[test]
+fn allocator_specialization_inherits_omitted_primary_default() {
+    let (program, analysis) = analyze_source(&[(
+        "main.cpp",
+        r#"
+namespace app {
+using Fn = void(*)();
+void hit() {}
+template<class T> Fn malloc(T, Fn callback = hit) { return nullptr; }
+template<> Fn malloc<int>(int, Fn callback) { return callback; }
+}
+auto callback = app::malloc<int>(0);
+void global_call() { callback(); }
+void local_call() { auto cb = app::malloc<int>(0); cb(); }
+"#,
+    )]);
+    for caller in ["global_call", "local_call"] {
+        assert_eq!(
+            indirect_targets(&program, &analysis, caller),
+            ["app::hit"],
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn allocator_result_type_comes_from_the_ranked_specialization() {
+    let (program, analysis) = analyze_source(&[(
+        "main.cpp",
+        r#"
+namespace app {
+struct A { void Touch() {} };
+struct B { void Touch() {} };
+A a;
+B b;
+template<class T> T* malloc(int) { return nullptr; }
+template<> A* malloc<A>(int) { return &a; }
+template<> B* malloc<B>(int) { return &b; }
+}
+void direct() { app::malloc<app::B>(0)->Touch(); }
+void via_auto() { auto* b = app::malloc<app::B>(0); b->Touch(); }
+"#,
+    )]);
+    for caller in ["direct", "via_auto"] {
+        assert!(
+            has_any_edge(&program, &analysis, caller, "app::B::Touch"),
+            "{caller}"
+        );
+        assert!(!has_any_edge(&program, &analysis, caller, "app::A::Touch"));
+    }
+}
+
+#[test]
+fn allocator_occurrence_binding_survives_a_model_override() {
+    use trace_analysis::{Effect, FnModel, FnModelSet};
+    let dir = scratch(&[(
+        "main.cpp",
+        r#"
+using Fn = void(*)();
+void right() {}
+void wrong() {}
+struct Arena {
+    static Fn malloc(int) { return right; }
+    static Fn malloc(void*) { return wrong; }
+};
+void run() { auto p = Arena::malloc(1); p(); }
+"#,
+    )]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let mut models = FnModelSet::builtin();
+    models.register(FnModel {
+        name: "malloc".into(),
+        effects: vec![Effect::ReturnHeap],
+    });
+    let (_, result) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            models: Arc::new(models),
+            ..Default::default()
+        },
+    );
+    assert_eq!(indirect_targets(&program, &result, "run"), ["right"]);
+}
