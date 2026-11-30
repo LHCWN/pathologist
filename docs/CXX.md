@@ -872,7 +872,9 @@ C++-aware only where it must be — everything else reuses the C machinery.
   `std::move` and forwarding through a known
   value or rvalue reference type yield rvalues. Dependent and unresolved
   forward types retain both possible categories, including `decltype` of
-  an uninstantiated forwarding-reference parameter. Copy initialization
+  an uninstantiated forwarding-reference parameter. A reference to a
+  dependent class specialization, such as `B<T>&&`, keeps its declared
+  class and rvalue category. Copy initialization
   retains possible constructor edges through comma and conditional glvalues
   with an unresolved forwarding category. Known receiver categories
   narrow ref-qualified members for call edges and return flow. Known

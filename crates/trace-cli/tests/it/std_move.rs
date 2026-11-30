@@ -1822,3 +1822,31 @@ void viable_move(Plain& a, Plain& b) { a = std::move(b); }
     assert_reference_target(&p, &a, "deleted_move", "S::operator=", false);
     assert!(!has_any_edge(&p, &a, "viable_move", "Plain::operator="));
 }
+
+#[test]
+fn dependent_class_rvalue_reference_preserves_explicit_base_referent() {
+    let (p, a) = analyze(
+        r#"
+template<class T> struct B {
+    void f() & {}
+    void f() && {}
+};
+template<class T> struct D : B<T> {
+    void f() && {}
+};
+template<class T> void run(B<T>&& x, D<T>& d) {
+    std::forward<decltype(x)>(d).f();
+}
+"#,
+    );
+    let targets: Vec<_> = a
+        .call_edges
+        .iter()
+        .filter_map(|edge| {
+            let target = p.symbols.function_by_id(edge.callee)?;
+            (p.symbols.function(edge.caller).name == "run" && target.name.ends_with("::f"))
+                .then_some((target.name.as_str(), target.ref_qualifier))
+        })
+        .collect();
+    assert_eq!(targets, [("B::f", Some(true))]);
+}

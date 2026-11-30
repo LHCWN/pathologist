@@ -9799,8 +9799,15 @@ fn lower_parameter(
         }
     }
     if ctx.is_cpp {
+        // A dependent class specialization such as B<T> still names the
+        // reference's class. A dependent alias without a known referent
+        // can still be a reference type.
+        let can_collapse = parameter_has_placeholder_type(ctx, node)
+            || (dependent
+                && !class_spelling_of_desc(program.types.get(type_id).desc.as_ref())
+                    .is_some_and(|name| program.types.declares_class(name)));
         if reference
-            && (dependent || parameter_has_placeholder_type(ctx, node))
+            && can_collapse
             && declarator.is_some_and(|decl| declarator_pointer_depth(decl) == 0)
             && !declaration_has_const(source, node)
             && !declaration_has_qualifier(source, node, "volatile")
