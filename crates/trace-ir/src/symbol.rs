@@ -230,6 +230,42 @@ pub fn specialization_identity(arguments: &[Option<AllocatorTemplateArgument>]) 
     identity
 }
 
+/// Compare exported allocator specialization slots. Nested type arguments
+/// can contain commas of their own.
+pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
+    fn arguments(marker: &str) -> Option<impl Iterator<Item = &str>> {
+        let list = marker.strip_prefix("<specialized<")?.strip_suffix(">>")?;
+        let mut depth = 0i32;
+        Some(list.split(move |ch| match ch {
+            '<' | '(' | '[' | '{' => {
+                depth += 1;
+                false
+            }
+            '>' | ')' | ']' | '}' => {
+                depth -= 1;
+                false
+            }
+            ',' => depth == 0,
+            _ => false,
+        }))
+    }
+
+    let (Some(a), Some(b)) = (arguments(a), arguments(b)) else {
+        return false;
+    };
+    let mut b = b;
+    a.into_iter().all(|a| {
+        b.next().is_some_and(|b| {
+            a == b
+                || a == "?"
+                || b == "?"
+                // A fixed integral argument carries only its value.
+                || a.split_once(':').is_some_and(|(value, _)| value == b && b.parse::<i128>().is_ok())
+                || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())
+        })
+    }) && b.next().is_none()
+}
+
 /// Extra declaration facts for matching allocator template-ids.
 #[derive(Debug, Clone)]
 pub enum AllocatorTemplate {
@@ -249,8 +285,8 @@ pub enum AllocatorTemplate {
         /// Arguments cannot be deduced or filled by defaults.
         written_arguments_complete: bool,
     },
-    /// Written arguments before any unknown-length expansion, completed
-    /// when the remaining types can be read directly from the declaration.
+    /// Written arguments before any unknown-length expansion. A known
+    /// fixed-arity primary supplies missing slots, which may remain unresolved.
     Specialization {
         arguments: Box<[Option<AllocatorTemplateArgument>]>,
         complete: bool,

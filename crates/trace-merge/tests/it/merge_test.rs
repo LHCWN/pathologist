@@ -5234,3 +5234,135 @@ fn legacy_allocator_signature_relinks_to_a_marked_template() {
         ]
     );
 }
+
+#[test]
+fn relink_allocator_specialization_with_an_unresolved_argument() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, source) in [
+        (
+            "caller",
+            r#"
+namespace app {
+template<int N> int* malloc(int);
+template<> int* malloc<1 + 1>(int);
+}
+void unresolved() { app::malloc<1 + 1>(0); }
+"#,
+        ),
+        (
+            "different",
+            r#"
+namespace app {
+template<int N> int* malloc(int);
+template<> int* malloc<3>(int);
+}
+void different() { app::malloc<3>(0); }
+"#,
+        ),
+        (
+            "provider",
+            r#"
+namespace app {
+template<int N> int* malloc(int);
+template<> int* malloc<2>(int) { return nullptr; }
+}
+"#,
+        ),
+    ] {
+        let root = dir.path().join(name);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("input.cpp"), source).unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&root, &db);
+        inputs.push(db);
+    }
+    let out = dir.path().join("merged.db");
+    merge_databases(
+        &inputs,
+        &MergeOptions {
+            output: out.clone(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    let conn = Connection::open(out).unwrap();
+    for (caller, identity) in [
+        ("unresolved", Some("app::malloc(int) <specialized<2>>")),
+        ("different", None),
+    ] {
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.signature FROM call_edges e
+                 JOIN functions a ON a.id = e.caller_fn_id
+                 JOIN functions b ON b.id = e.callee_fn_id
+                 WHERE a.name = ?1 AND b.name = 'app::malloc' AND b.is_defined = 1",
+            )
+            .unwrap();
+        let targets: Vec<String> = stmt
+            .query_map([caller], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            targets,
+            identity.into_iter().collect::<Vec<_>>(),
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn mixed_allocator_signature_versions_prefer_strong_ordinary_definitions() {
+    for legacy_input in ["caller", "provider"] {
+        let dir = tempdir().unwrap();
+        let mut inputs = Vec::new();
+        for (name, source) in [
+            ("caller", "namespace app { __attribute__((weak)) int* malloc(int) { return nullptr; } }\nvoid run() { app::malloc(0); }"),
+            ("provider", "namespace app { int* malloc(int) { return nullptr; } }"),
+        ] {
+            let root = dir.path().join(name);
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("input.cpp"), source).unwrap();
+            let db = dir.path().join(format!("{name}.db"));
+            analyze_repo(&root, &db);
+            if name == legacy_input {
+                let conn = Connection::open(&db).unwrap();
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE functions SET signature = 'app::malloc(int)'
+                         WHERE signature = 'app::malloc(int) <ordinary>'",
+                        [],
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+            inputs.push(db);
+        }
+        let out = dir.path().join("merged.db");
+        merge_databases(
+            &inputs,
+            &MergeOptions {
+                output: out.clone(),
+                verbose: false,
+            },
+        )
+        .unwrap();
+        let conn = Connection::open(out).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.is_weak FROM call_edges e
+                 JOIN functions a ON a.id = e.caller_fn_id
+                 JOIN functions b ON b.id = e.callee_fn_id
+                 WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1",
+            )
+            .unwrap();
+        let strengths: Vec<i64> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(strengths, [0], "legacy {legacy_input}");
+    }
+}

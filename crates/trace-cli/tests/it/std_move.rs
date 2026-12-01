@@ -1991,12 +1991,20 @@ struct B {
     B& operator=(const B&) { return *this; }
     B& operator=(B&&) = default;
 };
+union Variant { int x; NoMove m; };
+struct C {
+    Variant v;
+    C& operator=(const C&) { return *this; }
+    C& operator=(C&&) = default;
+};
+void named_union(C& a, C& b) { a = std::move(b); }
 void wrapped(A& a, A& b) { a = std::move(b); }
 void anonymous(B& a, B& b) { a = std::move(b); }
 "#,
     );
     assert_reference_target(&p, &a, "wrapped", "A::operator=", false);
     assert_reference_target(&p, &a, "anonymous", "B::operator=", false);
+    assert_reference_target(&p, &a, "named_union", "C::operator=", false);
 }
 
 #[test]
@@ -2044,4 +2052,43 @@ void pointer(int& n) {
         [(true, Some(true))]
     );
     assert_reference_target(&p, &a, "pointer", "pick", true);
+}
+
+#[test]
+fn forwarding_member_decltype_preserves_static_and_dependent_references() {
+    let (p, a) = analyze(
+        r#"
+struct M {
+    void pick() & {}
+    void pick() && {}
+};
+struct H {
+    static M& ref;
+    static M&& rref;
+    static M value;
+};
+void static_reference(H& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+void static_rvalue_reference(H& h) { std::forward<decltype(h.rref)>(h.rref).pick(); }
+void static_value(H& h) { std::forward<decltype(h.value)>(h.value).pick(); }
+
+template<class T> struct Ref { using type = M&; };
+template<class T> struct Dependent { typename Ref<T>::type&& ref; };
+template<class T> void dependent(Dependent<T>& h, M& obj) {
+    std::forward<decltype(h.ref)>(obj).pick();
+}
+"#,
+    );
+    for (caller, rvalue) in [
+        ("static_reference", false),
+        ("static_rvalue_reference", true),
+        ("static_value", true),
+    ] {
+        assert_eq!(
+            method_qualifiers(&p, &a, caller, "M::pick"),
+            [(false, Some(rvalue))],
+            "{caller}"
+        );
+    }
+    let candidates = method_qualifiers(&p, &a, "dependent", "M::pick");
+    assert!(candidates.contains(&(false, Some(false))), "{candidates:?}");
 }

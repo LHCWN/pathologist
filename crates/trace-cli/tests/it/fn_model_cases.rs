@@ -2730,3 +2730,39 @@ void run() { auto p = Arena::malloc(1); p(); }
     );
     assert_eq!(indirect_targets(&program, &result, "run"), ["right"]);
 }
+
+#[test]
+fn allocator_specialization_matches_a_fixed_arity_deduced_suffix_across_tus() {
+    let (program, result) = analyze_source(&[
+        (
+            "api.hpp",
+            r#"
+#pragma once
+namespace app {
+using Fn = void (*)();
+template<class T, class U> Fn malloc(T, U*);
+template<> Fn malloc<int>(int, long*);
+}
+"#,
+        ),
+        (
+            "caller.cpp",
+            r#"
+#include "api.hpp"
+void run(long* arg) {
+    app::Fn cb = app::malloc<int>(7, arg);
+    cb();
+}
+"#,
+        ),
+        (
+            "provider.cpp",
+            r#"
+#include "api.hpp"
+void callback() {}
+template<> app::Fn app::malloc<int, long>(int, long*) { return callback; }
+"#,
+        ),
+    ]);
+    assert!(has_any_edge(&program, &result, "run", "callback"));
+}

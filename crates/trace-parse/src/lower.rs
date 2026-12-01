@@ -6590,14 +6590,9 @@ fn lower_struct_specifier(
                                         cv,
                                         is_mutable,
                                         is_reference: is_ref,
-                                        is_rvalue_reference: is_ref
-                                            && declared_reference_kind(
-                                                program,
-                                                ctx,
-                                                source,
-                                                Some(declarator),
-                                                child.cached_field("type"),
-                                            ) == Some(true),
+                                        reference_category: data_member_reference_category(
+                                            program, ctx, source, child, declarator,
+                                        ),
                                     },
                                 );
                                 if declaration_callable_returns_reference(
@@ -6733,6 +6728,18 @@ fn register_static_data_member(
                 true,
             );
             program.var_qualifications.insert(var_id, cv);
+            let reference_category =
+                data_member_reference_category(program, ctx, source, field, decl);
+            program.types.note_field_qualification(
+                cls_qual,
+                &name,
+                trace_ir::FieldQualification {
+                    cv,
+                    is_reference: is_ref,
+                    reference_category,
+                    ..Default::default()
+                },
+            );
         }
         program.symbols.add_variable(Variable {
             temp: None,
@@ -6754,6 +6761,33 @@ fn register_static_data_member(
             is_pointer: is_fn_ptr || is_ptr,
         });
     }
+}
+
+/// A written `&&` can collapse through a dependent member type or alias.
+fn data_member_reference_category(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    field: Node,
+    decl: Node,
+) -> Option<bool> {
+    let ty = field.cached_field("type");
+    let category = declared_reference_kind(program, ctx, source, Some(decl), ty)?;
+    if category
+        && ty.is_some_and(|ty| {
+            if ty.cached_kind() == "template_type"
+                && ty.cached_field("name").is_some_and(|name| {
+                    declared_tag_in_scope(program, ctx, node_text(source, &name)).is_some()
+                })
+            {
+                return false;
+            }
+            return_is_dependent(ctx, source, field)
+        })
+    {
+        return None;
+    }
+    Some(category)
 }
 
 /// The declarators of a `field_declaration`, each with the `default_value`
@@ -27943,11 +27977,11 @@ fn decltype_reference_kind(
     }
     if operand.cached_kind() == "field_expression" {
         let qualification = member_declared_qualification(program, ctx, source, operand)?;
-        return Some(
-            qualification
-                .is_reference
-                .then_some(qualification.is_rvalue_reference),
-        );
+        return if qualification.is_reference {
+            qualification.reference_category.map(Some)
+        } else {
+            Some(None)
+        };
     }
     if let Some(rvalue) = initializer_glvalue(program, ctx, source, operand) {
         return rvalue.map(Some);
@@ -28303,6 +28337,15 @@ fn allocator_template_metadata(
             {
                 args.extend(suffix.into_iter().map(Some));
                 complete = true;
+            } else if let Some(trace_ir::AllocatorTemplate::Primary {
+                deduced_types,
+                trailing_pack: false,
+                ..
+            }) = primary.and_then(|primary| primary.allocator_template.as_deref())
+            {
+                // A fixed-arity primary determines the number of slots even
+                // when the declaration cannot supply the deduced suffix.
+                args.resize(args.len().max(deduced_types.len()), None);
             }
         }
         return Some(Box::new(trace_ir::AllocatorTemplate::Specialization {
@@ -32907,10 +32950,11 @@ fn member_declared_qualification(
     field: Node,
 ) -> Option<trace_ir::FieldQualification> {
     if let Some(var) = static_member_access(program, ctx, source, field) {
-        return Some(trace_ir::FieldQualification {
-            cv: var_cv(program, ctx, var),
-            ..Default::default()
-        });
+        let member = program.symbols.variable(var);
+        let (class, name) = member.qualified_name.as_deref()?.rsplit_once("::")?;
+        let mut qualification = program.types.field_qualification(class, name)?;
+        qualification.cv = var_cv(program, ctx, var);
+        return Some(qualification);
     }
     let base = field.cached_field("argument")?;
     let class = if is_arrow_access(field) {

@@ -874,7 +874,9 @@ C++-aware only where it must be — everything else reuses the C machinery.
   A resolved `decltype` supplies the referent
   type and qualification, including applicable explicit qualifiers.
   Unparenthesized member access uses the member's declared type, including
-  its reference category and qualifiers.
+  its reference category and qualifiers, for both instance and static members.
+  A member's written `&&` leaves the category unresolved when its dependent
+  type can still collapse to an lvalue reference.
   `std::move` and forwarding through a known
   value or rvalue reference type yield rvalues. Dependent and unresolved
   forward types retain both possible categories, including `decltype` of
