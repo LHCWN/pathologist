@@ -486,6 +486,19 @@ pub fn split_signature_references(signature: &str) -> (&str, &str) {
         .unwrap_or((signature, ""))
 }
 
+/// Separate the written parameter signature and its optional template identity.
+pub fn split_signature_template_identity(storage: &str) -> (&str, Option<&str>) {
+    if let Some((bare, _)) = storage.rsplit_once(" <specialized") {
+        return (bare, Some(&storage[bare.len() + 1..]));
+    }
+    for marker in [" <template>", " <ordinary>"] {
+        if let Some(bare) = storage.strip_suffix(marker) {
+            return (bare, Some(marker.trim_start()));
+        }
+    }
+    (storage, None)
+}
+
 /// Missing facts, including all reference information in older databases,
 /// leave an overload compatible for name or storage-signature fallback.
 /// Compare only shared slots here. Exact storage matching checks arity as
@@ -674,13 +687,14 @@ pub struct CvQualification {
     pub pointee_const: Option<bool>,
 }
 
-/// Qualification of a non-static data member on its declaring class.
+/// Qualification of a data member on its declaring class.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FieldQualification {
     pub cv: CvQualification,
     pub is_mutable: bool,
     pub is_reference: bool,
-    pub is_rvalue_reference: bool,
+    /// The declared category of a reference, if known after collapsing.
+    pub reference_category: Option<bool>,
 }
 
 type ContainerMembers = BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>;

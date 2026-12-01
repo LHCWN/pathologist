@@ -469,7 +469,10 @@ fn prefer_definitions(
         let mut signatures: FxHashMap<_, Vec<_>> = FxHashMap::default();
         for def in strong {
             let (signature, references) = trace_ir::split_signature_references(&def.signature);
-            signatures.entry(signature).or_default().push(references);
+            signatures
+                .entry(ordinary_signature(signature))
+                .or_default()
+                .push(references);
         }
         return candidates
             .into_iter()
@@ -478,11 +481,13 @@ fn prefer_definitions(
                     return true;
                 }
                 let (signature, references) = trace_ir::split_signature_references(&def.signature);
-                !signatures.get(signature).is_some_and(|forms| {
-                    forms
-                        .iter()
-                        .any(|form| trace_ir::signature_references_compatible(form, references))
-                })
+                !signatures
+                    .get(ordinary_signature(signature))
+                    .is_some_and(|forms| {
+                        forms
+                            .iter()
+                            .any(|form| trace_ir::signature_references_compatible(form, references))
+                    })
             })
             .collect();
     }
@@ -504,18 +509,13 @@ fn prefer_definitions(
     }
 }
 
-/// Separate the allocator identity from the written storage signature.
+/// A legacy ordinary signature can compete with its marked counterpart.
+fn ordinary_signature(storage: &str) -> &str {
+    storage.strip_suffix(" <ordinary>").unwrap_or(storage)
+}
+
 fn allocator_signature_parts(signature: &str) -> (&str, Option<&str>) {
-    let (storage, _) = trace_ir::split_signature_references(signature);
-    if let Some((bare, _)) = storage.rsplit_once(" <specialized") {
-        return (bare, Some(&storage[bare.len() + 1..]));
-    }
-    for marker in [" <template>", " <ordinary>"] {
-        if let Some(bare) = storage.strip_suffix(marker) {
-            return (bare, Some(marker.trim_start()));
-        }
-    }
-    (storage, None)
+    trace_ir::split_signature_template_identity(trace_ir::split_signature_references(signature).0)
 }
 
 /// Known allocator identities must agree. Legacy rows lack the identity
@@ -531,6 +531,7 @@ fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> boo
             a == b
                 || (a == "<specialized>" && b.starts_with("<specialized<"))
                 || (b == "<specialized>" && a.starts_with("<specialized<"))
+                || trace_ir::exported_specialization_arguments_compatible(a, b)
         }
         (None, None | Some("<ordinary>")) | (Some("<ordinary>"), None) => true,
         _ => a_storage == b_storage,
@@ -542,11 +543,11 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
     let name = signature
         .split_once('(')
         .map_or(signature, |(name, _)| name);
-    let bare_sig = allocator_signature_parts(signature).0;
-    let bare_sig = bare_sig
+    let storage = trace_ir::split_signature_template_identity(signature).0;
+    let bare_sig = storage
         .strip_suffix(" &&")
-        .or_else(|| bare_sig.strip_suffix(" &"))
-        .unwrap_or(bare_sig);
+        .or_else(|| storage.strip_suffix(" &"))
+        .unwrap_or(storage);
     let bare_sig = bare_sig.strip_suffix(" const").unwrap_or(bare_sig);
     if !signature.contains('(') || bare_sig.ends_with("(...)") {
         return (
@@ -568,10 +569,10 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         let (candidate, candidate_references) =
             trace_ir::split_signature_references(&def.signature);
         if trace_ir::signature_references_compatible(references, candidate_references) {
-            if candidate == signature {
+            if ordinary_signature(candidate) == ordinary_signature(signature) {
                 same_type.push(def);
             } else if trace_ir::is_allocator_name(name)
-                && allocator_signature_parts(candidate).0 == allocator_signature_parts(signature).0
+                && trace_ir::split_signature_template_identity(candidate).0 == storage
             {
                 same_storage.push(def);
             } else {

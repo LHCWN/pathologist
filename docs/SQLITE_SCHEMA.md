@@ -477,16 +477,18 @@ query them.
 The signature marks C++ member templates and free allocator templates with
 ` <template>`. Ordinary allocator declarations and definitions use
 ` <ordinary>`. Allocator specializations use ` <specialized<args>>`, with
-`?` for an unresolved written argument. The identity includes arguments
-that lowering can deduce directly from the formal parameters. An empty
-identity uses ` <specialized>` when the declaration relies entirely on
-deduction. A deduced integral argument includes its type, for example
+`?` for an unresolved argument. The identity includes arguments that lowering
+can deduce directly from the formal parameters. A known fixed-arity primary
+supplies unresolved slots for omitted arguments that lowering cannot deduce.
+An empty identity uses ` <specialized>` when there are no recorded slots. A deduced integral argument includes its type, for example
 `1:Int` or `1:UnsignedInt`. Cross-database name fallback for allocator calls
 requires compatible template identity. A specialization with an unwritten
-template argument list can match another specialization. Older unmarked
-allocator signatures can match a marked template with the same storage
-and compatible reference bindings. They can still use same-name fallback
-for ordinary allocator definitions.
+template argument list with no recorded slots can match another specialization.
+An unresolved slot matches a concrete argument in the same position. Older
+unmarked allocator signatures can match a marked template with the same storage
+and compatible reference bindings. For ordinary definitions, marked and
+unmarked signatures with matching storage and compatible bindings compete in
+the same strong-over-weak selection.
 
 The optional signature suffix ` [refs=...]` lists explicit parameter bindings
 in declaration order. `&` and `&&` record lvalue and rvalue references,
