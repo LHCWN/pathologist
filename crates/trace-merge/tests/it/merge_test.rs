@@ -4993,10 +4993,10 @@ template<> int* realloc<int>(int, long*);
 }
 void partially_written() { app::realloc<int, long*>(0, nullptr); }
 namespace app {
-template<class T, class U> int* calloc(T, U&);
-template<> int* calloc<int>(int, long&);
+template<class T, class U> int* calloc(T, const U&);
+template<> int* calloc<int>(int, const long&);
 }
-void reference_argument(long& value) { app::calloc<int, long>(0, value); }
+void reference_argument(const long& value) { app::calloc<int, long>(0, value); }
 "#,
         ),
         (
@@ -5012,8 +5012,8 @@ template<> int* calloc<int>(int) { return nullptr; }
 template<class T, class U> int* realloc(T, U);
 template<> int* realloc<int, short>(int, short) { return nullptr; }
 template<> int* realloc<int, long*>(int, long*) { return nullptr; }
-template<class T, class U> int* calloc(T, U&);
-template<> int* calloc<int, long>(int, long&) { return nullptr; }
+template<class T, class U> int* calloc(T, const U&);
+template<> int* calloc<int, long>(int, const long&) { return nullptr; }
 }
 "#,
         ),
@@ -5079,7 +5079,7 @@ template<> int* calloc<int, long>(int, long&) { return nullptr; }
             ),
             (
                 "reference_argument".into(),
-                "app::calloc(int, long*) <specialized<int,long>> [refs=-,&]".into(),
+                "app::calloc(int, long*) <specialized<int,long>> [refs=-,const&]".into(),
                 14
             ),
             (
