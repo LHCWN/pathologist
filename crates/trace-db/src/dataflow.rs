@@ -549,7 +549,7 @@ pub fn dataflow_view(
         let name: Option<String> = r.get(6)?;
         let storage: Option<String> = r.get(7)?;
         let synthetic: Option<bool> = r.get(8)?;
-        let function_entity = kind == "loc" && detail == "function";
+        let function_entity = kind == "loc" && matches!(detail.as_str(), "function" | "bound");
         let path = r
             .get::<_, Option<String>>(if function_entity { 13 } else { 9 })?
             .unwrap_or_default();
@@ -587,7 +587,7 @@ pub fn dataflow_view(
             id: PagNodeId(id as u32),
             var_id: vid.map(|id| VarId(id as u32)),
             fn_id: owner.map(|id| FnId(id as u32)),
-            name: if detail == "function" {
+            name: if function_entity {
                 fn_name.clone().unwrap_or(label)
             } else if detail == "field" {
                 format!("field {label}")
@@ -606,7 +606,7 @@ pub fn dataflow_view(
                 "null_pointer"
             } else if detail == "string_lit" {
                 "constant"
-            } else if detail == "function" {
+            } else if function_entity {
                 "function"
             } else {
                 kind.as_str()
@@ -3271,9 +3271,9 @@ mod tests {
             INSERT INTO functions(id,name,file_id,line_start,line_end,linkage,signature,is_defined,target_id) VALUES(1,'f',0,20,30,'internal','f()',1,1);
             INSERT INTO variables(id,name,kind,fn_id,type_id,file_id,line,col) VALUES(8,'other','param',1,0,0,20,1);
             INSERT INTO call_sites(id,caller_fn_id,file_id,line,col,callee_text,is_direct) VALUES(0,0,0,10,3,'clear',1);
-            INSERT INTO flow_nodes(id,kind,label,detail,fn_id,call_site_id) VALUES(8,'terminator','clear clears arg0','',0,0),(9,'loc','allocation','heap',0,NULL),(10,'loc','constant','string_lit',NULL,NULL),(11,'loc','f','function',1,NULL);
+            INSERT INTO flow_nodes(id,kind,label,detail,fn_id,call_site_id) VALUES(8,'terminator','clear clears arg0','',0,0),(9,'loc','allocation','heap',0,NULL),(10,'loc','constant','string_lit',NULL,NULL),(11,'loc','f','function',1,NULL),(14,'loc','bind:f','bound',1,NULL);
             INSERT INTO flow_nodes(id,kind,label,var_id,fn_id) VALUES(12,'var','other',8,1);
-            INSERT INTO flow_edges VALUES(20,0,8,'terminates'),(21,9,0,'addr_of'),(22,10,0,'addr_of'),(23,11,0,'addr_of'),(24,0,12,'copy');").unwrap();
+            INSERT INTO flow_edges VALUES(20,0,8,'terminates'),(21,9,0,'addr_of'),(22,10,0,'addr_of'),(23,11,0,'addr_of'),(24,0,12,'copy'),(26,14,0,'addr_of');").unwrap();
         let down = dataflow_view(&conn, &[symbol(&conn, "a")], Direction::Down, 3).unwrap();
         assert_eq!(down.scopes["fn:0"].target_id, Some(TargetId(0)));
         assert_eq!(down.scopes["fn:1"].target_id, Some(TargetId(1)));
@@ -3300,7 +3300,12 @@ mod tests {
             assert_eq!(resolved.nodes[&PagNodeId(id)].targets[0].name, "f");
         }
         let up = dataflow_view(&conn, &[symbol(&conn, "a")], Direction::Up, 3).unwrap();
-        for (id, kind) in [(9, "allocation"), (10, "constant"), (11, "function")] {
+        for (id, kind) in [
+            (9, "allocation"),
+            (10, "constant"),
+            (11, "function"),
+            (14, "function"),
+        ] {
             assert_eq!(up.nodes[&PagNodeId(id)].kind, kind);
             if kind == "function" {
                 let entity = &up.nodes[&PagNodeId(id)];
@@ -3326,7 +3331,7 @@ mod tests {
                     .iter()
                     .any(|node| node["kind"] == "function" && node["location"]["line"] == 20));
                 let dot = render_dataflow(&up, RenderFormat::Graphviz, &meta);
-                assert!(dot.lines().any(|line| line.contains("n11 [")
+                assert!(dot.lines().any(|line| line.contains(&format!("n{id} ["))
                     && line.contains("path=\"/src/main.c\", line=20, col=0")));
             }
         }

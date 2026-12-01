@@ -24,6 +24,36 @@ pub enum ReturnFlow {
     LvalueAddress(Box<ReturnFlow>),
 }
 
+/// A callable supplied to `std::bind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindTarget {
+    Function(FnId),
+    Value(VarId),
+}
+
+/// One argument a `std::bind` holds for the callable it wraps
+/// ([`FlowConstraint::BindCallable`]; docs/IR.md, "Bound callables").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundArg {
+    /// A value the binder keeps, passed to the callable as it was written.
+    Stored(VarId),
+    /// A temporary holding an explicit address such as `&x`.
+    AddressOf(VarId),
+    /// A member address represented by its base variable when lowering
+    /// cannot construct a precise field or element address.
+    MemberAddress(VarId),
+    /// A trailing expansion supplying any number of arguments.
+    Pack(VarId),
+    /// A named function passed as a stored argument.
+    Function(FnId),
+    /// `std::placeholders::_n`, which the invocation's argument `n` fills
+    /// (`n` is 1-based, as it is spelled).
+    Placeholder(u32),
+    /// An argument the site records no value for (a literal): it holds its
+    /// position in the callable's parameters but supplies no value.
+    Opaque,
+}
+
 /// Storage identity for a container with index-insensitive element flow.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContainerOwner {
@@ -121,6 +151,16 @@ pub enum FlowConstraint {
     /// raw pointer, whose pointee type filters the admitted locations. See
     /// `docs/IR.md`, "Smart-pointer unwrap".
     UnwrapPointer { dst: VarId, src: VarId },
+    /// `dst` holds the callable `std::bind` built, with `args` bound in order.
+    /// The solver reads the receiver from the first argument when the
+    /// resolved function needs one. The bind
+    /// itself runs nothing; the callable runs where `dst` is invoked. See
+    /// `docs/IR.md`, "Bound callables".
+    BindCallable {
+        dst: VarId,
+        target: BindTarget,
+        args: Vec<BoundArg>,
+    },
 }
 
 impl FlowConstraint {
@@ -137,6 +177,13 @@ impl FlowConstraint {
                 (dst, container_owner_var(owner))
             }
             FlowConstraint::CallReturnIndirect { dst, callee_var } => (dst, Some(callee_var)),
+            FlowConstraint::BindCallable { dst, target, .. } => (
+                dst,
+                match target {
+                    BindTarget::Function(_) => None,
+                    BindTarget::Value(var) => Some(var),
+                },
+            ),
             FlowConstraint::ArrayFnMember { array, .. } => (array, None),
             FlowConstraint::AddrOfFn { dst, .. }
             | FlowConstraint::CallReturn { dst, .. }
@@ -154,6 +201,24 @@ impl FlowConstraint {
         std::iter::once(first)
             .chain(second)
             .chain(arguments.iter().map(|(_, var)| *var))
+            .chain(self.held_vars())
+    }
+
+    /// The variables this constraint holds besides its operands: a bound
+    /// callable's stored arguments (including any receiver), which are values of the
+    /// function the bind is written in. Empty for every other kind.
+    pub fn held_vars(&self) -> impl Iterator<Item = VarId> + '_ {
+        let args: &[BoundArg] = match self {
+            FlowConstraint::BindCallable { args, .. } => args,
+            _ => &[],
+        };
+        args.iter().copied().filter_map(|arg| match arg {
+            BoundArg::Stored(var)
+            | BoundArg::AddressOf(var)
+            | BoundArg::MemberAddress(var)
+            | BoundArg::Pack(var) => Some(var),
+            BoundArg::Function(_) | BoundArg::Placeholder(_) | BoundArg::Opaque => None,
+        })
     }
 }
 
