@@ -239,6 +239,8 @@ pub enum AllocatorTemplate {
         /// Explicit formal slots that directly spell a type template
         /// parameter as their whole type, indexed by template argument.
         direct_type_formals: Box<[Option<usize>]>,
+        /// Explicit formals whose declared types are independent of template arguments.
+        fixed_formal_types: Box<[bool]>,
         /// The final template parameter is a pack.
         trailing_pack: bool,
         /// The known layout expands the pack once into each function slot.
