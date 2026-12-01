@@ -2482,6 +2482,41 @@ template<> app::Tag* app::malloc<int, long>(int, long) { return &expected; }
 }
 
 #[test]
+fn allocator_specialization_matches_a_redeclaration_with_a_deduced_pointer_argument() {
+    let dir = scratch(&[
+        (
+            "api.hpp",
+            r#"
+#pragma once
+namespace app {
+struct Tag {};
+template<class T, class U> Tag* malloc(T, U);
+template<class T> Tag* malloc(T, T, T);
+template<> Tag* malloc<int>(int, long*);
+}
+"#,
+        ),
+        (
+            "caller.cpp",
+            r#"
+#include "api.hpp"
+auto* global = app::malloc<int, long*>(7, nullptr);
+auto* local() { auto* p = app::malloc<int, long*>(7, nullptr); return p; }
+"#,
+        ),
+        (
+            "impl.cpp",
+            r#"
+#include "api.hpp"
+app::Tag expected;
+template<> app::Tag* app::malloc<int, long*>(int, long*) { return &expected; }
+"#,
+        ),
+    ]);
+    assert_allocator_return_candidates(dir.path(), &["expected"]);
+}
+
+#[test]
 fn allocator_primary_and_ordinary_functions_keep_distinct_symbols() {
     let dir = scratch(&[(
         "main.cpp",
@@ -2510,6 +2545,7 @@ using Fn = void(*)();
 void hit() {}
 template<class T> Fn malloc(T, Fn callback = hit) { return nullptr; }
 template<class T> Fn malloc(T, T, T) { return nullptr; }
+template<class T> Fn malloc(T, int) { return nullptr; }
 template<> Fn malloc<int>(int, Fn callback) { return callback; }
 }
 auto callback = app::malloc<int>(0);

@@ -27695,6 +27695,23 @@ fn allocator_template_metadata(
         } else {
             direct_allocator_type_formals(source, decl, template)
         },
+        fixed_formal_types: find_params(decl).map_or_else(Box::default, |params| {
+            let enclosing: Vec<_> = ancestors(ctx, decl).collect();
+            params
+                .named_children(&mut params.walk())
+                .filter(|&param| declares_fixed_parameter(source, param))
+                .map(|param| {
+                    !param.has_error()
+                        && !spelling_names_dependent_type(
+                            ctx,
+                            source,
+                            &enclosing,
+                            node_text(source, &param),
+                            0,
+                        )
+                })
+                .collect()
+        }),
         trailing_pack: pack,
         pack_expands_into_parameters: non_deduced_pack,
         written_arguments_complete: !defaults
@@ -27781,11 +27798,16 @@ fn deduced_allocator_argument_suffix(
         .iter()
         .map(|&slot| {
             let formal = *formals.get(slot?)?;
-            bare_allocator_parameter_type(formal)?;
             let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
-            // A cv-qualified or reference alias does not directly identify
-            // the by-value template argument.
-            if spelling.contains(['*', '&']) || strip_cv(&spelling) != spelling {
+            // Pointee qualifiers belong to the argument. A top-level
+            // qualifier or array/function adjustment obscures the original
+            // argument, and a reference is not deduced for a by-value formal.
+            if spelling.contains(['&', '(', ')', '[', ']'])
+                || spelling.rsplit_once('*').map_or_else(
+                    || strip_cv(&spelling) != spelling,
+                    |(_, outer)| !outer.trim().is_empty(),
+                )
+            {
                 return None;
             }
             concrete_allocator_type_argument(program, spelling)
@@ -27999,6 +28021,43 @@ fn allocator_primary_arity_compatible(candidate: &trace_ir::Function, formals: u
     })
 }
 
+fn allocator_primary_formals_compatible(
+    program: &Program,
+    primary: &Function,
+    specialization: &Function,
+) -> bool {
+    let Some(trace_ir::AllocatorTemplate::Primary {
+        fixed_formal_types, ..
+    }) = primary.allocator_template.as_deref()
+    else {
+        return true;
+    };
+    if !primary.pack_positions.is_empty() {
+        return true;
+    }
+    let (Some(primary_params), Some(specialized_params)) = (
+        program.symbols.explicit_params(primary),
+        program.symbols.explicit_params(specialization),
+    ) else {
+        return true;
+    };
+    fixed_formal_types.iter().enumerate().all(|(slot, &fixed)| {
+        !fixed
+            || primary_params
+                .get(slot)
+                .zip(specialized_params.get(slot))
+                .is_none_or(|(a, b)| {
+                    trace_ir::same_param_type_or_unresolved(&program.types, a, b)
+                        || trace_ir::spelled_alike(
+                            &program.types,
+                            program.types.get(a).desc.as_ref(),
+                            program.types.get(b).desc.as_ref(),
+                            trace_ir::SpellingTolerance::Registration,
+                        )
+                })
+    })
+}
+
 /// Explicit specializations inherit their primary's default argument expressions.
 fn allocator_default_source(program: &Program, ctx: &LowerContext, callee: FnId) -> FnId {
     let function = program.symbols.function(callee);
@@ -28008,13 +28067,13 @@ fn allocator_default_source(program: &Program, ctx: &LowerContext, callee: FnId)
     let mut candidates = program
         .symbols
         .resolve_function_candidates(&function.name, Some(ctx.current_file));
-    // An overload with an incompatible formal arity does not prevent
-    // identifying the primary.
-    if let Some(formals) = function.explicit_arity {
-        candidates.retain(|&id| {
-            allocator_primary_arity_compatible(program.symbols.function(id), formals)
-        });
-    }
+    candidates.retain(|&id| {
+        let primary = program.symbols.function(id);
+        function
+            .explicit_arity
+            .is_none_or(|formals| allocator_primary_arity_compatible(primary, formals))
+            && allocator_primary_formals_compatible(program, primary, function)
+    });
     sole_allocator_primary(program, &candidates)
         .filter(|primary| primary.pack_positions.is_empty())
         .map_or(callee, |primary| primary.id)

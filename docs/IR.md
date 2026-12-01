@@ -175,9 +175,10 @@ be deduced from its type specifier and full declarator or supplied by defaults g
 each specialization a complete written list. This distinguishes
 specializations with different pack lengths. For a primary unique among
 overloads with a compatible formal arity, lowering can complete trailing
-deduced type arguments from explicit formals that directly name those
-type parameters. This gives declarations that spell out those arguments
-the same identity. Different nonempty written list lengths stay separate
+deduced type arguments from by-value formals that directly name those
+type parameters. The specialization's formal may provide a concrete pointer
+type, including its pointee qualifiers. This gives declarations that spell
+out those arguments the same identity. Different nonempty written list lengths stay separate
 when lowering cannot complete the arguments. Unresolved, potentially
 deducible, and defaulted arguments retain possible matches. Lowering
 retains the selected C++ declarations and the values lowered for each
@@ -188,7 +189,9 @@ directly to their own formal slots. A selected specialization uses default
 expressions from its identified primary when their formal slots align.
 Overloads with an incompatible formal arity do not prevent identifying
 that primary, whether completing a written argument list or binding
-omitted defaults.
+omitted defaults. Default-source lookup also excludes overloads with an
+incompatible non-dependent formal type. Dependent formals remain possible
+matches.
 PAG construction matches the declarations
 in the destination's file and link target before wiring and expanding returns. Export uses the same targets to attribute argument and return flow.
 

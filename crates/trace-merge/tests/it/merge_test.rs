@@ -4989,9 +4989,9 @@ namespace app { template<> int* calloc(int); }
 void deduced() { app::calloc<int>(0); }
 namespace app {
 template<class T, class U> int* realloc(T, U);
-template<> int* realloc<int>(int, long);
+template<> int* realloc<int>(int, long*);
 }
-void partially_written() { app::realloc<int, long>(0, 1L); }
+void partially_written() { app::realloc<int, long*>(0, nullptr); }
 "#,
         ),
         (
@@ -5006,7 +5006,7 @@ template<> int* malloc<1>(int) { return nullptr; }
 template<> int* calloc<int>(int) { return nullptr; }
 template<class T, class U> int* realloc(T, U);
 template<> int* realloc<int, short>(int, short) { return nullptr; }
-template<> int* realloc<int, long>(int, long) { return nullptr; }
+template<> int* realloc<int, long*>(int, long*) { return nullptr; }
 }
 "#,
         ),
@@ -5020,7 +5020,7 @@ template<> int* realloc<int, long>(int, long) { return nullptr; }
     }
     // The completed identity is the same string in both databases, so the
     // relink below can compare it as part of the callee signature.
-    let identity = "app::realloc(int, long) <specialized<int,long>>";
+    let identity = "app::realloc(int, long*) <specialized<int,long*>> [refs=-,value]";
     for db in &inputs {
         let conn = Connection::open(db).unwrap();
         let count: i64 = conn
@@ -5067,7 +5067,7 @@ template<> int* realloc<int, long>(int, long) { return nullptr; }
             ),
             (
                 "partially_written".into(),
-                "app::realloc(int, long) <specialized<int,long>>".into(),
+                "app::realloc(int, long*) <specialized<int,long*>> [refs=-,value]".into(),
                 12
             ),
             (
