@@ -27695,13 +27695,14 @@ fn allocator_template_metadata(
         } else {
             direct_allocator_type_formals(source, decl, template)
         },
-        fixed_formal_types: find_params(decl).map_or_else(Box::default, |params| {
+        formal_types: find_params(decl).map_or_else(Box::default, |params| {
+            use trace_ir::AllocatorFormalType::*;
             let enclosing: Vec<_> = ancestors(ctx, decl).collect();
             params
                 .named_children(&mut params.walk())
                 .filter(|&param| declares_fixed_parameter(source, param))
                 .map(|param| {
-                    !param.has_error()
+                    if !param.has_error()
                         && !spelling_names_dependent_type(
                             ctx,
                             source,
@@ -27709,6 +27710,20 @@ fn allocator_template_metadata(
                             node_text(source, &param),
                             0,
                         )
+                    {
+                        Fixed
+                    } else if !param.has_error()
+                        && param.cached_field("declarator").is_some_and(|decl| {
+                            matches!(
+                                decl.cached_kind(),
+                                "pointer_declarator" | "abstract_pointer_declarator"
+                            )
+                        })
+                    {
+                        DependentPointer
+                    } else {
+                        Dependent
+                    }
                 })
                 .collect()
         }),
@@ -27731,7 +27746,11 @@ fn allocator_template_metadata(
 /// Normalize a deduction such as `malloc<int>(int, long)` against
 /// `template<class T, class U> malloc(T, U)`. More complex deductions and
 /// packs keep their written arguments.
-fn direct_allocator_type_formals(source: &str, decl: Node, template: Node) -> Box<[Option<usize>]> {
+fn direct_allocator_type_formals(
+    source: &str,
+    decl: Node,
+    template: Node,
+) -> Box<[Option<(usize, bool)>]> {
     let Some(params) = find_params(decl) else {
         return Box::default();
     };
@@ -27749,26 +27768,44 @@ fn direct_allocator_type_formals(source: &str, decl: Node, template: Node) -> Bo
             params
                 .named_children(&mut params.walk())
                 .filter(|formal| formal.cached_kind() != "comment")
-                .position(|formal| {
-                    bare_allocator_parameter_type(formal)
-                        .is_some_and(|ty| node_text(source, &ty) == node_text(source, &name))
+                .enumerate()
+                .find_map(|(slot, formal)| {
+                    let (ty, by_reference) = direct_allocator_parameter_type(formal)?;
+                    (node_text(source, &ty) == node_text(source, &name))
+                        .then_some((slot, by_reference))
                 })
         })
         .collect()
 }
 
-fn bare_allocator_parameter_type(param: Node<'_>) -> Option<Node<'_>> {
+fn direct_allocator_parameter_type(param: Node<'_>) -> Option<(Node<'_>, bool)> {
     let ty = param.cached_field("type")?;
     let name = param.cached_field("declarator");
     let default = param.cached_field("default_value");
-    (name.is_none_or(|name| name.cached_kind() == "identifier")
-        && param.named_children(&mut param.walk()).all(|child| {
+    let by_reference = match name.map(|decl| decl.cached_kind()) {
+        None | Some("identifier") => false,
+        Some("reference_declarator" | "abstract_reference_declarator") => {
+            let decl = name?;
+            if decl.child(0)?.cached_kind() != "&"
+                || decl
+                    .named_children(&mut decl.walk())
+                    .any(|child| !matches!(child.cached_kind(), "identifier" | "comment"))
+            {
+                return None;
+            }
+            true
+        }
+        _ => return None,
+    };
+    param
+        .named_children(&mut param.walk())
+        .all(|child| {
             child == ty
                 || Some(child) == name
                 || Some(child) == default
                 || child.cached_kind() == "comment"
-        }))
-    .then_some(ty)
+        })
+        .then_some((ty, by_reference))
 }
 
 fn deduced_allocator_argument_suffix(
@@ -27797,8 +27834,16 @@ fn deduced_allocator_argument_suffix(
     direct_type_formals[written..]
         .iter()
         .map(|&slot| {
-            let formal = *formals.get(slot?)?;
+            let (slot, by_reference) = slot?;
+            let formal = *formals.get(slot)?;
             let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
+            if by_reference {
+                let referent = spelling.strip_suffix('&')?.trim_end();
+                if referent.contains(['&', '(', ')', '[', ']']) {
+                    return None;
+                }
+                return concrete_allocator_type_argument(program, referent.to_owned());
+            }
             // Pointee qualifiers belong to the argument. A top-level
             // qualifier or array/function adjustment obscures the original
             // argument, and a reference is not deduced for a by-value formal.
@@ -28026,9 +28071,8 @@ fn allocator_primary_formals_compatible(
     primary: &Function,
     specialization: &Function,
 ) -> bool {
-    let Some(trace_ir::AllocatorTemplate::Primary {
-        fixed_formal_types, ..
-    }) = primary.allocator_template.as_deref()
+    let Some(trace_ir::AllocatorTemplate::Primary { formal_types, .. }) =
+        primary.allocator_template.as_deref()
     else {
         return true;
     };
@@ -28041,20 +28085,30 @@ fn allocator_primary_formals_compatible(
     ) else {
         return true;
     };
-    fixed_formal_types.iter().enumerate().all(|(slot, &fixed)| {
-        !fixed
-            || primary_params
-                .get(slot)
-                .zip(specialized_params.get(slot))
-                .is_none_or(|(a, b)| {
-                    trace_ir::same_param_type_or_unresolved(&program.types, a, b)
-                        || trace_ir::spelled_alike(
-                            &program.types,
-                            program.types.get(a).desc.as_ref(),
-                            program.types.get(b).desc.as_ref(),
-                            trace_ir::SpellingTolerance::Registration,
-                        )
-                })
+    formal_types.iter().enumerate().all(|(slot, &formal)| {
+        use trace_ir::AllocatorFormalType::*;
+        primary_params
+            .get(slot)
+            .zip(specialized_params.get(slot))
+            .is_none_or(|(a, b)| {
+                let declared = program.types.get(b).desc.as_ref();
+                match formal {
+                    Dependent => true,
+                    DependentPointer => {
+                        declared.is_pointer_like()
+                            || matches!(declared, TypeDesc::Unknown | TypeDesc::Array { .. })
+                    }
+                    Fixed => {
+                        trace_ir::same_param_type_or_unresolved(&program.types, a, b)
+                            || trace_ir::spelled_alike(
+                                &program.types,
+                                program.types.get(a).desc.as_ref(),
+                                declared,
+                                trace_ir::SpellingTolerance::Registration,
+                            )
+                    }
+                }
+            })
     })
 }
 

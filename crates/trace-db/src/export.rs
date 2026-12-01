@@ -1108,6 +1108,8 @@ fn function_signature(func: &trace_ir::Function, program: &Program) -> String {
         sig.push_str(" <specialized");
         sig.push_str(&trace_ir::specialization_identity(arguments));
         sig.push('>');
+    } else if trace_ir::is_allocator_name(&func.name) && !func.is_function_template() {
+        sig.push_str(" <ordinary>");
     }
     if func.is_cpp {
         if let Some(params) = program.symbols.explicit_params(func) {
