@@ -1104,9 +1104,13 @@ fn function_signature(func: &trace_ir::Function, program: &Program) -> String {
     {
         sig.push_str(" <template>");
     }
-    if let Some(arguments) = func.allocator_specialization_args() {
+    if let Some(identity) = func
+        .allocator_template
+        .as_deref()
+        .and_then(trace_ir::AllocatorTemplate::specialization_identity)
+    {
         sig.push_str(" <specialized");
-        sig.push_str(&trace_ir::specialization_identity(arguments));
+        sig.push_str(&identity);
         sig.push('>');
     } else if trace_ir::is_allocator_name(&func.name) && !func.is_function_template() {
         sig.push_str(" <ordinary>");

@@ -28331,6 +28331,7 @@ fn allocator_template_metadata(
                     })
                 )
             });
+        let mut padded_from = None;
         if whole_list {
             if let Some(suffix) =
                 deduced_allocator_argument_suffix(program, ctx, source, decl, primary, args.len())
@@ -28345,12 +28346,16 @@ fn allocator_template_metadata(
             {
                 // A fixed-arity primary determines the number of slots even
                 // when the declaration cannot supply the deduced suffix.
-                args.resize(args.len().max(deduced_types.len()), None);
+                if args.len() < deduced_types.len() {
+                    padded_from = Some(args.len());
+                    args.resize(deduced_types.len(), None);
+                }
             }
         }
         return Some(Box::new(trace_ir::AllocatorTemplate::Specialization {
             arguments: args.into_boxed_slice(),
             complete,
+            padded_from,
         }));
     }
     let template = function_template_parameters(node)?;
