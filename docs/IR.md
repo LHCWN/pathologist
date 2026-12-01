@@ -194,11 +194,12 @@ be deduced from its type specifier and full declarator or supplied by defaults g
 each specialization a complete written list. This distinguishes
 specializations with different pack lengths. For a primary unique among
 overloads with a compatible formal arity, lowering can complete trailing
-deduced type arguments from by-value and lvalue-reference formals that
+deduced type arguments from by-value and reference formals that
 directly name those type parameters. The specialization's formal may
 provide a concrete pointer type, including its pointee qualifiers.
-Deduction through an lvalue reference removes only the outer cv qualifiers
-that the primary's formal adds.
+Deduction through a reference removes only the outer cv qualifiers
+that the primary's formal adds. A forwarding reference that collapses
+to an lvalue reference retains the reference in the deduced argument.
 Declarations that spell out those arguments receive the same identity.
 Different nonempty written list lengths stay separate when lowering cannot
 complete the arguments. Unresolved, potentially
@@ -209,6 +210,7 @@ candidates. Lowering aligns written actuals across
 pack slots before choosing an address or a value. Omitted defaults bind
 directly to their own formal slots. A selected specialization uses default
 expressions from its identified primary when their formal slots align.
+A trailing pack leaves the preceding fixed formal slots aligned.
 Overloads with an incompatible formal arity do not prevent identifying
 that primary, whether completing a written argument list or binding
 omitted defaults. Default-source lookup also excludes overloads with an

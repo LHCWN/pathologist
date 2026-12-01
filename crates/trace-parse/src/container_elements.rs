@@ -2696,7 +2696,7 @@ impl TypeQualifiers {
     }
 }
 
-/// Undo the cv qualification an lvalue-reference formal adds to its type
+/// Undo the cv qualification a reference formal adds to its type
 /// parameter. For pointer referents, only the outer pointer can be qualified.
 pub(super) fn remove_added_cv(spelling: &str, constant: bool, volatile: bool) -> Option<String> {
     if !constant && !volatile {

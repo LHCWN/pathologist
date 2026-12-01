@@ -4997,6 +4997,11 @@ template<class T, class U> int* calloc(T, const U&);
 template<> int* calloc<int>(int, const long&);
 }
 void reference_argument(const long& value) { app::calloc<int, long>(0, value); }
+namespace rvalue {
+template<class T, class U> int* realloc(T, U&&);
+template<> int* realloc<int>(int, long&&);
+}
+void rvalue_argument() { rvalue::realloc<int, long>(0, 1L); }
 "#,
         ),
         (
@@ -5014,6 +5019,10 @@ template<> int* realloc<int, short>(int, short) { return nullptr; }
 template<> int* realloc<int, long*>(int, long*) { return nullptr; }
 template<class T, class U> int* calloc(T, const U&);
 template<> int* calloc<int, long>(int, const long&) { return nullptr; }
+}
+namespace rvalue {
+template<class T, class U> int* realloc(T, U&&);
+template<> int* realloc<int, long>(int, long&&) { return nullptr; }
 }
 "#,
         ),
@@ -5054,8 +5063,8 @@ template<> int* calloc<int, long>(int, const long&) { return nullptr; }
             "SELECT caller.name, callee.signature, callee.line_start FROM call_edges e
          JOIN functions caller ON caller.id = e.caller_fn_id
          JOIN functions callee ON callee.id = e.callee_fn_id
-         WHERE caller.name IN ('run', 'missing', 'deduced', 'partially_written', 'reference_argument')
-           AND callee.name IN ('app::malloc', 'app::calloc', 'app::realloc') AND callee.is_defined = 1
+         WHERE caller.name IN ('run', 'missing', 'deduced', 'partially_written', 'reference_argument', 'rvalue_argument')
+           AND callee.name IN ('app::malloc', 'app::calloc', 'app::realloc', 'rvalue::realloc') AND callee.is_defined = 1
          ORDER BY caller.name, callee.line_start",
         )
         .unwrap();
@@ -5086,6 +5095,11 @@ template<> int* calloc<int, long>(int, const long&) { return nullptr; }
                 "run".into(),
                 "app::malloc(int) <specialized<1:Int>>".into(),
                 8
+            ),
+            (
+                "rvalue_argument".into(),
+                "rvalue::realloc(int, long*) <specialized<int,long>> [refs=-,&&]".into(),
+                18
             ),
         ]
     );
