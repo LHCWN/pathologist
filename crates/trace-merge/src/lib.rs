@@ -582,8 +582,15 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
     }
     if !same_type.is_empty() {
         (same_type, false)
-    } else if !same_storage.is_empty() {
-        (same_storage, false)
+    } else if let Some(first) = same_storage.first() {
+        // Compatible allocator identities can denote different specializations
+        // with the same parameter types. Compare strength within each signature.
+        let (first, _) = trace_ir::split_signature_references(&first.signature);
+        let mixed_identities = same_storage.iter().skip(1).any(|def| {
+            let (candidate, _) = trace_ir::split_signature_references(&def.signature);
+            ordinary_signature(candidate) != ordinary_signature(first)
+        });
+        (same_storage, mixed_identities)
     } else {
         (other_type, true)
     }
