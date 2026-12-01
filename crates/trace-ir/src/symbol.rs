@@ -249,7 +249,11 @@ pub enum AllocatorFormalType {
 #[derive(Debug, Clone, Copy)]
 pub enum AllocatorTypeDeduction {
     Value,
-    LvalueReference { constant: bool, volatile: bool },
+    Reference {
+        rvalue: bool,
+        constant: bool,
+        volatile: bool,
+    },
 }
 
 #[derive(Debug, Clone)]

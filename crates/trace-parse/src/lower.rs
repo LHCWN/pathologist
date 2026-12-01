@@ -27790,14 +27790,19 @@ fn direct_allocator_parameter_type<'t>(
         None | Some("identifier") => Value,
         Some("reference_declarator" | "abstract_reference_declarator") => {
             let decl = name?;
-            if decl.child(0)?.cached_kind() != "&"
-                || decl
-                    .named_children(&mut decl.walk())
-                    .any(|child| !matches!(child.cached_kind(), "identifier" | "comment"))
+            let rvalue = match decl.child(0)?.cached_kind() {
+                "&" => false,
+                "&&" => true,
+                _ => return None,
+            };
+            if decl
+                .named_children(&mut decl.walk())
+                .any(|child| !matches!(child.cached_kind(), "identifier" | "comment"))
             {
                 return None;
             }
-            LvalueReference {
+            Reference {
+                rvalue,
                 constant: declaration_has_const(source, param),
                 volatile: declaration_has_qualifier(source, param, "volatile"),
             }
@@ -27811,7 +27816,7 @@ fn direct_allocator_parameter_type<'t>(
                 || Some(child) == name
                 || Some(child) == default
                 || child.cached_kind() == "comment"
-                || (matches!(deduction, LvalueReference { .. })
+                || (matches!(deduction, Reference { .. })
                     && child.cached_kind() == "type_qualifier"
                     && matches!(node_text(source, &child), "const" | "volatile"))
         })
@@ -27847,10 +27852,24 @@ fn deduced_allocator_argument_suffix(
             let (slot, deduction) = slot?;
             let formal = *formals.get(slot)?;
             let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
-            if let trace_ir::AllocatorTypeDeduction::LvalueReference { constant, volatile } =
-                deduction
+            if let trace_ir::AllocatorTypeDeduction::Reference {
+                rvalue,
+                constant,
+                volatile,
+            } = deduction
             {
-                let referent = spelling.strip_suffix('&')?.trim_end();
+                let suffix = if rvalue { "&&" } else { "&" };
+                let Some(referent) = spelling.strip_suffix(suffix) else {
+                    // A plain U&& can deduce U as an lvalue reference.
+                    let referent = spelling.strip_suffix('&')?;
+                    return (rvalue
+                        && !constant
+                        && !volatile
+                        && !referent.contains(['&', '(', ')', '[', ']']))
+                    .then(|| concrete_allocator_type_argument(program, spelling))
+                    .flatten();
+                };
+                let referent = referent.trim_end();
                 if referent.contains(['&', '(', ')', '[', ']']) {
                     return None;
                 }
@@ -28079,6 +28098,16 @@ fn allocator_primary_arity_compatible(candidate: &trace_ir::Function, formals: u
     })
 }
 
+/// Slots of fixed formals stay aligned with the specialization only when
+/// no pack is present or the single pack follows all fixed formals.
+fn allocator_default_formals_align(primary: &Function) -> bool {
+    match primary.pack_positions.as_slice() {
+        [] => true,
+        [pack] => primary.explicit_arity == Some(*pack),
+        _ => false,
+    }
+}
+
 fn allocator_primary_formals_compatible(
     program: &Program,
     primary: &Function,
@@ -28089,7 +28118,7 @@ fn allocator_primary_formals_compatible(
     else {
         return true;
     };
-    if !primary.pack_positions.is_empty() {
+    if !allocator_default_formals_align(primary) {
         return true;
     }
     let (Some(primary_params), Some(specialized_params)) = (
@@ -28146,7 +28175,7 @@ fn allocator_default_source(program: &Program, ctx: &LowerContext, callee: FnId)
             && allocator_primary_formals_compatible(program, primary, function)
     });
     sole_allocator_primary(program, &candidates)
-        .filter(|primary| primary.pack_positions.is_empty())
+        .filter(|primary| allocator_default_formals_align(primary))
         .map_or(callee, |primary| primary.id)
 }
 

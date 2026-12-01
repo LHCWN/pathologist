@@ -2549,13 +2549,20 @@ template<> app::Tag* app::malloc<int, long>(int, long&) { return &expected; }
 "#,
         ),
     ];
-    for qualifier in ["", "const "] {
+    for (primary, formal, argument, actual) in [
+        ("U&", "long&", "long", "value"),
+        ("const U&", "const long&", "long", "value"),
+        ("U&&", "long&&", "long", "8L"),
+        ("U&&", "long&", "long&", "value"),
+    ] {
         let sources = sources.map(|(name, source)| {
             (
                 name,
                 source
-                    .replace("U&", &format!("{qualifier}U&"))
-                    .replace("long&", &format!("{qualifier}long&")),
+                    .replace("U&", primary)
+                    .replace("long&", formal)
+                    .replace("<int, long>", &format!("<int, {argument}>"))
+                    .replace("7, value", &format!("7, {actual}")),
             )
         });
         let inputs = sources
@@ -2597,6 +2604,31 @@ template<class T> Fn malloc(T, Fn callback = hit) { return nullptr; }
 template<class T> Fn malloc(T, T, T) { return nullptr; }
 template<class T> Fn malloc(T, int) { return nullptr; }
 template<class T> Fn malloc(T*, Fn callback = hit) { return nullptr; }
+template<> Fn malloc<int>(int, Fn callback) { return callback; }
+}
+auto callback = app::malloc<int>(0);
+void global_call() { callback(); }
+void local_call() { auto cb = app::malloc<int>(0); cb(); }
+"#,
+    )]);
+    for caller in ["global_call", "local_call"] {
+        assert_eq!(
+            indirect_targets(&program, &analysis, caller),
+            ["app::hit"],
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn allocator_specialization_inherits_default_before_a_trailing_pack() {
+    let (program, analysis) = analyze_source(&[(
+        "main.cpp",
+        r#"
+namespace app {
+using Fn = void(*)();
+void hit() {}
+template<class T, class... P> Fn malloc(T, Fn callback = hit, P... tail) { return nullptr; }
 template<> Fn malloc<int>(int, Fn callback) { return callback; }
 }
 auto callback = app::malloc<int>(0);
