@@ -5472,18 +5472,24 @@ fn mixed_allocator_signature_versions_relink_padded_specializations() {
         inputs.push(db);
     }
 
-    for legacy_input in [0, 1] {
+    let current = "<specialized<int,~>>";
+    let legacy_signatures = ["<specialized<int>>", "<specialized<int,?>>"];
+    for (case, (legacy_input, legacy)) in [0, 1]
+        .into_iter()
+        .flat_map(|input| legacy_signatures.map(|signature| (input, signature)))
+        .enumerate()
+    {
         let conn = Connection::open(&inputs[legacy_input]).unwrap();
         assert_eq!(
             conn.execute(
-                "UPDATE functions SET signature = replace(signature, '<specialized<int,?>>', '<specialized<int>>')
-                 WHERE name = 'app::malloc' AND instr(signature, '<specialized<int,?>>') > 0",
-                [],
+                "UPDATE functions SET signature = replace(signature, ?1, ?2)
+                 WHERE name = 'app::malloc' AND instr(signature, ?1) > 0",
+                [current, legacy],
             )
             .unwrap(),
             1
         );
-        let out = dir.path().join(format!("mixed-{legacy_input}.db"));
+        let out = dir.path().join(format!("mixed-{case}.db"));
         merge_databases(
             &inputs,
             &MergeOptions {
@@ -5492,7 +5498,7 @@ fn mixed_allocator_signature_versions_relink_padded_specializations() {
             },
         )
         .unwrap();
-        let merged = Connection::open(out).unwrap();
+        let merged = Connection::open(&out).unwrap();
         let count: i64 = merged
             .query_row(
                 "SELECT count(*) FROM call_edges e
@@ -5503,15 +5509,73 @@ fn mixed_allocator_signature_versions_relink_padded_specializations() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1, "legacy input {legacy_input}");
+        assert_eq!(count, 1, "legacy input {legacy_input} with {legacy}");
         assert_eq!(
             conn.execute(
-                "UPDATE functions SET signature = replace(signature, '<specialized<int>>', '<specialized<int,?>>')
-                 WHERE name = 'app::malloc' AND instr(signature, '<specialized<int>>') > 0",
-                [],
+                "UPDATE functions SET signature = replace(signature, ?1, ?2)
+                 WHERE name = 'app::malloc' AND instr(signature, ?1) > 0",
+                [legacy, current],
             )
             .unwrap(),
             1
         );
     }
+}
+
+#[test]
+fn allocator_relinking_preserves_pack_length_with_unresolved_arguments() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, args, body, caller) in [
+        ("one", "1", ";", "void one() { app::malloc<1>(0); }"),
+        ("empty", "", ";", "void empty() { app::malloc<>(0); }"),
+        ("two", "1, 2", ";", "void two() { app::malloc<1, 2>(0); }"),
+        ("provider", "1, 1 + 1", " { return nullptr; }", ""),
+    ] {
+        let root = dir.path().join(name);
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("input.cpp"),
+            format!(
+                "namespace app {{
+                    template<int... Ns> int* malloc(int);
+                    template<> int* malloc<{args}>(int){body}
+                }}
+                {caller}"
+            ),
+        )
+        .unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&root, &db);
+        inputs.push(db);
+    }
+
+    let out = dir.path().join("merged.db");
+    merge_databases(
+        &inputs,
+        &MergeOptions {
+            output: out.clone(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    let merged = Connection::open(out).unwrap();
+    let mut stmt = merged
+        .prepare(
+            "SELECT a.name, b.signature FROM call_edges e
+             JOIN functions a ON a.id = e.caller_fn_id
+             JOIN functions b ON b.id = e.callee_fn_id
+             WHERE b.name = 'app::malloc' AND b.is_defined = 1
+             ORDER BY a.name, b.signature",
+        )
+        .unwrap();
+    let targets: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        targets,
+        [("two".into(), "app::malloc(int) <specialized<1,?>>".into())]
+    );
 }

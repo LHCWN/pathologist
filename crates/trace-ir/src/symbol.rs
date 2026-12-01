@@ -179,7 +179,7 @@ pub fn is_allocator_name(name: &str) -> bool {
 
 impl AllocatorTemplateArgument {
     /// The one spelling of a written template argument in exported
-    /// signatures ([`crate::specialization_identity`]). A deduced integral
+    /// signatures ([`AllocatorTemplate::specialization_identity`]). A deduced integral
     /// keeps both its value and deduced type.
     fn identity_spelling(&self) -> String {
         match self {
@@ -190,53 +190,38 @@ impl AllocatorTemplateArgument {
     }
 }
 
-/// The exported identity of an allocator template-id: the known argument
-/// list with `?` for unknown entries. The same string in two databases
-/// names the same specialization, so relinking compares it as part of the
-/// function signature.
-pub fn specialization_identity(arguments: &[Option<AllocatorTemplateArgument>]) -> String {
-    if arguments.is_empty() {
-        return String::new();
-    }
-    let mut identity = String::from("<");
-    for (index, argument) in arguments.iter().enumerate() {
-        if index > 0 {
-            identity.push(',');
-        }
-        match argument {
-            Some(argument) => identity.push_str(&argument.identity_spelling()),
-            None => identity.push('?'),
-        }
-    }
-    identity.push('>');
-    identity
-}
+const OMITTED_SPECIALIZATION_ARGUMENT: &str = "~";
 
 /// Compare exported allocator specialization slots. Nested type arguments
-/// can contain commas of their own. Older exports may omit unresolved
-/// trailing slots that a fixed-arity primary now supplies.
+/// can contain commas of their own. Only evidence of omitted fixed-arity
+/// slots allows a shorter signature to match a longer one.
 pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     fn arguments(marker: &str) -> Option<impl Iterator<Item = &str>> {
         let list = marker.strip_prefix("<specialized<")?.strip_suffix(">>")?;
         let mut depth = 0i32;
-        Some(list.split(move |ch| match ch {
-            '<' | '(' | '[' | '{' => {
-                depth += 1;
-                false
-            }
-            '>' | ')' | ']' | '}' => {
-                depth -= 1;
-                false
-            }
-            ',' => depth == 0,
-            _ => false,
-        }))
+        Some(
+            list.split(move |ch| match ch {
+                '<' | '(' | '[' | '{' => {
+                    depth += 1;
+                    false
+                }
+                '>' | ')' | ']' | '}' => {
+                    depth -= 1;
+                    false
+                }
+                ',' => depth == 0,
+                _ => false,
+            })
+            .filter(|slot| !slot.is_empty()),
+        )
     }
 
     fn slots_compatible(a: &str, b: &str) -> bool {
         a == b
             || a == "?"
             || b == "?"
+            || a == OMITTED_SPECIALIZATION_ARGUMENT
+            || b == OMITTED_SPECIALIZATION_ARGUMENT
             // A fixed integral argument carries only its value.
             || a.split_once(':').is_some_and(|(value, _)| value == b && b.parse::<i128>().is_ok())
             || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())
@@ -248,8 +233,12 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     loop {
         match (a.next(), b.next()) {
             (Some(a), Some(b)) if slots_compatible(a, b) => {}
-            (Some("?"), None) => return a.all(|slot| slot == "?"),
-            (None, Some("?")) => return b.all(|slot| slot == "?"),
+            (Some(OMITTED_SPECIALIZATION_ARGUMENT), None) => {
+                return a.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
+            }
+            (None, Some(OMITTED_SPECIALIZATION_ARGUMENT)) => {
+                return b.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
+            }
             (None, None) => return true,
             _ => return false,
         }
@@ -280,7 +269,42 @@ pub enum AllocatorTemplate {
     Specialization {
         arguments: Box<[Option<AllocatorTemplateArgument>]>,
         complete: bool,
+        /// First slot added from the arity of a known fixed-arity primary.
+        padded_from: Option<usize>,
     },
+}
+
+impl AllocatorTemplate {
+    /// Export the template argument list, distinguishing an unknown value
+    /// in a written slot from a slot supplied by the primary.
+    pub fn specialization_identity(&self) -> Option<String> {
+        let Self::Specialization {
+            arguments,
+            complete,
+            padded_from,
+        } = self
+        else {
+            return None;
+        };
+        if arguments.is_empty() && !complete {
+            return Some(String::new());
+        }
+        let mut identity = String::from("<");
+        for (index, argument) in arguments.iter().enumerate() {
+            if index > 0 {
+                identity.push(',');
+            }
+            match argument {
+                Some(argument) => identity.push_str(&argument.identity_spelling()),
+                None if padded_from.is_some_and(|start| index >= start) => {
+                    identity.push_str(OMITTED_SPECIALIZATION_ARGUMENT);
+                }
+                None => identity.push('?'),
+            }
+        }
+        identity.push('>');
+        Some(identity)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -557,10 +581,12 @@ impl Function {
                 Some(AllocatorTemplate::Specialization {
                     arguments: a,
                     complete: ac,
+                    ..
                 }),
                 Some(AllocatorTemplate::Specialization {
                     arguments: b,
                     complete: bc,
+                    ..
                 }),
             ) => {
                 (a.len() == b.len() || (!ac && !bc && (a.is_empty() || b.is_empty())))
@@ -1066,10 +1092,12 @@ fn absorb_redeclaration(
             Some(AllocatorTemplate::Specialization {
                 arguments: known,
                 complete,
+                padded_from,
             }),
             Some(AllocatorTemplate::Specialization {
                 arguments: new,
                 complete: new_complete,
+                padded_from: new_padding,
             }),
         ) => {
             let mut combined = known.to_vec();
@@ -1081,6 +1109,7 @@ fn absorb_redeclaration(
             }
             *known = combined.into_boxed_slice();
             *complete |= new_complete;
+            *padded_from = padded_from.iter().chain(new_padding).min().copied();
         }
         (None, Some(new)) => existing.allocator_template = Some(Box::new(new.clone())),
         _ => {}
@@ -4441,11 +4470,13 @@ mod tests {
     use crate::{Program, TypeDesc};
 
     #[test]
-    fn exported_specialization_compatibility_allows_only_unresolved_extra_slots() {
+    fn exported_specialization_compatibility_allows_only_omitted_extra_slots() {
         let short = "<specialized<Pair<int,long>>>";
         for (long, compatible) in [
-            ("<specialized<Pair<int,long>,?,?>>", true),
-            ("<specialized<Pair<int,long>,?,3>>", false),
+            ("<specialized<Pair<int,long>,~,~>>", true),
+            ("<specialized<Pair<int,long>,~,?>>", false),
+            ("<specialized<Pair<int,long>,?>>", false),
+            ("<specialized<Pair<int,long>,~,3>>", false),
             ("<specialized<Pair<int,long>,3>>", false),
             ("<specialized<Pair<int,int>,?>>", false),
         ] {
