@@ -213,7 +213,8 @@ pub fn specialization_identity(arguments: &[Option<AllocatorTemplateArgument>]) 
 }
 
 /// Compare exported allocator specialization slots. Nested type arguments
-/// can contain commas of their own.
+/// can contain commas of their own. Older exports may omit unresolved
+/// trailing slots that a fixed-arity primary now supplies.
 pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     fn arguments(marker: &str) -> Option<impl Iterator<Item = &str>> {
         let list = marker.strip_prefix("<specialized<")?.strip_suffix(">>")?;
@@ -232,20 +233,27 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
         }))
     }
 
-    let (Some(a), Some(b)) = (arguments(a), arguments(b)) else {
+    fn slots_compatible(a: &str, b: &str) -> bool {
+        a == b
+            || a == "?"
+            || b == "?"
+            // A fixed integral argument carries only its value.
+            || a.split_once(':').is_some_and(|(value, _)| value == b && b.parse::<i128>().is_ok())
+            || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())
+    }
+
+    let (Some(mut a), Some(mut b)) = (arguments(a), arguments(b)) else {
         return false;
     };
-    let mut b = b;
-    a.into_iter().all(|a| {
-        b.next().is_some_and(|b| {
-            a == b
-                || a == "?"
-                || b == "?"
-                // A fixed integral argument carries only its value.
-                || a.split_once(':').is_some_and(|(value, _)| value == b && b.parse::<i128>().is_ok())
-                || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())
-        })
-    }) && b.next().is_none()
+    loop {
+        match (a.next(), b.next()) {
+            (Some(a), Some(b)) if slots_compatible(a, b) => {}
+            (Some("?"), None) => return a.all(|slot| slot == "?"),
+            (None, Some("?")) => return b.all(|slot| slot == "?"),
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// Extra declaration facts for matching allocator template-ids.
@@ -4431,6 +4439,26 @@ fn push_unique(out: &mut Vec<FnId>, ids: impl IntoIterator<Item = FnId>) {
 mod tests {
     use super::*;
     use crate::{Program, TypeDesc};
+
+    #[test]
+    fn exported_specialization_compatibility_allows_only_unresolved_extra_slots() {
+        let short = "<specialized<Pair<int,long>>>";
+        for (long, compatible) in [
+            ("<specialized<Pair<int,long>,?,?>>", true),
+            ("<specialized<Pair<int,long>,?,3>>", false),
+            ("<specialized<Pair<int,long>,3>>", false),
+            ("<specialized<Pair<int,int>,?>>", false),
+        ] {
+            assert_eq!(
+                exported_specialization_arguments_compatible(short, long),
+                compatible
+            );
+            assert_eq!(
+                exported_specialization_arguments_compatible(long, short),
+                compatible
+            );
+        }
+    }
 
     #[test]
     fn member_pointer_owners_survive_every_spelling_tolerance() {
