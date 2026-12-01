@@ -2518,7 +2518,7 @@ template<> app::Tag* app::malloc<int, long*>(int, long*) { return &expected; }
 
 #[test]
 fn allocator_specialization_matches_a_redeclaration_with_a_deduced_reference_argument() {
-    let dir = scratch(&[
+    let sources = [
         (
             "api.hpp",
             r#"
@@ -2548,8 +2548,22 @@ app::Tag expected;
 template<> app::Tag* app::malloc<int, long>(int, long&) { return &expected; }
 "#,
         ),
-    ]);
-    assert_allocator_return_candidates(dir.path(), &["expected"]);
+    ];
+    for qualifier in ["", "const "] {
+        let sources = sources.map(|(name, source)| {
+            (
+                name,
+                source
+                    .replace("U&", &format!("{qualifier}U&"))
+                    .replace("long&", &format!("{qualifier}long&")),
+            )
+        });
+        let inputs = sources
+            .each_ref()
+            .map(|(name, source)| (*name, source.as_str()));
+        let dir = scratch(&inputs);
+        assert_allocator_return_candidates(dir.path(), &["expected"]);
+    }
 }
 
 #[test]
@@ -2588,6 +2602,33 @@ template<> Fn malloc<int>(int, Fn callback) { return callback; }
 auto callback = app::malloc<int>(0);
 void global_call() { callback(); }
 void local_call() { auto cb = app::malloc<int>(0); cb(); }
+"#,
+    )]);
+    for caller in ["global_call", "local_call"] {
+        assert_eq!(
+            indirect_targets(&program, &analysis, caller),
+            ["app::hit"],
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn allocator_specialization_inherits_default_from_the_reference_primary() {
+    let (program, analysis) = analyze_source(&[(
+        "main.cpp",
+        r#"
+namespace app {
+using Fn = void(*)();
+void hit() {}
+template<class T> Fn malloc(T&, Fn callback = hit) { return nullptr; }
+template<class T> Fn malloc(T*, Fn callback = hit) { return nullptr; }
+template<> Fn malloc<int>(int&, Fn callback) { return callback; }
+}
+int value;
+auto callback = app::malloc<int>(value);
+void global_call() { callback(); }
+void local_call() { auto cb = app::malloc<int>(value); cb(); }
 "#,
     )]);
     for caller in ["global_call", "local_call"] {

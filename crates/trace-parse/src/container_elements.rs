@@ -2696,6 +2696,29 @@ impl TypeQualifiers {
     }
 }
 
+/// Undo the cv qualification an lvalue-reference formal adds to its type
+/// parameter. For pointer referents, only the outer pointer can be qualified.
+pub(super) fn remove_added_cv(spelling: &str, constant: bool, volatile: bool) -> Option<String> {
+    if !constant && !volatile {
+        return Some(spelling.to_owned());
+    }
+    let (pointer, outer) = spelling
+        .rsplit_once('*')
+        .map_or((None, spelling), |(ptr, outer)| (Some(ptr), outer));
+    let mut qualifiers = TypeQualifiers::default();
+    let rest = qualifiers.take_prefix(outer);
+    if (constant && !qualifiers.constant) || (volatile && !qualifiers.volatile) {
+        return None;
+    }
+    qualifiers.constant &= !constant;
+    qualifiers.volatile &= !volatile;
+    let prefix = pointer.map_or_else(String::new, |ptr| format!("{ptr}*"));
+    Some(normalize_spacing(&format!(
+        "{prefix}{} {rest}",
+        qualifiers.spelling()
+    )))
+}
+
 /// Canonicalize the ordinary integral specifier order without conflating
 /// signed and unsigned types, or either spelling of signedness with char.
 fn builtin_type_spelling(raw: &str, qualifiers: &mut TypeQualifiers) -> Option<String> {

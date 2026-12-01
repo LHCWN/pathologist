@@ -27750,7 +27750,7 @@ fn direct_allocator_type_formals(
     source: &str,
     decl: Node,
     template: Node,
-) -> Box<[Option<(usize, bool)>]> {
+) -> Box<[Option<(usize, trace_ir::AllocatorTypeDeduction)>]> {
     let Some(params) = find_params(decl) else {
         return Box::default();
     };
@@ -27770,20 +27770,24 @@ fn direct_allocator_type_formals(
                 .filter(|formal| formal.cached_kind() != "comment")
                 .enumerate()
                 .find_map(|(slot, formal)| {
-                    let (ty, by_reference) = direct_allocator_parameter_type(formal)?;
+                    let (ty, deduction) = direct_allocator_parameter_type(source, formal)?;
                     (node_text(source, &ty) == node_text(source, &name))
-                        .then_some((slot, by_reference))
+                        .then_some((slot, deduction))
                 })
         })
         .collect()
 }
 
-fn direct_allocator_parameter_type(param: Node<'_>) -> Option<(Node<'_>, bool)> {
+fn direct_allocator_parameter_type<'t>(
+    source: &str,
+    param: Node<'t>,
+) -> Option<(Node<'t>, trace_ir::AllocatorTypeDeduction)> {
+    use trace_ir::AllocatorTypeDeduction::*;
     let ty = param.cached_field("type")?;
     let name = param.cached_field("declarator");
     let default = param.cached_field("default_value");
-    let by_reference = match name.map(|decl| decl.cached_kind()) {
-        None | Some("identifier") => false,
+    let deduction = match name.map(|decl| decl.cached_kind()) {
+        None | Some("identifier") => Value,
         Some("reference_declarator" | "abstract_reference_declarator") => {
             let decl = name?;
             if decl.child(0)?.cached_kind() != "&"
@@ -27793,7 +27797,10 @@ fn direct_allocator_parameter_type(param: Node<'_>) -> Option<(Node<'_>, bool)> 
             {
                 return None;
             }
-            true
+            LvalueReference {
+                constant: declaration_has_const(source, param),
+                volatile: declaration_has_qualifier(source, param, "volatile"),
+            }
         }
         _ => return None,
     };
@@ -27804,8 +27811,11 @@ fn direct_allocator_parameter_type(param: Node<'_>) -> Option<(Node<'_>, bool)> 
                 || Some(child) == name
                 || Some(child) == default
                 || child.cached_kind() == "comment"
+                || (matches!(deduction, LvalueReference { .. })
+                    && child.cached_kind() == "type_qualifier"
+                    && matches!(node_text(source, &child), "const" | "volatile"))
         })
-        .then_some((ty, by_reference))
+        .then_some((ty, deduction))
 }
 
 fn deduced_allocator_argument_suffix(
@@ -27834,15 +27844,18 @@ fn deduced_allocator_argument_suffix(
     direct_type_formals[written..]
         .iter()
         .map(|&slot| {
-            let (slot, by_reference) = slot?;
+            let (slot, deduction) = slot?;
             let formal = *formals.get(slot)?;
             let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
-            if by_reference {
+            if let trace_ir::AllocatorTypeDeduction::LvalueReference { constant, volatile } =
+                deduction
+            {
                 let referent = spelling.strip_suffix('&')?.trim_end();
                 if referent.contains(['&', '(', ')', '[', ']']) {
                     return None;
                 }
-                return concrete_allocator_type_argument(program, referent.to_owned());
+                let argument = container_elements::remove_added_cv(referent, constant, volatile)?;
+                return concrete_allocator_type_argument(program, argument);
             }
             // Pointee qualifiers belong to the argument. A top-level
             // qualifier or array/function adjustment obscures the original
@@ -28095,8 +28108,12 @@ fn allocator_primary_formals_compatible(
                 match formal {
                     Dependent => true,
                     DependentPointer => {
-                        declared.is_pointer_like()
-                            || matches!(declared, TypeDesc::Unknown | TypeDesc::Array { .. })
+                        specialization
+                            .parameter_references
+                            .get(slot)
+                            .is_none_or(Option::is_none)
+                            && (declared.is_pointer_like()
+                                || matches!(declared, TypeDesc::Unknown | TypeDesc::Array { .. }))
                     }
                     Fixed => {
                         trace_ir::same_param_type_or_unresolved(&program.types, a, b)
