@@ -504,27 +504,37 @@ fn prefer_definitions(
     }
 }
 
-/// A selected allocator template must never relink to a different template
-/// identity, even in the name fallback for differently spelled storage types.
-fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> bool {
-    fn identity(signature: &str) -> &str {
-        let (storage, _) = trace_ir::split_signature_references(signature);
-        if let Some((_, specialization)) = storage.rsplit_once(" <specialized") {
-            return specialization;
-        }
-        if storage.ends_with(" <template>") {
-            "<template>"
-        } else {
-            ""
+/// Separate the allocator identity from the written storage signature.
+fn allocator_signature_parts(signature: &str) -> (&str, Option<&str>) {
+    let (storage, _) = trace_ir::split_signature_references(signature);
+    if let Some((bare, _)) = storage.rsplit_once(" <specialized") {
+        return (bare, Some(&storage[bare.len() + 1..]));
+    }
+    for marker in [" <template>", " <ordinary>"] {
+        if let Some(bare) = storage.strip_suffix(marker) {
+            return (bare, Some(marker.trim_start()));
         }
     }
+    (storage, None)
+}
+
+/// Known allocator identities must agree. Legacy rows lack the identity
+/// marker, so require matching storage before relinking them to a template.
+fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> bool {
     if !trace_ir::is_allocator_name(name) {
         return true;
     }
-    let (a, b) = (identity(a), identity(b));
-    a == b
-        || (a == ">" && b.starts_with('<') && b != "<template>")
-        || (b == ">" && a.starts_with('<') && a != "<template>")
+    let (a_storage, a) = allocator_signature_parts(a);
+    let (b_storage, b) = allocator_signature_parts(b);
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a == b
+                || (a == "<specialized>" && b.starts_with("<specialized<"))
+                || (b == "<specialized>" && a.starts_with("<specialized<"))
+        }
+        (None, None | Some("<ordinary>")) | (Some("<ordinary>"), None) => true,
+        _ => a_storage == b_storage,
+    }
 }
 
 fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a DefRecord>, bool) {
@@ -532,7 +542,7 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
     let name = signature
         .split_once('(')
         .map_or(signature, |(name, _)| name);
-    let bare_sig = signature.strip_suffix(" <template>").unwrap_or(signature);
+    let bare_sig = allocator_signature_parts(signature).0;
     let bare_sig = bare_sig
         .strip_suffix(" &&")
         .or_else(|| bare_sig.strip_suffix(" &"))
@@ -549,6 +559,7 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         );
     }
     let mut same_type = Vec::new();
+    let mut same_storage = Vec::new();
     let mut other_type = Vec::new();
     for def in defs {
         if !allocator_template_signatures_compatible(name, signature, &def.signature) {
@@ -559,15 +570,21 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         if trace_ir::signature_references_compatible(references, candidate_references) {
             if candidate == signature {
                 same_type.push(def);
+            } else if trace_ir::is_allocator_name(name)
+                && allocator_signature_parts(candidate).0 == allocator_signature_parts(signature).0
+            {
+                same_storage.push(def);
             } else {
                 other_type.push(def);
             }
         }
     }
-    if same_type.is_empty() {
-        (other_type, true)
-    } else {
+    if !same_type.is_empty() {
         (same_type, false)
+    } else if !same_storage.is_empty() {
+        (same_storage, false)
+    } else {
+        (other_type, true)
     }
 }
 

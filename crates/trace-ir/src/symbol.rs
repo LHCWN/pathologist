@@ -237,10 +237,11 @@ pub enum AllocatorTemplate {
         /// Parameters which deduce the type of a non-type argument.
         deduced_types: Box<[bool]>,
         /// Explicit formal slots that directly spell a type template
-        /// parameter as their whole type, indexed by template argument.
-        direct_type_formals: Box<[Option<usize>]>,
-        /// Explicit formals whose declared types are independent of template arguments.
-        fixed_formal_types: Box<[bool]>,
+        /// parameter, paired with whether they add an lvalue reference.
+        /// Indexed by template argument.
+        direct_type_formals: Box<[Option<(usize, bool)>]>,
+        /// Type information available before instantiating each explicit formal.
+        formal_types: Box<[AllocatorFormalType]>,
         /// The final template parameter is a pack.
         trailing_pack: bool,
         /// The known layout expands the pack once into each function slot.
@@ -254,6 +255,13 @@ pub enum AllocatorTemplate {
         arguments: Box<[Option<AllocatorTemplateArgument>]>,
         complete: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AllocatorFormalType {
+    Fixed,
+    DependentPointer,
+    Dependent,
 }
 
 #[derive(Debug, Clone)]

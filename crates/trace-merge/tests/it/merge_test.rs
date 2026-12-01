@@ -4992,6 +4992,11 @@ template<class T, class U> int* realloc(T, U);
 template<> int* realloc<int>(int, long*);
 }
 void partially_written() { app::realloc<int, long*>(0, nullptr); }
+namespace app {
+template<class T, class U> int* calloc(T, U&);
+template<> int* calloc<int>(int, long&);
+}
+void reference_argument(long& value) { app::calloc<int, long>(0, value); }
 "#,
         ),
         (
@@ -5007,6 +5012,8 @@ template<> int* calloc<int>(int) { return nullptr; }
 template<class T, class U> int* realloc(T, U);
 template<> int* realloc<int, short>(int, short) { return nullptr; }
 template<> int* realloc<int, long*>(int, long*) { return nullptr; }
+template<class T, class U> int* calloc(T, U&);
+template<> int* calloc<int, long>(int, long&) { return nullptr; }
 }
 "#,
         ),
@@ -5047,7 +5054,7 @@ template<> int* realloc<int, long*>(int, long*) { return nullptr; }
             "SELECT caller.name, callee.signature, callee.line_start FROM call_edges e
          JOIN functions caller ON caller.id = e.caller_fn_id
          JOIN functions callee ON callee.id = e.callee_fn_id
-         WHERE caller.name IN ('run', 'missing', 'deduced', 'partially_written')
+         WHERE caller.name IN ('run', 'missing', 'deduced', 'partially_written', 'reference_argument')
            AND callee.name IN ('app::malloc', 'app::calloc', 'app::realloc') AND callee.is_defined = 1
          ORDER BY caller.name, callee.line_start",
         )
@@ -5069,6 +5076,11 @@ template<> int* realloc<int, long*>(int, long*) { return nullptr; }
                 "partially_written".into(),
                 "app::realloc(int, long*) <specialized<int,long*>> [refs=-,value]".into(),
                 12
+            ),
+            (
+                "reference_argument".into(),
+                "app::calloc(int, long*) <specialized<int,long>> [refs=-,&]".into(),
+                14
             ),
             (
                 "run".into(),
@@ -5109,7 +5121,7 @@ template<class T> int* malloc(int) { return nullptr; }
         inputs.push(db);
     }
     // The primary template carries the same identity marker in both
-    // databases; the ordinary overload keeps its own bare signature.
+    // databases; the ordinary overload carries a distinct marker.
     for db in &inputs {
         let conn = Connection::open(db).unwrap();
         let signature: String = conn
@@ -5149,5 +5161,62 @@ template<class T> int* malloc(int) { return nullptr; }
         targets,
         [("app::malloc(int) <template>".into(), 5)],
         "the call must relink to the template definition, not the ordinary overload"
+    );
+}
+
+#[test]
+fn legacy_allocator_signature_relinks_to_a_marked_template() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, source) in [
+        ("legacy", "namespace app { template<class T> void* malloc(int); }\nvoid legacy() { app::malloc<char>(0); }"),
+        ("ordinary", "namespace app { void* malloc(int); }\nvoid ordinary() { app::malloc(0); }"),
+        ("provider", "namespace app { template<class T> void* malloc(int) { return nullptr; } }"),
+    ] {
+        let root = dir.path().join(name);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("input.cpp"), source).unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&root, &db);
+        if name == "legacy" {
+            let conn = Connection::open(&db).unwrap();
+            // The schema is supported, but this signature predates template identity.
+            assert_eq!(conn.execute(
+                "UPDATE functions SET signature = 'app::malloc(int)'
+                 WHERE signature = 'app::malloc(int) <template>'",
+                [],
+            ).unwrap(), 1);
+        }
+        inputs.push(db);
+    }
+    let out = dir.path().join("merged.db");
+    merge_databases(
+        &inputs,
+        &MergeOptions {
+            output: out.clone(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    let conn = Connection::open(out).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.name, b.signature, b.is_defined FROM call_edges e
+         JOIN functions a ON a.id = e.caller_fn_id
+         JOIN functions b ON b.id = e.callee_fn_id
+         WHERE b.name = 'app::malloc' ORDER BY a.name",
+        )
+        .unwrap();
+    let targets: Vec<(String, String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("legacy".into(), "app::malloc(int) <template>".into(), 1),
+            ("ordinary".into(), "app::malloc(int) <ordinary>".into(), 0),
+        ]
     );
 }
