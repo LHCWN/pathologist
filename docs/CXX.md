@@ -284,7 +284,11 @@ C++-aware only where it must be — everything else reuses the C machinery.
   (`may_name_same_type`: a qualified name beside its unqualified suffix,
   `ns::Obj` and `Obj` though not `ns1::Config` and `ns2::Config`, a type read
   as `int` beside a named one, function pointers whose parameter lists agree
-  where both are known); a later exact definition therefore keeps its
+  where both are known), and only when their template identity agrees
+  (`same_template_signature`, the redeclaration check: a free function
+  template never joins an ordinary overload of the same list, and an
+  allocator specialization only joins its own written arguments), so a
+  later exact definition keeps its
   declaration, and `f(int)` beside `f(double)` stays two. A
   function's address taken by name (`void (*p)(double) = cb;`, `f(cb)`, a
   function table, `return cb;`) resolves to the first entry; after the merge

@@ -1177,28 +1177,36 @@ void forwarded(Size size) { void* p = forward(size); }
 "#,
     )]);
     let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
-    let (pag, result) = analyze_with_options(
-        &program,
-        AnalyzeOptions {
-            retain_points_to: true,
-            ..Default::default()
-        },
-    );
-    for caller in ["app::direct", "app::forward"] {
-        let targets: Vec<_> = result
-            .call_edges
-            .iter()
-            .filter(|edge| fn_name(&program, edge.caller) == caller)
-            .map(|edge| fn_name(&program, edge.callee))
-            .collect();
-        assert_eq!(targets, ["malloc"], "{caller}");
-    }
-    for caller in ["app::direct", "app::forwarded"] {
-        let dst = local_variable(&program, caller, "p");
-        let pointees = &result.points_to[&pag.var_node[&dst]];
-        assert_eq!(pointees.len(), 1, "{caller}: {pointees:?}");
-        let loc = &pag.locations[pointees.iter().next().unwrap().0 as usize];
-        assert_eq!(loc.kind, trace_analysis::LocKind::Heap, "{caller}");
+    let mut custom = trace_analysis::FnModelSet::builtin();
+    custom.register(trace_analysis::FnModel {
+        name: "malloc".into(),
+        effects: vec![trace_analysis::Effect::ReturnHeap],
+    });
+    for models in [trace_analysis::FnModelSet::builtin(), custom] {
+        let (pag, result) = analyze_with_options(
+            &program,
+            AnalyzeOptions {
+                retain_points_to: true,
+                models: std::sync::Arc::new(models),
+                ..Default::default()
+            },
+        );
+        for caller in ["app::direct", "app::forward"] {
+            let targets: Vec<_> = result
+                .call_edges
+                .iter()
+                .filter(|edge| fn_name(&program, edge.caller) == caller)
+                .map(|edge| fn_name(&program, edge.callee))
+                .collect();
+            assert_eq!(targets, ["malloc"], "{caller}");
+        }
+        for caller in ["app::direct", "app::forwarded"] {
+            let dst = local_variable(&program, caller, "p");
+            let pointees = &result.points_to[&pag.var_node[&dst]];
+            assert_eq!(pointees.len(), 1, "{caller}: {pointees:?}");
+            let loc = &pag.locations[pointees.iter().next().unwrap().0 as usize];
+            assert_eq!(loc.kind, trace_analysis::LocKind::Heap, "{caller}");
+        }
     }
 }
 
@@ -2820,4 +2828,43 @@ template<> int* malloc<int>(int, long*) { return nullptr; }
         "app::malloc",
         ResolutionKind::Direct
     ));
+}
+
+#[test]
+fn internal_allocator_recovery_preserves_explicit_template_selection() {
+    let dir = scratch(&[(
+        "main.cpp",
+        r#"
+struct Tag {};
+Tag ordinary;
+template<class T> static Tag* malloc(Tag*);
+static Tag* malloc(Tag*) { return &ordinary; }
+void run(Tag* input) { Tag* result = malloc<int>(input); }
+"#,
+    )]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let (pag, analysis) = analyze_with_options(
+        &program,
+        AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    let targets: Vec<_> = analysis
+        .call_edges
+        .iter()
+        .filter(|edge| fn_name(&program, edge.caller) == "run")
+        .map(|edge| program.symbols.function(edge.callee))
+        .collect();
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert!(
+        targets[0].is_free_function_template && !targets[0].is_defined,
+        "{targets:?}"
+    );
+    let result = local_variable(&program, "run", "result");
+    let ordinary = only_variable(&program, "ordinary");
+    assert!(analysis
+        .points_to
+        .get(&pag.var_node[&result])
+        .is_none_or(|pointees| !pointees.contains(&pag.var_location[&ordinary])));
 }

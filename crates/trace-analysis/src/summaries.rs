@@ -744,20 +744,26 @@ impl<'m> ModelLookup<'m> {
         candidates: &[FnId],
         selected: bool,
     ) -> Option<(&'m FnModel, Option<&'m [VarId]>)> {
-        let model = self.model(name, EffectGroup::Return).or_else(|| {
+        let Some(model) = self.model(name, EffectGroup::Return) else {
             // Ordinary lookup can name a different namespace from the
-            // allocator that won ADL. Only ranked targets can recover a
-            // built-in model whose name did not match the return fact.
-            if !selected || !self.has_allocator_leaf(name) {
+            // allocator that won ADL. Resolve the model and formal parameters
+            // together from the ranked target.
+            if !selected || !trace_ir::is_allocator_name(name) {
                 return None;
             }
-            candidates.iter().find_map(|&id| {
+            return candidates.iter().find_map(|&id| {
                 let callee = self.program.symbols.function(id);
-                (Self::can_name_c_api(callee) && self.is_builtin_allocator(&callee.name))
-                    .then(|| self.model(&callee.name, EffectGroup::Return))
-                    .flatten()
-            })
-        })?;
+                if !trace_ir::is_allocator_name(&callee.name) {
+                    return None;
+                }
+                let model = self.model(&callee.name, EffectGroup::Return)?;
+                (!self.models.c_api_models.contains(&model.name) || Self::can_name_c_api(callee))
+                    .then_some((
+                        model,
+                        (!callee.params.is_empty()).then_some(callee.params.as_slice()),
+                    ))
+            });
+        };
         let guarded = self.models.c_api_models.contains(&model.name);
         let mut eligible = candidates
             .iter()
@@ -771,18 +777,6 @@ impl<'m> ModelLookup<'m> {
             .find(|callee| !callee.params.is_empty())
             .map(|callee| callee.params.as_slice());
         Some((model, params))
-    }
-
-    fn is_builtin_allocator(&self, name: &str) -> bool {
-        self.models
-            .named(name, EffectGroup::Return)
-            .is_some_and(|model| {
-                self.models.c_api_models.contains(&model.name) && model.has(EffectGroup::Return)
-            })
-    }
-
-    fn has_allocator_leaf(&self, name: &str) -> bool {
-        self.is_builtin_allocator(name.rsplit("::").next().unwrap_or(name))
     }
 
     fn collect_allocation_targets(&self) -> AllocationTargets {

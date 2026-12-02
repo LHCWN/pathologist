@@ -1930,7 +1930,7 @@ fn respelled_declarations(
                         && f.variadic == declaration.variadic
                         && f.is_const_member == declaration.is_const_member
                         && f.ref_qualifier == declaration.ref_qualifier
-                        && f.is_member_template == declaration.is_member_template
+                        && f.same_template_signature(declaration)
                         && arity(f) == arity(declaration)
                         && SymbolTable::references_alike(f, declaration)
                 })

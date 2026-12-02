@@ -217,6 +217,7 @@ pub(super) fn reconstruct(
     functions: &[DbFunction],
     dependencies: &[(i64, i64)],
     definitions: &FxHashMap<String, Vec<DefRecord>>,
+    primaries: &[FxHashSet<String>],
     edges: &mut Vec<DbCallEdge>,
 ) -> Result<Vec<i64>> {
     let targets = functions
@@ -298,11 +299,11 @@ pub(super) fn reconstruct(
                 let Some(defs) = definitions.get(&b.name) else {
                     return FxHashSet::default();
                 };
-                let (pool, fallback) = matching_definitions(defs, &b.signature);
+                let (pool, fallback) = matching_definitions(defs, &b.signature, primaries);
                 // Apply the ordinary linker's precedence to its full pool.
                 // Endpoint visibility must not resurrect a weak definition
                 // that ordinary linking already replaced with a strong one.
-                let pool = prefer_definitions(pool, a.target_id, fallback);
+                let pool = prefer_definitions(pool, a.target_id, fallback, primaries);
                 pool.into_iter().map(|d| d.new_fn_id).collect()
             });
         if !chosen.contains(&callee) {
@@ -430,7 +431,7 @@ mod tests {
                     target_id: f.target_id,
                 });
             }
-            reconstruct(&facts, &functions, &[(1, 2), (2, 1)], &defs, &mut edges).unwrap();
+            reconstruct(&facts, &functions, &[(1, 2), (2, 1)], &defs, &[], &mut edges).unwrap();
             let recovered = edges.iter().filter(|e| e.callee_fn_id == 3).count();
             assert_eq!(recovered, if admitted { 2 } else { 0 }, "{target:?}");
         }
@@ -497,7 +498,7 @@ mod tests {
             callee_fn_id: 3,
             resolution: "direct".into(),
         }];
-        reconstruct(&facts, &functions, &[], &defs, &mut edges).unwrap();
+        reconstruct(&facts, &functions, &[], &defs, &[], &mut edges).unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].callee_fn_id, 3);
     }

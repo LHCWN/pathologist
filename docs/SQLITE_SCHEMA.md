@@ -495,8 +495,16 @@ fixed-arity evidence. A legacy list with unknown primary kind can match
 known signatures when its recorded arguments agree. An unresolved slot
 matches a concrete argument in the same position for fallback, and a legacy
 list can omit trailing `~` slots. A written `?` still counts as a slot and
-supplies no evidence of omitted padding for strength selection.
-Equivalent spellings participate in strong-over-weak selection. Strong
+supplies no evidence of omitted padding for strength selection. A kindless
+legacy list whose database declares a primary template with the
+specialization's storage can belong to that in-storage primary — a
+non-deduced pack writes the same parameter list — so when the other input
+declares no such primary, the two databases disagree about the row's family
+and omitted fixed-arity padding cannot alias the spellings; the rows keep
+separate strength and stay ambiguous relink candidates instead. When both
+inputs declare an in-storage primary at the storage, or neither does, the
+alias stands. Equivalent spellings
+participate in strong-over-weak selection. Strong
 definitions at distinct source origins remain candidates and can make a call
 ambiguous. Merge diagnostics group equivalent lists with compatible primary
 provenance and reference bindings. A short legacy list joins a padded group

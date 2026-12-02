@@ -6177,3 +6177,55 @@ fn legacy_allocator_pack_slot_does_not_override_fixed_padding() {
         .unwrap();
     assert_eq!(edges, (1, 1));
 }
+
+#[test]
+fn short_legacy_allocator_pack_does_not_override_fixed_padding() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, source) in [
+        (
+            "caller",
+            "namespace app {
+            template<class T, class U> int* malloc(T, U*);
+            template<> __attribute__((weak)) int* malloc<int>(int, long*) { return nullptr; }
+        }
+        void run(long* arg) { app::malloc<int>(7, arg); }",
+        ),
+        (
+            "provider",
+            "namespace app {
+            template<class... Ts> int* malloc(int, long*);
+            template<> int* malloc<int>(int, long*) { return nullptr; }
+        }",
+        ),
+    ] {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("main.cpp"), source).unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&repo, &db);
+        if name == "provider" {
+            rewrite_allocator_marker(&db, "<specialized-pack<int>>", "<specialized<int>>");
+        }
+        inputs.push(db);
+    }
+    let output = dir.path().join("merged.db");
+    let report = merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    let targets: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT b.is_weak, e.resolution FROM call_edges e
+         JOIN functions a ON a.id=e.caller_fn_id JOIN functions b ON b.id=e.callee_fn_id
+         WHERE a.name='run' AND b.name='app::malloc' AND b.is_defined=1 ORDER BY b.is_weak",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(targets, [(0, "ambiguous".into()), (1, "ambiguous".into())]);
+    assert!(!report
+        .warnings
+        .iter()
+        .any(|w| w.kind == WarningKind::WeakOverride));
+}

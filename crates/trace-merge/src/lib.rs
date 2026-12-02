@@ -459,11 +459,12 @@ fn annotated_declaration_origins(
 
 /// Shared external/member definition selection. Strength competes only within
 /// a signature; exact strong conflicts prefer the caller's known image.
-fn prefer_definitions(
-    candidates: Vec<&DefRecord>,
+fn prefer_definitions<'a>(
+    candidates: Vec<&'a DefRecord>,
     caller_target: Option<i64>,
     fallback: bool,
-) -> Vec<&DefRecord> {
+    primaries: &'a [FxHashSet<String>],
+) -> Vec<&'a DefRecord> {
     let strong: Vec<_> = candidates.iter().copied().filter(|d| !d.is_weak).collect();
     if fallback && candidates.len() > 1 {
         let mut by_storage: FxHashMap<_, Vec<_>> = FxHashMap::default();
@@ -486,9 +487,9 @@ fn prefer_definitions(
                 let replacements: Vec<_> = strong
                     .iter()
                     .copied()
-                    .filter(|candidate| equivalent_definitions(def, candidate))
+                    .filter(|candidate| equivalent_definitions(def, candidate, primaries))
                     .collect();
-                replacements.is_empty() || !one_linkage_signature(&replacements)
+                replacements.is_empty() || !one_linkage_signature(&replacements, primaries)
             })
             .collect();
     }
@@ -536,15 +537,31 @@ fn linkage_signature(
 
 const UNKNOWN_SPECIALIZATION: &str = "<specialized>";
 
-fn equivalent_definitions(a: &DefRecord, b: &DefRecord) -> bool {
-    definition_signatures_match(a, b, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefinitionMatch {
+    Linkage,
+    Candidate,
+    SharedSource,
 }
 
-fn definition_signatures_match(a: &DefRecord, b: &DefRecord, shared_source: bool) -> bool {
-    let (a, a_refs) = trace_ir::split_signature_references(&a.signature);
-    let (b, b_refs) = trace_ir::split_signature_references(&b.signature);
-    let (a_storage, a_marker) = trace_ir::split_signature_template_identity(a);
-    let (b_storage, b_marker) = trace_ir::split_signature_template_identity(b);
+fn equivalent_definitions(
+    a: &DefRecord,
+    b: &DefRecord,
+    primaries: &[FxHashSet<String>],
+) -> bool {
+    definition_signatures_match(a, b, DefinitionMatch::Linkage, primaries)
+}
+
+fn definition_signatures_match(
+    a: &DefRecord,
+    b: &DefRecord,
+    mode: DefinitionMatch,
+    primaries: &[FxHashSet<String>],
+) -> bool {
+    let (left_sig, a_refs) = trace_ir::split_signature_references(&a.signature);
+    let (right_sig, b_refs) = trace_ir::split_signature_references(&b.signature);
+    let (a_storage, a_marker) = trace_ir::split_signature_template_identity(left_sig);
+    let (b_storage, b_marker) = trace_ir::split_signature_template_identity(right_sig);
     if a_storage != b_storage || !trace_ir::signature_references_compatible(a_refs, b_refs) {
         return false;
     }
@@ -554,15 +571,46 @@ fn definition_signatures_match(a: &DefRecord, b: &DefRecord, shared_source: bool
             Some(UNKNOWN_SPECIALIZATION | "<specialized-pack<>>" | "<specialized<>>"),
         )
         | (Some("<specialized-pack<>>" | "<specialized<>>"), Some(UNKNOWN_SPECIALIZATION)) => {
-            shared_source
+            mode == DefinitionMatch::SharedSource
         }
         (Some(UNKNOWN_SPECIALIZATION), _) | (_, Some(UNKNOWN_SPECIALIZATION)) => false,
-        (Some(a), Some(b)) => a == b || trace_ir::exported_specialization_padding_equivalent(a, b),
-        _ => linkage_signature(a).0 == linkage_signature(b).0,
+        (Some(left), Some(right)) => {
+            left == right
+                || ((mode != DefinitionMatch::Linkage
+                    || padding_alias_evidenced(a, b, primaries))
+                    && trace_ir::exported_specialization_padding_compatible(left, right))
+        }
+        _ => linkage_signature(left_sig).0 == linkage_signature(right_sig).0,
     }
 }
 
-fn one_linkage_signature(pool: &[&DefRecord]) -> bool {
+/// Omitted fixed-arity padding can read a legacy kindless argument list as a
+/// shorter spelling of a current specialization of the same symbol. The
+/// alias is unsound when the two inputs disagree about whether a primary
+/// template at the specialization's storage can own the row: an in-storage
+/// primary (a non-deduced pack writes the same parameter list) can own the
+/// kindless row while the recorded kind came from the other database's
+/// substituted primary, and Clang keeps the two specializations distinct.
+/// The legacy row then keeps its own strength instead of overriding, or
+/// being overridden by, the current spelling, while remaining a relink
+/// candidate. When both inputs declare an in-storage primary at the storage,
+/// or neither does, the kindless row belongs to the same primary family as
+/// the recorded kind and the alias stands.
+fn padding_alias_evidenced(
+    a: &DefRecord,
+    b: &DefRecord,
+    primaries: &[FxHashSet<String>],
+) -> bool {
+    let storage = allocator_signature_parts(&a.signature).0;
+    let in_storage = |db_idx: usize| {
+        primaries
+            .get(db_idx)
+            .is_some_and(|storages| storages.contains(storage))
+    };
+    in_storage(a.db_idx) == in_storage(b.db_idx)
+}
+
+fn one_linkage_signature(pool: &[&DefRecord], primaries: &[FxHashSet<String>]) -> bool {
     if let Some(first) = pool.first() {
         if allocator_signature_parts(&first.signature).1 != Some(UNKNOWN_SPECIALIZATION)
             && pool.iter().all(|def| def.signature == first.signature)
@@ -572,14 +620,22 @@ fn one_linkage_signature(pool: &[&DefRecord]) -> bool {
     }
     // A legacy spelling can agree with two known kinds that conflict with
     // each other. Check the pairs rather than picking a representative.
-    pool.iter()
-        .enumerate()
-        .all(|(index, a)| pool[..index].iter().all(|b| equivalent_definitions(a, b)))
+    pool.iter().enumerate().all(|(index, a)| {
+        pool[..index]
+            .iter()
+            .all(|b| equivalent_definitions(a, b, primaries))
+    })
 }
 
 /// Attach a legacy list to its unique padded group. A short list can match
 /// more than one arity or overload, so it cannot serve as a grouping key.
-fn join_padding_diagnostic_groups(groups: &mut [Vec<&DefRecord>]) {
+/// Inputs that disagree about an in-storage primary at the specialization's
+/// storage keep the legacy group separate: the rows can be distinct symbols,
+/// not spellings of one function.
+fn join_padding_diagnostic_groups(
+    groups: &mut [Vec<&DefRecord>],
+    primaries: &[FxHashSet<String>],
+) {
     use trace_ir::AllocatorPrimaryKind::Fixed;
     let signatures: Vec<_> = groups
         .iter()
@@ -604,7 +660,7 @@ fn join_padding_diagnostic_groups(groups: &mut [Vec<&DefRecord>]) {
                 && groups[index].iter().all(|legacy| {
                     groups[target]
                         .iter()
-                        .all(|def| equivalent_definitions(legacy, def))
+                        .all(|def| equivalent_definitions(legacy, def, primaries))
                 })
         });
         if let Some(target) = matches.next() {
@@ -623,7 +679,7 @@ fn join_padding_diagnostic_groups(groups: &mut [Vec<&DefRecord>]) {
             .chain(aliases.iter().flat_map(|&alias| groups[alias].iter()))
             .copied()
             .collect();
-        if one_linkage_signature(&combined) {
+        if one_linkage_signature(&combined, primaries) {
             groups[target] = combined;
             for alias in aliases {
                 groups[alias].clear();
@@ -657,7 +713,11 @@ fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> boo
     }
 }
 
-fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a DefRecord>, bool) {
+fn matching_definitions<'a>(
+    defs: &'a [DefRecord],
+    signature: &str,
+    primaries: &[FxHashSet<String>],
+) -> (Vec<&'a DefRecord>, bool) {
     let (signature, references) = trace_ir::split_signature_references(signature);
     let name = signature
         .split_once('(')
@@ -703,24 +763,28 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         }
     }
     if !same_type.is_empty() {
-        // Equivalent spellings can represent either extra definitions or
-        // copies of one definition. Source position also identifies old
-        // copies of a known empty pack.
+        // A short legacy list can be a pack or an omitted fixed-arity
+        // suffix. Keep it as a candidate without using it for strength
+        // selection. Source position can still identify shared copies.
         if allocator {
             same_storage.retain(|candidate| {
-                same_type
+                same_type.iter().all(|def| {
+                    definition_signatures_match(
+                        def,
+                        candidate,
+                        DefinitionMatch::Candidate,
+                        primaries,
+                    )
+                }) || same_type
                     .iter()
-                    .all(|def| equivalent_definitions(def, candidate))
-                    || same_type
-                        .iter()
-                        .any(|def| same_definition_copy(def, candidate))
+                    .any(|def| same_definition_copy(def, candidate, primaries))
             });
             same_type.extend(same_storage);
         }
-        let fallback = !one_linkage_signature(&same_type);
+        let fallback = !one_linkage_signature(&same_type, primaries);
         (same_type, fallback)
     } else if !same_storage.is_empty() {
-        let fallback = !one_linkage_signature(&same_storage);
+        let fallback = !one_linkage_signature(&same_storage, primaries);
         (same_storage, fallback)
     } else {
         (other_type, true)
@@ -733,18 +797,23 @@ fn same_source_position(a: &DefRecord, b: &DefRecord) -> bool {
         && (a.line_start > 0 || a.new_fn_id == b.new_fn_id)
 }
 
-fn same_definition_copy(a: &DefRecord, b: &DefRecord) -> bool {
-    same_source_position(a, b) && definition_signatures_match(a, b, true)
+fn same_definition_copy(
+    a: &DefRecord,
+    b: &DefRecord,
+    primaries: &[FxHashSet<String>],
+) -> bool {
+    same_source_position(a, b)
+        && definition_signatures_match(a, b, DefinitionMatch::SharedSource, primaries)
 }
 
-fn same_definition_origin(pool: &[&DefRecord]) -> bool {
+fn same_definition_origin(pool: &[&DefRecord], primaries: &[FxHashSet<String>]) -> bool {
     let first = pool[0];
     pool.iter().all(|def| same_source_position(first, def))
         && (pool.iter().all(|def| def.signature == first.signature)
             || pool.iter().enumerate().all(|(index, a)| {
-                pool[..index]
-                    .iter()
-                    .all(|b| definition_signatures_match(a, b, true))
+                pool[..index].iter().all(|b| {
+                    definition_signatures_match(a, b, DefinitionMatch::SharedSource, primaries)
+                })
             }))
 }
 
@@ -752,9 +821,10 @@ fn resolve_definition_pool(
     pool: &[&DefRecord],
     db_idx: usize,
     resolved_resolution: String,
+    primaries: &[FxHashSet<String>],
     report: &mut MergeReport,
 ) -> (Vec<i64>, String) {
-    let same_origin = same_definition_origin(pool);
+    let same_origin = same_definition_origin(pool, primaries);
     let resolution = if same_origin {
         if pool.iter().any(|d| d.db_idx != db_idx) {
             report.cross_repo_calls_resolved += 1;
@@ -1055,6 +1125,14 @@ pub fn merge_databases<P: AsRef<Path>>(
     let annotated_origins = annotated_declaration_origins(&conns, &file_remap)?;
     // Exported definitions catalog: name -> list of definitions across repos
     let mut definitions_by_name: FxHashMap<String, Vec<DefRecord>> = FxHashMap::default();
+    // Per-input storages of declared allocator primary templates. A legacy
+    // specialization whose database declares a primary at the same storage
+    // can belong to that in-storage primary (a non-deduced pack), so when
+    // the other input declares no such primary, the two databases disagree
+    // about the row's family and omitted fixed-arity padding cannot alias
+    // the spellings for strength selection.
+    let mut primary_storages: Vec<FxHashSet<String>> =
+        vec![FxHashSet::default(); inputs.len()];
     // Cache per-DB functions by old id for call edge lookup
     let mut per_db_functions: Vec<FxHashMap<i64, DbFunction>> =
         vec![FxHashMap::default(); inputs.len()];
@@ -1083,6 +1161,12 @@ pub fn merge_databases<P: AsRef<Path>>(
         for r in rows {
             let func = r?;
             per_db_functions[db_idx].insert(func.id, func.clone());
+            if trace_ir::is_allocator_name(&func.name) {
+                let (storage, marker) = allocator_signature_parts(&func.signature);
+                if marker == Some("<template>") {
+                    primary_storages[db_idx].insert(storage.to_owned());
+                }
+            }
             let new_file_id = *file_remap[db_idx]
                 .get(&func.file_id)
                 .context("missing remapped file_id for function")?;
@@ -1283,7 +1367,7 @@ pub fn merge_databases<P: AsRef<Path>>(
         groups.sort_by_key(|(key, _)| *key);
         let mut groups: Vec<_> = groups.into_iter().map(|(_, defs)| defs).collect();
         if trace_ir::is_allocator_name(name) {
-            join_padding_diagnostic_groups(&mut groups);
+            join_padding_diagnostic_groups(&mut groups, &primary_storages);
         }
 
         for sig_defs in groups {
@@ -1518,11 +1602,14 @@ pub fn merge_databases<P: AsRef<Path>>(
                 {
                     // Try to resolve the external or weak function against all known definitions.
                     if let Some(defs) = definitions_by_name.get(&orig_callee.name) {
-                        let (candidates, is_fallback) = matching_definitions(defs, &orig_callee.signature);
+                        let (candidates, is_fallback) =
+                            matching_definitions(defs, &orig_callee.signature, &primary_storages);
                         let candidates = prefer_definitions(candidates,
-                            unified_functions[(new_caller_id - 1) as usize].target_id, is_fallback);
+                            unified_functions[(new_caller_id - 1) as usize].target_id,
+                            is_fallback, &primary_storages);
                         if !candidates.is_empty() {
-                            resolve_definition_pool(&candidates, db_idx, resolved_resolution, &mut report)
+                            resolve_definition_pool(&candidates, db_idx, resolved_resolution,
+                                &primary_storages, &mut report)
                         } else if is_weak_call {
                             // Retain local weak definition
                             let remapped = *fn_remap[db_idx]
@@ -1614,6 +1701,7 @@ pub fn merge_databases<P: AsRef<Path>>(
         &unified_functions,
         &unified_target_dependencies,
         &definitions_by_name,
+        &primary_storages,
         &mut unified_call_edges,
     )?;
     drop(definitions_by_name);
