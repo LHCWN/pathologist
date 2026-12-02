@@ -44,6 +44,17 @@ reference appearing on master as well. The canonical expectation values
 are unchanged. Four tuple-membership probes across the two profiles use
 `IN (VALUES ...)` so the same checks run on SQLite 3.35.5.
 
+The three post-rebase review fixes — the in-storage primary rule for
+legacy allocator strength selection, allocator template identity in
+internal declaration recovery, and the ADL selected-target fallback with
+a custom allocator model — were re-measured on the same pinned revisions
+with the same debug build settings before committing. Every default and
+canonical counter in the tables above is unchanged: the four default
+databases and both canonical databases match the candidate runs above
+value for value (Ability Runtime's solver consumed the same 774,588
+pops at fixpoint), all 199 default checks pass, and the canonical runs
+pass the same 33 of 51 checks.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

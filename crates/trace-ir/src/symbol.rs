@@ -248,9 +248,9 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     compare_exported_specialization_arguments(a, b, false)
 }
 
-/// Recognize omitted trailing padding in legacy signatures. An unresolved
-/// written slot (`?`) supplies no evidence that the slot was omitted.
-pub fn exported_specialization_padding_equivalent(a: &str, b: &str) -> bool {
+/// Compare recorded slots, allowing omitted trailing padding in legacy
+/// signatures. A match with different list lengths leaves identity uncertain.
+pub fn exported_specialization_padding_compatible(a: &str, b: &str) -> bool {
     compare_exported_specialization_arguments(a, b, true)
 }
 
