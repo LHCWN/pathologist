@@ -2201,6 +2201,10 @@ struct Special {
 };
 template<> Tag* Special::malloc<int>(int);
 template<> Tag* Special::malloc<int, long>(int);
+struct Instance {
+    template<class T> Tag* malloc(int);
+};
+template<> Tag* Instance::malloc<int>(int);
 namespace free_allocator {
     template<class... T> Tag* malloc(int);
     template<> Tag* malloc<int>(int);
@@ -2221,17 +2225,21 @@ template<class T> void run() {
 Tag* selected = Arena::malloc<int>(&wrong);
 Tag* first = Special::malloc<int>(7);
 Tag* second = Special::malloc<int, long>(7);
+void member(Instance& arena) {
+    auto* out = arena.malloc<int>(7);
+}
 "#,
         ),
         (
             "impl.cpp",
             r#"
 #include "api.hpp"
-Tag correct, special_int, special_int_long, two;
+Tag correct, special_int, special_int_long, instance_int, two;
 Tag* Arena::malloc(Tag* value) { return value; }
 template<class T> Tag* Arena::malloc(Tag*) { return &correct; }
 template<> Tag* Special::malloc<int>(int) { return &special_int; }
 template<> Tag* Special::malloc<int, long>(int) { return &special_int_long; }
+template<> Tag* Instance::malloc<int>(int value) { return &instance_int; }
 template<> Tag* free_allocator::malloc<long>(int) { return &two; }
 "#,
         ),
@@ -2245,6 +2253,15 @@ template<> Tag* free_allocator::malloc<long>(int) { return &two; }
         .collect();
     assert_eq!(members.len(), 2, "{members:?}");
     assert!(members.iter().all(|f| f.is_defined), "{members:?}");
+    let instance: Vec<_> = program
+        .symbols
+        .functions
+        .iter()
+        .filter(|f| f.name == "Instance::malloc" && f.allocator_specialization_args().is_some())
+        .collect();
+    assert_eq!(instance.len(), 1, "{instance:?}");
+    assert!(instance[0].is_defined, "{instance:?}");
+    assert_eq!(instance[0].params.len(), 2, "{instance:?}");
     let (pag, result) = analyze_with_options(
         &program,
         AnalyzeOptions {
@@ -2252,6 +2269,11 @@ template<> Tag* free_allocator::malloc<long>(int) { return &two; }
             ..Default::default()
         },
     );
+    assert!(result.call_edges.iter().any(|edge| {
+        program.symbols.function(edge.caller).name == "member"
+            && edge.callee == instance[0].id
+            && edge.resolution == ResolutionKind::Direct
+    }));
     for (dst, tag) in [
         ("selected", "correct"),
         ("first", "special_int"),

@@ -480,7 +480,7 @@ fn shared_header_copies_keep_one_definition_origin_across_reference_signature_ve
     )
     .unwrap();
     let mut inputs = Vec::new();
-    for name in ["legacy", "current"] {
+    for name in ["legacy", "legacy_copy", "current"] {
         let repo = tmp.path().join(name);
         fs::create_dir(&repo).unwrap();
         fs::write(
@@ -492,7 +492,7 @@ int main() { return take(nullptr) + shared_decl(nullptr); }
         .unwrap();
         let db = tmp.path().join(format!("{name}.db"));
         analyze_executable(&repo, &include, &db, false);
-        if name == "legacy" {
+        if name != "current" {
             let conn = Connection::open(&db).unwrap();
             assert_eq!(
                 conn.execute(
@@ -540,7 +540,7 @@ int main() { return take(nullptr) + shared_decl(nullptr); }
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(direct_images, 2);
+        assert_eq!(direct_images, 3);
         let declaration: (String, Option<i64>) = conn
             .query_row(
                 "SELECT signature, target_id FROM functions
@@ -563,7 +563,7 @@ int main() { return take(nullptr) + shared_decl(nullptr); }
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(edge_ids.len(), 2);
+        assert_eq!(edge_ids.len(), 3);
         assert_eq!(
             *first_edge_ids.get_or_insert_with(|| edge_ids.clone()),
             edge_ids

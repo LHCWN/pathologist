@@ -1671,9 +1671,9 @@ fn solve(
                             &binding,
                             |position| invoke_site_index(cs, position),
                         );
-                        let name = &program.symbols.function(callee).name;
+                        let function = program.symbols.function(callee);
                         let invokes = invoked.get(&callee);
-                        if invokes.is_some() || models.model(name, EffectGroup::Args).is_some() {
+                        if invokes.is_some() || models.argument_model(function).is_some() {
                             let site = compose_bound_site(program, cs, callee, &binding);
                             apply_fn_model(
                                 pag,
@@ -1681,7 +1681,7 @@ fn solve(
                                 &mut st,
                                 &mut scratch,
                                 site.arguments(),
-                                name,
+                                function,
                                 models,
                                 &mut terminator_events,
                             );

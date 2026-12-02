@@ -33,9 +33,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use trace_ir::is_allocator_name;
 use trace_ir::{
-    is_anonymous_tag, BoundArg, CallOccurrence, CallReturnBinding, CallSite, CallSiteDetails, ContainerModels,
-    Diagnostic, DiagnosticSeverity, FieldId, FlowConstraint, FnId, Function, Linkage, Program,
-    ReturnFlow, ScalarKind, Span, StorageClass, TempKind, TypeDesc, VarId, Variable,
+    is_anonymous_tag, BoundArg, CallOccurrence, CallReturnBinding, CallSite, CallSiteDetails,
+    ContainerModels, Diagnostic, DiagnosticSeverity, FieldId, FlowConstraint, FnId, Function,
+    Linkage, Program, ReturnFlow, ScalarKind, Span, StorageClass, TempKind, TypeDesc, VarId,
+    Variable,
 };
 use trace_ir::{is_template_literal, split_pointer_suffix, strip_trailing_cv};
 use trace_preproc::{Language, PreprocessOptions};
@@ -11143,7 +11144,7 @@ fn lower_std_bind(
             }
             return;
         }
-        let spelled = node_text(source, &peel_casts(source, arg));
+        let spelled = node_text(source, &peel_casts(program, ctx, source, arg));
         let binding = if let Some(n) = bind_placeholder(program, ctx, spelled) {
             BoundArg::Placeholder(n)
         } else if let Some(&(_, var)) = stored.next() {
@@ -15606,6 +15607,7 @@ fn lower_one_declarator(
                 let category = if category == Some(true)
                     && ty.is_some_and(|ty| is_placeholder_type(ctx, ty))
                     && !declaration_has_const(source, declaration)
+                    && !declaration_has_qualifier(source, declaration, "volatile")
                 {
                     init_expr
                         .and_then(|init| receiver_value_category(program, ctx, source, init, false))
