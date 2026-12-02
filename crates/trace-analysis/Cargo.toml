@@ -6,8 +6,6 @@ edition.workspace = true
 [dependencies]
 trace-ir = { workspace = true }
 indexmap.workspace = true
-petgraph.workspace = true
 rustc-hash.workspace = true
-thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true

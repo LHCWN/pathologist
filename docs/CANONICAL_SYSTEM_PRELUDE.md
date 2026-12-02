@@ -73,6 +73,34 @@ identities, the two languages' preludes are distinct units, and the
 identity has the dependency ownership of the headers it stands for. Each
 distinct spelling is probed once through the shared directory-listing cache.
 
+The scan also follows includes into the non-project `#include`s those files
+reach: an external SDK header (`uv.h`, `napi/native_api.h`) is not a standard
+header itself, but it can include compiler-default ones (`<windows.h>`,
+`<stdlib.h>`) through quoted local headers and angle spellings. Those headers
+are scanned transitively with the run's project, explicit system, inferred
+and compiler search paths. Only an angle spelling whose real resolution names
+the compiler-default copy enters the preamble; a same-named SDK or project
+copy is followed instead, and an angle spelling the language rejects (C's
+`.h` gate) stays inline. A quoted spelling that resolves into a
+compiler-default root is followed for its nested includes when it is written
+in a header; one written directly in a translation unit stays inline and is
+not followed. A quoted spelling adds no preamble line itself, and the C++
+standard-library tree is not raw-walked because its configuration branches
+would over-approximate wholesale. Followed headers read the effective
+preprocessing text cache first, so replacement and virtual headers win over
+the graph's on-disk snapshot. Repeated identical lookup spellings are visited
+once; distinct aliases keep their own lookup context, and a canonical file
+repeating on the current include path ends the cycle. Each include still
+resolves beside its own spelled directory. A
+spelling discovered only through a followed include is appended after the
+project's own angle spellings, so the baseline include order and the macro
+state the baseline headers see stay unchanged. Each distinct spelling's
+search-list result is memoized, as in the preprocessor, so the scan probes
+the include directories once per spelling rather than once per occurrence.
+Without this walk the standard headers
+behind an external header were neither prelude entries nor covered, so
+canonical indexing inlined their whole expansion into every consumer.
+
 The scan reads raw lines, before preprocessing, so it over-approximates: an
 include in an inactive `#if` arm, in a block comment or in a configuration the
 tree never builds still enters the preamble. The prelude then lowers

@@ -5,9 +5,7 @@ edition.workspace = true
 
 [dependencies]
 trace-ir = { workspace = true }
-anyhow.workspace = true
 indexmap.workspace = true
-regex.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 
