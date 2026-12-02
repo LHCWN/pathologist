@@ -217,6 +217,16 @@ const OMITTED_SPECIALIZATION_ARGUMENT: &str = "~";
 /// that a fixed-arity primary supplied. A legacy unknown-list marker
 /// (`<specialized>`) matches any other recorded marker.
 pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
+    compare_exported_specialization_arguments(a, b, false)
+}
+
+/// Recognize legacy spellings of unresolved padding for strength selection.
+/// All slots outside the padding must agree exactly.
+pub fn exported_specialization_padding_equivalent(a: &str, b: &str) -> bool {
+    compare_exported_specialization_arguments(a, b, true)
+}
+
+fn compare_exported_specialization_arguments(a: &str, b: &str, padding_only: bool) -> bool {
     fn arguments(marker: &str) -> Option<(bool, impl Iterator<Item = &str>)> {
         let pack = marker.starts_with("<specialized-pack<");
         let prefix = if pack {
@@ -244,9 +254,17 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
         ))
     }
 
-    fn slots_compatible(a: &str, b: &str) -> bool {
-        a == b
-            || a == "?"
+    fn slots_compatible(a: &str, b: &str, padding_only: bool) -> bool {
+        if a == b {
+            return true;
+        }
+        if padding_only {
+            return matches!(
+                (a, b),
+                (OMITTED_SPECIALIZATION_ARGUMENT, "?") | ("?", OMITTED_SPECIALIZATION_ARGUMENT)
+            );
+        }
+        a == "?"
             || b == "?"
             || a == OMITTED_SPECIALIZATION_ARGUMENT
             || b == OMITTED_SPECIALIZATION_ARGUMENT
@@ -259,7 +277,7 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     if a == "<specialized>" || b == "<specialized>" {
         // A legacy unknown list can be any specialization of the same
         // storage, including another unknown list.
-        return left.is_some() || right.is_some() || a == b;
+        return !padding_only && (left.is_some() || right.is_some() || a == b);
     }
     let (Some((a_pack, mut a)), Some((b_pack, mut b))) = (left, right) else {
         return false;
@@ -272,7 +290,7 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
             return false;
         }
         match (left, right) {
-            (Some(a), Some(b)) if slots_compatible(a, b) => {}
+            (Some(a), Some(b)) if slots_compatible(a, b, padding_only) => {}
             (Some(OMITTED_SPECIALIZATION_ARGUMENT), None) => {
                 return a.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
             }
@@ -660,8 +678,19 @@ impl Function {
                     pack_primary: b_pack,
                 }),
             ) => {
+                let trailing_padding = |longer: &[Option<AllocatorTemplateArgument>],
+                                        padding: Option<usize>,
+                                        shorter: usize| {
+                    padding.is_some_and(|start| start <= shorter)
+                        && longer
+                            .get(shorter..)
+                            .is_some_and(|tail| tail.iter().all(Option::is_none))
+                };
                 !(*a_pack && b_padding.is_some() || *b_pack && a_padding.is_some())
-                    && (a.len() == b.len() || (!ac && !bc && (a.is_empty() || b.is_empty())))
+                    && (a.len() == b.len()
+                        || (!ac && !bc && (a.is_empty() || b.is_empty()))
+                        || (!bc && b_padding.is_none() && trailing_padding(a, *a_padding, b.len()))
+                        || (!ac && a_padding.is_none() && trailing_padding(b, *b_padding, a.len())))
                     && specialization_arguments_agree(a, b)
             }
             (Some(AllocatorTemplate::Specialization { .. }), _)
