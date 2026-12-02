@@ -418,7 +418,7 @@ fn shared_declaration(
                 .is_empty()
     });
     let first = compatible.next()?;
-    compatible.next().is_none().then_some(first)
+    compatible.all(|id| id == first).then_some(first)
 }
 
 /// A legacy declaration can match a current signature only if the whole
@@ -2217,6 +2217,27 @@ fn chrono_lite_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_declaration_matching_counts_distinct_rows() {
+        let legacy = DbFunction {
+            id: 1,
+            name: "f".into(),
+            file_id: 1,
+            line_start: 2,
+            line_end: 2,
+            linkage: "external".into(),
+            signature: "f(int*)".into(),
+            is_defined: 0,
+            is_dep: 0,
+            is_weak: 0,
+            target_id: None,
+        };
+        let rows = [legacy.clone(), DbFunction { id: 2, ..legacy }];
+        let signature = "f(int*) [refs=value]";
+        assert_eq!(shared_declaration(&[1, 1], &rows, signature, true), Some(1));
+        assert_eq!(shared_declaration(&[1, 1, 2], &rows, signature, true), None);
+    }
 
     #[test]
     fn foreign_key_errors_report_rowids_and_without_rowid_violations() {

@@ -2092,3 +2092,20 @@ template<class T> void dependent(Dependent<T>& h, M& obj) {
     let candidates = method_qualifiers(&p, &a, "dependent", "M::pick");
     assert!(candidates.contains(&(false, Some(false))), "{candidates:?}");
 }
+
+#[test]
+fn volatile_auto_rvalue_reference_retains_its_declared_category() {
+    let (program, analysis) = analyze(
+        r#"
+struct S { void call() volatile & {} void call() volatile && {} };
+template<class T> void volatile_local(S& value) {
+    volatile auto&& ref = std::forward<T>(value);
+    std::forward<decltype(ref)>(value).call();
+}
+"#,
+    );
+    assert_eq!(
+        method_qualifiers(&program, &analysis, "volatile_local", "S::call"),
+        [(false, Some(true))],
+    );
+}

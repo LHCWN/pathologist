@@ -1,5 +1,49 @@
 # Evaluation Report
 
+## PR #300 rebase verification
+
+Compared `55160b2` with the rebased PR based on `5fce5cc`, including the
+review fixes, on the pinned OpenHarmony revisions. Both runs used macOS
+debug builds, eight indexing jobs, the embedded models, and the same
+800,000-pop default-profile solver budget. Ability Runtime's checkout
+contained two untracked `.DS_Store` files. Its revision check stayed enabled
+and no source files differed from the pin.
+
+| Default profile | Raw edges, master → PR | Direct edges | External edges | Argument-flow rows | Public edges |
+|---|---:|---:|---:|---:|---:|
+| HDF | 78,960 → 79,056 | 49,816 → 49,912 | 23,874 → 23,874 | 72,571 → 72,694 | 78,830 → 78,926 |
+| HiView | 39,503 → 39,505 | 24,110 → 24,112 | 15,085 → 15,085 | 33,796 → 33,791 | 38,894 → 38,896 |
+| Camera | 117,117 → 117,164 | 70,046 → 70,082 | 45,906 → 45,917 | 60,914 → 60,939 | 115,408 → 115,455 |
+| Ability Runtime | 387,424 → 387,561 | 257,843 → 257,898 | 125,403 → 125,485 | 391,302 → 391,381 | 379,659 → 379,796 |
+
+HDF gains 96 direct `AutoPtr` constructor and assignment edges and 123
+argument-flow rows. HiView gains six `RawData` and `ResultSet` edges and
+loses four duplicate `CalcBufferSha` edges. The fingerprint and content
+reader probe sees three bindings across three sites. Camera adds 66 edges
+and removes 19. The additions include `Profile::operator=` and external
+`ICameraDeviceService` calls. The removals include extra `ImageInfo`
+constructors and `AddOutput` or `RemoveOutput` targets in session tests.
+Function totals are unchanged on HDF, HiView, and Camera. Ability Runtime
+adds 150 edges and removes 13, including new `GetAbilityRecordByToken`
+and `Configuration::operator=` bindings. Its external function total
+decreases from 11,733 to 11,728 and the public function total from 76,978
+to 76,973. Indirect edge, IPC, and diagnostic totals are unchanged on all
+four corpora. Both analyzers reached fixpoint on every default run.
+All 199 PR default checks pass. The default expectation centers use the
+measured PR values for changed counters and retain the master centers for
+unchanged counters. Existing tolerances are preserved.
+
+The debug canonical HiView and Camera runs used `--compiler g++` with
+macOS system headers and the derived solve budget. Both analyzers reached
+their fixpoints. HiView's raw call edges moved from 39,878 to 39,902 and
+argument-flow rows from 34,992 to 35,006. Camera moved from 117,326 to
+117,378 edges and from 61,685 to 61,715 argument-flow rows. Indirect totals
+were 347 for HiView and 487 for Camera on both builds. Both runs pass the
+same 33 of 51 checks, with the other 18 differences against the Windows
+reference appearing on master as well. The canonical expectation values
+are unchanged. Four tuple-membership probes across the two profiles use
+`IN (VALUES ...)` so the same checks run on SQLite 3.35.5.
+
 ## C++ reference overload identity and call resolution
 
 The pre-change baseline uses release revision `55160b2`. It includes full
