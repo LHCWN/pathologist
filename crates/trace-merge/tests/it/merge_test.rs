@@ -5444,15 +5444,33 @@ fn unresolved_allocator_arguments_keep_distinct_weak_specializations() {
 
 #[test]
 fn mixed_allocator_signature_versions_relink_padded_specializations() {
+    check_mixed_padded_specializations(false);
+}
+
+#[test]
+fn mixed_padded_allocator_signatures_prefer_strong_definitions() {
+    check_mixed_padded_specializations(true);
+}
+
+fn check_mixed_padded_specializations(weak_caller: bool) {
     let dir = tempdir().unwrap();
     let mut inputs = Vec::new();
-    for (name, body, caller) in [
+    for (name, attribute, body, caller) in [
         (
             "caller",
-            ";",
+            if weak_caller {
+                "__attribute__((weak))"
+            } else {
+                ""
+            },
+            if weak_caller {
+                " { return nullptr; }"
+            } else {
+                ";"
+            },
             "void run(long* arg) { app::malloc<int>(7, arg); }",
         ),
-        ("provider", " { return nullptr; }", ""),
+        ("provider", "", " { return nullptr; }", ""),
     ] {
         let root = dir.path().join(name);
         fs::create_dir(&root).unwrap();
@@ -5461,7 +5479,7 @@ fn mixed_allocator_signature_versions_relink_padded_specializations() {
             format!(
                 "namespace app {{
                     template<class T, class U> int* malloc(T, U*);
-                    template<> int* malloc<int>(int, long*){body}
+                    template<> {attribute} int* malloc<int>(int, long*){body}
                 }}
                 {caller}"
             ),
@@ -5499,17 +5517,21 @@ fn mixed_allocator_signature_versions_relink_padded_specializations() {
         )
         .unwrap();
         let merged = Connection::open(&out).unwrap();
-        let count: i64 = merged
+        let strengths: (i64, i64) = merged
             .query_row(
-                "SELECT count(*) FROM call_edges e
+                "SELECT count(*), coalesce(sum(b.is_weak), 0) FROM call_edges e
                  JOIN functions a ON a.id = e.caller_fn_id
                  JOIN functions b ON b.id = e.callee_fn_id
                  WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(count, 1, "legacy input {legacy_input} with {legacy}");
+        assert_eq!(
+            strengths,
+            (1, 0),
+            "legacy input {legacy_input} with {legacy}"
+        );
         assert_eq!(
             conn.execute(
                 "UPDATE functions SET signature = replace(signature, ?1, ?2)
@@ -5658,6 +5680,11 @@ fn legacy_allocator_packs_prefer_strong_definitions() {
 fn check_legacy_allocator_pack_strength(arguments: &str, spellings: [&str; 2]) {
     let dir = tempdir().unwrap();
     let mut inputs = Vec::new();
+    let competitor = if spellings[1] == "<specialized>" {
+        ""
+    } else {
+        "template<> int* malloc<2>(int) { return nullptr; }"
+    };
     for (name, attribute, caller) in [
         (
             "caller",
@@ -5675,7 +5702,7 @@ fn check_legacy_allocator_pack_strength(arguments: &str, spellings: [&str; 2]) {
 namespace app {{
 template<int... Ns> int* malloc(int);
 template<> {attribute} int* malloc<{arguments}>(int) {{ return nullptr; }}
-template<> int* malloc<2>(int) {{ return nullptr; }}
+{competitor}
 }}
 {caller}
 "#
@@ -5725,4 +5752,165 @@ template<> int* malloc<2>(int) {{ return nullptr; }}
             1
         );
     }
+}
+
+#[test]
+fn legacy_unknown_allocator_arguments_keep_fixed_and_empty_pack_candidates() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, source) in [
+        (
+            "caller",
+            "namespace app {
+                template<class T> int* malloc(T*);
+                template<> int* malloc<>(int*);
+            }
+            void run(int* p) { app::malloc<>(p); }",
+        ),
+        (
+            "fixed",
+            "namespace app {
+                template<class T> int* malloc(T*);
+                template<> int* malloc<int>(int*) { return nullptr; }
+            }",
+        ),
+        (
+            "pack",
+            "namespace app {
+                template<class... Ts> int* malloc(int*);
+                template<> int* malloc<>(int*) { return nullptr; }
+            }",
+        ),
+    ] {
+        let root = dir.path().join(name);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("main.cpp"), source).unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&root, &db);
+        if name == "caller" {
+            let conn = Connection::open(&db).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE functions SET signature = replace(signature, '<specialized<~>>', '<specialized>')
+                     WHERE name = 'app::malloc' AND instr(signature, '<specialized<~>>') > 0",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+            trace_db::record_database_identity(&conn).unwrap();
+        }
+        inputs.push(db);
+    }
+    let output = dir.path().join("merged.db");
+    merge_databases(
+        &inputs,
+        &MergeOptions {
+            output: output.clone(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    let conn = Connection::open(output).unwrap();
+    let targets: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT b.signature, e.resolution FROM call_edges e
+             JOIN functions a ON a.id = e.caller_fn_id
+             JOIN functions b ON b.id = e.callee_fn_id
+             WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1
+             ORDER BY b.signature",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        targets,
+        [
+            (
+                "app::malloc(int*) <specialized-pack<>> [refs=value]".into(),
+                "ambiguous".into()
+            ),
+            (
+                "app::malloc(int*) <specialized<int>> [refs=value]".into(),
+                "ambiguous".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn allocator_pack_signature_versions_keep_shared_header_definition_origin() {
+    let dir = tempdir().unwrap();
+    let include = dir.path().join("include");
+    fs::create_dir(&include).unwrap();
+    fs::write(
+        include.join("common.h"),
+        "namespace app {
+            template<int... Ns> int* malloc(int);
+            template<> inline int* malloc<1>(int) { return nullptr; }
+        }",
+    )
+    .unwrap();
+    let mut inputs = Vec::new();
+    for name in ["legacy", "current"] {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            repo.join("main.cpp"),
+            "#include \"common.h\"\nint main() {}\n",
+        )
+        .unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_executable(&repo, &include, &db, false);
+        if name == "legacy" {
+            let conn = Connection::open(&db).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE functions SET signature = replace(signature, '<specialized-pack<1>>', '<specialized<1>>')
+                     WHERE name = 'app::malloc' AND instr(signature, '<specialized-pack<1>>') > 0",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+            trace_db::record_database_identity(&conn).unwrap();
+        }
+        inputs.push(db);
+    }
+    let caller = dir.path().join("caller");
+    fs::create_dir(&caller).unwrap();
+    fs::write(
+        caller.join("main.cpp"),
+        "namespace app {
+            template<int... Ns> int* malloc(int);
+            template<> int* malloc<1>(int);
+        }
+        void run() { app::malloc<1>(0); }",
+    )
+    .unwrap();
+    let db = dir.path().join("caller.db");
+    analyze_repo(&caller, &db);
+    inputs.push(db);
+    let output = dir.path().join("merged.db");
+    let report = merge_databases(
+        &inputs,
+        &MergeOptions {
+            output: output.clone(),
+            verbose: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.ambiguous_calls, 0);
+    let conn = Connection::open(output).unwrap();
+    let direct_images: i64 = conn.query_row(
+        "SELECT count(DISTINCT b.target_id) FROM call_edges e
+         JOIN functions a ON a.id = e.caller_fn_id
+         JOIN functions b ON b.id = e.callee_fn_id
+         WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1 AND e.resolution = 'direct'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(direct_images, 2);
 }

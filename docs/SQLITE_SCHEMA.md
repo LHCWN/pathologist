@@ -492,10 +492,14 @@ slot matches a concrete argument in the same position. A signature with
 known pack provenance rejects `~` slots from a fixed-arity primary. Other
 signatures can omit trailing `~` slots. A trailing `?` still counts as a
 slot because older exports used it for both unresolved written arguments
-and omitted slots. For exact matching and strong-over-weak selection,
-pack and legacy spellings with identical argument lists share one identity.
-The legacy ` <specialized>` marker also shares that identity with known
-empty lists. Distinct concrete argument lists compete for strength separately.
+and omitted slots. Pack and legacy spellings with identical argument lists
+share one identity for exact matching and shared-source classification.
+A strong definition can replace an exact weak match when the two signatures
+differ only in how they record unresolved fixed-arity padding. The legacy
+` <specialized>` marker supplies no argument count, so same-storage fallback
+keeps different recorded argument lists eligible. This marker can join
+strong-over-weak selection across spellings when there is a single recorded
+specialization identity. Distinct concrete argument lists compete for strength separately.
 Older unmarked allocator signatures can
 match a marked template with the same storage and compatible bindings. For
 ordinary definitions, marked and unmarked signatures with matching storage

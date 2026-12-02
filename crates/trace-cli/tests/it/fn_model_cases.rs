@@ -2766,3 +2766,36 @@ template<> app::Fn app::malloc<int, long>(int, long*) { return callback; }
     ]);
     assert!(has_any_edge(&program, &result, "run", "callback"));
 }
+
+#[test]
+fn allocator_specialization_matches_trailing_padding_across_tus() {
+    let (program, result) = analyze_source(&[
+        (
+            "caller.cpp",
+            r#"
+namespace app {
+template<class T, class U> int* malloc(T, U*);
+template<> int* malloc<int>(int, long*);
+}
+void run(long* arg) { app::malloc<int>(7, arg); }
+"#,
+        ),
+        (
+            "provider.cpp",
+            r#"
+namespace app {
+template<class T, class U> int* malloc(T, U*);
+template<int N> int* malloc(double, double);
+template<> int* malloc<int>(int, long*) { return nullptr; }
+}
+"#,
+        ),
+    ]);
+    assert!(has_edge(
+        &program,
+        &result,
+        "run",
+        "app::malloc",
+        ResolutionKind::Direct
+    ));
+}
