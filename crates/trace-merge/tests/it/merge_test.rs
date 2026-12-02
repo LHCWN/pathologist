@@ -5511,7 +5511,7 @@ fn check_mixed_padded_specializations(weak_caller: bool) {
             1
         );
         let out = dir.path().join(format!("mixed-{case}.db"));
-        merge_databases(
+        let report = merge_databases(
             &inputs,
             &MergeOptions {
                 output: out.clone(),
@@ -5530,10 +5530,18 @@ fn check_mixed_padded_specializations(weak_caller: bool) {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
+        let unresolved_written_slot = legacy == "<specialized<int,?>>";
         assert_eq!(
             strengths,
-            (1, 0),
+            (1, i64::from(weak_caller && unresolved_written_slot)),
             "legacy input {legacy_input} with {legacy}"
+        );
+        assert_eq!(
+            report.warnings.iter().any(|w| {
+                w.kind == WarningKind::WeakOverride && w.symbol.as_deref() == Some("app::malloc")
+            }),
+            weak_caller && !unresolved_written_slot,
+            "legacy input {legacy_input} with {legacy}",
         );
         assert_eq!(
             conn.execute(
@@ -5850,6 +5858,13 @@ fn legacy_unknown_allocator_arguments_keep_fixed_and_empty_pack_candidates() {
 fn allocator_signature_versions_keep_shared_header_definition_origin() {
     check_allocator_header_origins(
         "template<int... Ns> int* malloc(int);",
+        "malloc<>(int)",
+        "app::malloc<>(0)",
+        ["<specialized-pack<>>", "<specialized>"],
+        false,
+    );
+    check_allocator_header_origins(
+        "template<int... Ns> int* malloc(int);",
         "malloc<1>(int)",
         "app::malloc<1>(0)",
         ["<specialized-pack<1>>", "<specialized<1>>"],
@@ -5865,12 +5880,19 @@ fn allocator_signature_versions_keep_shared_header_definition_origin() {
 }
 
 #[test]
-fn allocator_pack_signature_versions_report_distinct_strong_definitions() {
+fn allocator_signature_versions_report_distinct_strong_definitions() {
     check_allocator_header_origins(
         "template<int... Ns> int* malloc(int);",
         "malloc<1>(int)",
         "app::malloc<1>(0)",
         ["<specialized-pack<1>>", "<specialized<1>>"],
+        true,
+    );
+    check_allocator_header_origins(
+        "template<class T, class U> int* malloc(T, U*);",
+        "malloc<int>(int, long*)",
+        "app::malloc<int>(0, static_cast<long*>(nullptr))",
+        ["<specialized-fixed<int,~>>", "<specialized<int>>"],
         true,
     );
 }
@@ -6103,4 +6125,55 @@ fn allocator_fallback_replaces_weak_legacy_padding_alias() {
         }
         assert_eq!(targets, expected);
     }
+}
+
+#[test]
+fn legacy_allocator_pack_slot_does_not_override_fixed_padding() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, source) in [
+        (
+            "caller",
+            "namespace app {
+                template<class T, class U> int* malloc(T, U*);
+                template<> __attribute__((weak)) int* malloc<int>(int, long*) { return nullptr; }
+            }
+            void run(long* arg) { app::malloc<int>(7, arg); }",
+        ),
+        (
+            "provider",
+            "namespace app {
+                template<class T, int... Ns> int* malloc(int, long*);
+                template<> int* malloc<int, 1 + 1>(int, long*) { return nullptr; }
+            }",
+        ),
+    ] {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("main.cpp"), source).unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&repo, &db);
+        if name == "provider" {
+            rewrite_allocator_marker(&db, "<specialized-pack<int,?>>", "<specialized<int,?>>");
+        }
+        inputs.push(db);
+    }
+    let output = dir.path().join("merged.db");
+    let report = merge_into(&inputs, &output);
+    assert!(!report
+        .warnings
+        .iter()
+        .any(|w| w.kind == WarningKind::WeakOverride));
+    let conn = Connection::open(output).unwrap();
+    let edges: (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), coalesce(sum(b.is_weak), 0) FROM call_edges e
+         JOIN functions a ON a.id = e.caller_fn_id
+         JOIN functions b ON b.id = e.callee_fn_id
+         WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(edges, (1, 1));
 }
