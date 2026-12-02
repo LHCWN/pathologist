@@ -248,30 +248,23 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     compare_exported_specialization_arguments(a, b, false)
 }
 
-/// Recognize legacy spellings of unresolved padding for strength selection.
-/// All slots outside the padding must agree exactly.
+/// Recognize omitted trailing padding in legacy signatures. An unresolved
+/// written slot (`?`) supplies no evidence that the slot was omitted.
 pub fn exported_specialization_padding_equivalent(a: &str, b: &str) -> bool {
     compare_exported_specialization_arguments(a, b, true)
 }
 
 fn compare_exported_specialization_arguments(a: &str, b: &str, padding_only: bool) -> bool {
     fn slots_compatible(a: &str, b: &str, padding_only: bool) -> bool {
-        if a == b {
-            return true;
-        }
-        if padding_only {
-            return matches!(
-                (a, b),
-                (OMITTED_SPECIALIZATION_ARGUMENT, "?") | ("?", OMITTED_SPECIALIZATION_ARGUMENT)
-            );
-        }
-        a == "?"
+        a == b
+            || (!padding_only
+                && (a == "?"
             || b == "?"
             || a == OMITTED_SPECIALIZATION_ARGUMENT
             || b == OMITTED_SPECIALIZATION_ARGUMENT
             // A fixed integral argument carries only its value.
             || a.split_once(':').is_some_and(|(value, _)| value == b && b.parse::<i128>().is_ok())
-            || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())
+            || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())))
     }
 
     let (left, right) = (

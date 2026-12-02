@@ -494,14 +494,18 @@ and pack primaries are distinct. Legacy lists with `~` already carry
 fixed-arity evidence. A legacy list with unknown primary kind can match
 known signatures when its recorded arguments agree. An unresolved slot
 matches a concrete argument in the same position for fallback, and a legacy
-list can omit trailing `~` slots. A trailing `?` still counts as a slot.
-When unresolved fixed-arity padding is the only difference, older spellings
-can participate in strong-over-weak selection and preserve all copies of a
-shared source definition. A legacy ` <specialized>` signature can participate
-in same-storage fallback. Its missing argument list alone cannot identify
-which weak specialization a strong definition supersedes. Duplicate-definition
-diagnostics group equivalent spellings with the same recorded list and
-compatible primary provenance.
+list can omit trailing `~` slots. A written `?` still counts as a slot and
+supplies no evidence of omitted padding for strength selection.
+Equivalent spellings participate in strong-over-weak selection. Strong
+definitions at distinct source origins remain candidates and can make a call
+ambiguous. Merge diagnostics group equivalent lists with compatible primary
+provenance and reference bindings. A short legacy list joins a padded group
+when it identifies that group uniquely.
+
+A legacy ` <specialized>` signature can participate in same-storage fallback.
+When it shares the file, source line, and compatible parameter signature of
+a known empty-pack definition, both copies remain reachable. An unknown
+argument list supplies no evidence for replacing a weak specialization.
 Older unmarked allocator signatures can
 match a marked template with the same storage and compatible bindings. For
 ordinary definitions, marked and unmarked signatures with matching storage

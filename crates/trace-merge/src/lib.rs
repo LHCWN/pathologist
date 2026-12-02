@@ -537,6 +537,10 @@ fn linkage_signature(
 const UNKNOWN_SPECIALIZATION: &str = "<specialized>";
 
 fn equivalent_definitions(a: &DefRecord, b: &DefRecord) -> bool {
+    definition_signatures_match(a, b, false)
+}
+
+fn definition_signatures_match(a: &DefRecord, b: &DefRecord, shared_source: bool) -> bool {
     let (a, a_refs) = trace_ir::split_signature_references(&a.signature);
     let (b, b_refs) = trace_ir::split_signature_references(&b.signature);
     let (a_storage, a_marker) = trace_ir::split_signature_template_identity(a);
@@ -545,6 +549,13 @@ fn equivalent_definitions(a: &DefRecord, b: &DefRecord) -> bool {
         return false;
     }
     match (a_marker, b_marker) {
+        (
+            Some(UNKNOWN_SPECIALIZATION),
+            Some(UNKNOWN_SPECIALIZATION | "<specialized-pack<>>" | "<specialized<>>"),
+        )
+        | (Some("<specialized-pack<>>" | "<specialized<>>"), Some(UNKNOWN_SPECIALIZATION)) => {
+            shared_source
+        }
         (Some(UNKNOWN_SPECIALIZATION), _) | (_, Some(UNKNOWN_SPECIALIZATION)) => false,
         (Some(a), Some(b)) => a == b || trace_ir::exported_specialization_padding_equivalent(a, b),
         _ => linkage_signature(a).0 == linkage_signature(b).0,
@@ -564,6 +575,61 @@ fn one_linkage_signature(pool: &[&DefRecord]) -> bool {
     pool.iter()
         .enumerate()
         .all(|(index, a)| pool[..index].iter().all(|b| equivalent_definitions(a, b)))
+}
+
+/// Attach a legacy list to its unique padded group. A short list can match
+/// more than one arity or overload, so it cannot serve as a grouping key.
+fn join_padding_diagnostic_groups(groups: &mut [Vec<&DefRecord>]) {
+    use trace_ir::AllocatorPrimaryKind::Fixed;
+    let signatures: Vec<_> = groups
+        .iter()
+        .map(|group| linkage_signature(trace_ir::split_signature_references(&group[0].signature).0))
+        .collect();
+    let mut fixed_by_storage: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    for (index, ((storage, _), kind)) in signatures.iter().enumerate() {
+        if *kind == Some(Fixed) {
+            fixed_by_storage.entry(*storage).or_default().push(index);
+        }
+    }
+    let mut aliases = vec![Vec::new(); groups.len()];
+    for (index, ((storage, identity), kind)) in signatures.iter().enumerate() {
+        if kind.is_some() || !matches!(identity, LinkageIdentity::Specialization(_)) {
+            continue;
+        }
+        let Some(fixed) = fixed_by_storage.get(storage) else {
+            continue;
+        };
+        let mut matches = fixed.iter().copied().filter(|&target| {
+            signatures[target].0 != (*storage, *identity)
+                && groups[index].iter().all(|legacy| {
+                    groups[target]
+                        .iter()
+                        .all(|def| equivalent_definitions(legacy, def))
+                })
+        });
+        if let Some(target) = matches.next() {
+            if matches.next().is_none() {
+                aliases[target].push(index);
+            }
+        }
+    }
+    for (target, aliases) in aliases
+        .into_iter()
+        .enumerate()
+        .filter(|(_, group)| !group.is_empty())
+    {
+        let combined: Vec<_> = groups[target]
+            .iter()
+            .chain(aliases.iter().flat_map(|&alias| groups[alias].iter()))
+            .copied()
+            .collect();
+        if one_linkage_signature(&combined) {
+            groups[target] = combined;
+            for alias in aliases {
+                groups[alias].clear();
+            }
+        }
+    }
 }
 
 fn allocator_signature_parts(signature: &str) -> (&str, Option<&str>) {
@@ -637,19 +703,17 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         }
     }
     if !same_type.is_empty() {
-        // Padding can be recorded differently in older exports. Keep those
-        // copies of an exact definition and consider strong replacements for
-        // an exact pool that contains only weak definitions.
+        // Equivalent spellings can represent either extra definitions or
+        // copies of one definition. Source position also identifies old
+        // copies of a known empty pack.
         if allocator {
-            let only_weak = same_type.iter().all(|def| def.is_weak);
             same_storage.retain(|candidate| {
                 same_type
                     .iter()
                     .all(|def| equivalent_definitions(def, candidate))
-                    && (same_type
+                    || same_type
                         .iter()
-                        .any(|def| same_source_position(def, candidate))
-                        || (only_weak && !candidate.is_weak))
+                        .any(|def| same_definition_copy(def, candidate))
             });
             same_type.extend(same_storage);
         }
@@ -669,10 +733,19 @@ fn same_source_position(a: &DefRecord, b: &DefRecord) -> bool {
         && (a.line_start > 0 || a.new_fn_id == b.new_fn_id)
 }
 
+fn same_definition_copy(a: &DefRecord, b: &DefRecord) -> bool {
+    same_source_position(a, b) && definition_signatures_match(a, b, true)
+}
+
 fn same_definition_origin(pool: &[&DefRecord]) -> bool {
     let first = pool[0];
     pool.iter().all(|def| same_source_position(first, def))
-        && (pool.iter().all(|def| def.signature == first.signature) || one_linkage_signature(pool))
+        && (pool.iter().all(|def| def.signature == first.signature)
+            || pool.iter().enumerate().all(|(index, a)| {
+                pool[..index]
+                    .iter()
+                    .all(|b| definition_signatures_match(a, b, true))
+            }))
 }
 
 fn resolve_definition_pool(
@@ -1208,13 +1281,15 @@ pub fn merge_databases<P: AsRef<Path>>(
 
         let mut groups: Vec<_> = defs_by_sig.into_iter().collect();
         groups.sort_by_key(|(key, _)| *key);
+        let mut groups: Vec<_> = groups.into_iter().map(|(_, defs)| defs).collect();
+        if trace_ir::is_allocator_name(name) {
+            join_padding_diagnostic_groups(&mut groups);
+        }
 
-        for (_, sig_defs) in groups {
-            let sig = sig_defs
-                .iter()
-                .map(|def| def.signature.as_str())
-                .min()
-                .unwrap();
+        for sig_defs in groups {
+            let Some(sig) = sig_defs.iter().map(|def| def.signature.as_str()).min() else {
+                continue;
+            };
             let strong_defs: Vec<&DefRecord> =
                 sig_defs.iter().copied().filter(|d| !d.is_weak).collect();
             let mut strong_db_indices: FxHashSet<usize> = FxHashSet::default();
