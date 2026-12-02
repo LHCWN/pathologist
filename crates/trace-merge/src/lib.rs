@@ -466,13 +466,12 @@ fn prefer_definitions(
 ) -> Vec<&DefRecord> {
     let strong: Vec<_> = candidates.iter().copied().filter(|d| !d.is_weak).collect();
     if fallback && candidates.len() > 1 {
-        let mut signatures: FxHashMap<_, Vec<_>> = FxHashMap::default();
+        let mut by_storage: FxHashMap<_, Vec<_>> = FxHashMap::default();
         for def in strong {
-            let (signature, references) = trace_ir::split_signature_references(&def.signature);
-            signatures
-                .entry(linkage_signature(signature))
+            by_storage
+                .entry(allocator_signature_parts(&def.signature).0)
                 .or_default()
-                .push(references);
+                .push(def);
         }
         return candidates
             .into_iter()
@@ -480,14 +479,16 @@ fn prefer_definitions(
                 if !def.is_weak {
                     return true;
                 }
-                let (signature, references) = trace_ir::split_signature_references(&def.signature);
-                !signatures
-                    .get(&linkage_signature(signature))
-                    .is_some_and(|forms| {
-                        forms
-                            .iter()
-                            .any(|form| trace_ir::signature_references_compatible(form, references))
-                    })
+                let storage = allocator_signature_parts(&def.signature).0;
+                let Some(strong) = by_storage.get(storage) else {
+                    return true;
+                };
+                let replacements: Vec<_> = strong
+                    .iter()
+                    .copied()
+                    .filter(|candidate| equivalent_definitions(def, candidate))
+                    .collect();
+                replacements.is_empty() || !one_linkage_signature(&replacements)
             })
             .collect();
     }
@@ -509,26 +510,61 @@ fn prefer_definitions(
     }
 }
 
-/// Normalize legacy spellings for exact matching and strength selection.
-/// Keep specializations separate from ordinary functions with the same storage.
-fn linkage_signature(storage: &str) -> (&str, Option<&str>) {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum LinkageIdentity<'a> {
+    Ordinary,
+    Specialization(&'a str),
+    Other(&'a str),
+}
+
+type LinkageSignature<'a> = (&'a str, LinkageIdentity<'a>);
+
+/// The argument-list key can admit older spellings. Callers must also check
+/// primary provenance before treating two definitions as the same symbol.
+fn linkage_signature(
+    storage: &str,
+) -> (LinkageSignature<'_>, Option<trace_ir::AllocatorPrimaryKind>) {
     let (bare, marker) = trace_ir::split_signature_template_identity(storage);
     match marker {
-        None | Some("<ordinary>") => (bare, None),
-        Some(UNKNOWN_SPECIALIZATION) => (bare, marker),
-        Some(marker) => (
-            bare,
-            Some(
-                marker
-                    .strip_prefix("<specialized-pack")
-                    .or_else(|| marker.strip_prefix("<specialized"))
-                    .unwrap_or(marker),
-            ),
-        ),
+        None | Some("<ordinary>") => ((bare, LinkageIdentity::Ordinary), None),
+        Some(marker) => match trace_ir::exported_specialization_parts(marker) {
+            Some((args, kind)) => ((bare, LinkageIdentity::Specialization(args)), kind),
+            None => ((bare, LinkageIdentity::Other(marker)), None),
+        },
     }
 }
 
 const UNKNOWN_SPECIALIZATION: &str = "<specialized>";
+
+fn equivalent_definitions(a: &DefRecord, b: &DefRecord) -> bool {
+    let (a, a_refs) = trace_ir::split_signature_references(&a.signature);
+    let (b, b_refs) = trace_ir::split_signature_references(&b.signature);
+    let (a_storage, a_marker) = trace_ir::split_signature_template_identity(a);
+    let (b_storage, b_marker) = trace_ir::split_signature_template_identity(b);
+    if a_storage != b_storage || !trace_ir::signature_references_compatible(a_refs, b_refs) {
+        return false;
+    }
+    match (a_marker, b_marker) {
+        (Some(UNKNOWN_SPECIALIZATION), _) | (_, Some(UNKNOWN_SPECIALIZATION)) => false,
+        (Some(a), Some(b)) => a == b || trace_ir::exported_specialization_padding_equivalent(a, b),
+        _ => linkage_signature(a).0 == linkage_signature(b).0,
+    }
+}
+
+fn one_linkage_signature(pool: &[&DefRecord]) -> bool {
+    if let Some(first) = pool.first() {
+        if allocator_signature_parts(&first.signature).1 != Some(UNKNOWN_SPECIALIZATION)
+            && pool.iter().all(|def| def.signature == first.signature)
+        {
+            return true;
+        }
+    }
+    // A legacy spelling can agree with two known kinds that conflict with
+    // each other. Check the pairs rather than picking a representative.
+    pool.iter()
+        .enumerate()
+        .all(|(index, a)| pool[..index].iter().all(|b| equivalent_definitions(a, b)))
+}
 
 fn allocator_signature_parts(signature: &str) -> (&str, Option<&str>) {
     trace_ir::split_signature_template_identity(trace_ir::split_signature_references(signature).0)
@@ -555,24 +591,6 @@ fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> boo
     }
 }
 
-fn unique_recorded_specialization(defs: &[DefRecord], storage: &str, references: &str) -> bool {
-    let mut identities = defs.iter().filter_map(|def| {
-        let (signature, candidate_refs) = trace_ir::split_signature_references(&def.signature);
-        let (bare, marker) = trace_ir::split_signature_template_identity(signature);
-        (bare == storage
-            && !matches!(
-                marker,
-                Some(UNKNOWN_SPECIALIZATION | "<template>" | "<ordinary>")
-            )
-            && trace_ir::signature_references_compatible(references, candidate_refs))
-        .then(|| linkage_signature(signature).1)
-    });
-    identities
-        .next()
-        .flatten()
-        .is_some_and(|first| identities.all(|marker| marker == Some(first)))
-}
-
 fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a DefRecord>, bool) {
     let (signature, references) = trace_ir::split_signature_references(signature);
     let name = signature
@@ -581,6 +599,7 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
     let (storage, marker) = trace_ir::split_signature_template_identity(signature);
     let allocator = trace_ir::is_allocator_name(name);
     let unknown = allocator && marker == Some(UNKNOWN_SPECIALIZATION);
+    let signature_key = linkage_signature(signature).0;
     let bare_sig = storage
         .strip_suffix(" &&")
         .or_else(|| storage.strip_suffix(" &"))
@@ -606,7 +625,7 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         let (candidate, candidate_references) =
             trace_ir::split_signature_references(&def.signature);
         if trace_ir::signature_references_compatible(references, candidate_references) {
-            if !unknown && linkage_signature(candidate) == linkage_signature(signature) {
+            if !unknown && linkage_signature(candidate).0 == signature_key {
                 same_type.push(def);
             } else if allocator
                 && trace_ir::split_signature_template_identity(candidate).0 == storage
@@ -618,83 +637,42 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         }
     }
     if !same_type.is_empty() {
-        // A legacy spelling of the same specialization can supply the strong
-        // definition missing from the exact bucket.
-        if let Some(marker) = marker.filter(|_| allocator && same_type.iter().all(|d| d.is_weak)) {
-            let mut unique = None;
-            same_storage.retain(|def| {
-                if def.is_weak {
-                    return false;
-                }
-                let (candidate, candidate_refs) =
-                    trace_ir::split_signature_references(&def.signature);
-                let Some(candidate) = trace_ir::split_signature_template_identity(candidate).1
-                else {
-                    return false;
-                };
-                if same_type.iter().any(|weak| {
-                    let (_, weak_refs) = trace_ir::split_signature_references(&weak.signature);
-                    !trace_ir::signature_references_compatible(weak_refs, candidate_refs)
-                }) {
-                    return false;
-                }
-                if candidate == UNKNOWN_SPECIALIZATION {
-                    return *unique.get_or_insert_with(|| {
-                        unique_recorded_specialization(defs, storage, references)
-                    });
-                }
-                trace_ir::exported_specialization_padding_equivalent(marker, candidate)
+        // Padding can be recorded differently in older exports. Keep those
+        // copies of an exact definition and consider strong replacements for
+        // an exact pool that contains only weak definitions.
+        if allocator {
+            let only_weak = same_type.iter().all(|def| def.is_weak);
+            same_storage.retain(|candidate| {
+                same_type
+                    .iter()
+                    .all(|def| equivalent_definitions(def, candidate))
+                    && (same_type
+                        .iter()
+                        .any(|def| same_source_position(def, candidate))
+                        || (only_weak && !candidate.is_weak))
             });
             same_type.extend(same_storage);
         }
-        (same_type, false)
-    } else if let Some(first) = same_storage.first() {
-        // Compatible allocator identities can denote different specializations
-        // with the same parameter types. Compare strength within each signature.
-        let (first, _) = trace_ir::split_signature_references(&first.signature);
-        let mixed_identities = same_storage.iter().skip(1).any(|def| {
-            let (candidate, _) = trace_ir::split_signature_references(&def.signature);
-            linkage_signature(candidate) != linkage_signature(first)
-        });
-        let fallback = mixed_identities
-            && !(unknown && unique_recorded_specialization(defs, storage, references));
+        let fallback = !one_linkage_signature(&same_type);
+        (same_type, fallback)
+    } else if !same_storage.is_empty() {
+        let fallback = !one_linkage_signature(&same_storage);
         (same_storage, fallback)
     } else {
         (other_type, true)
     }
 }
 
+fn same_source_position(a: &DefRecord, b: &DefRecord) -> bool {
+    a.file_id == b.file_id
+        && a.line_start == b.line_start
+        && (a.line_start > 0 || a.new_fn_id == b.new_fn_id)
+}
+
 fn same_definition_origin(pool: &[&DefRecord]) -> bool {
     let first = pool[0];
-    let origin = first.source_origin();
-    if pool.iter().all(|def| def.source_origin() == origin) {
-        return true;
-    }
-    let (file, line, _, positionless_id) = origin;
-    let (signature, _) = trace_ir::split_signature_references(&first.signature);
-    let mut forms = Vec::new();
-    for def in pool {
-        let (other_file, other_line, _, other_id) = def.source_origin();
-        if (file, line, positionless_id) != (other_file, other_line, other_id) {
-            return false;
-        }
-        let (other_signature, references) = trace_ir::split_signature_references(&def.signature);
-        if linkage_signature(signature) != linkage_signature(other_signature) {
-            return false;
-        }
-        // An older export has no binding facts. It can agree with a
-        // newer copy, but cannot reconcile incompatible newer overloads.
-        if !references.is_empty() && !forms.contains(&references) {
-            if forms
-                .iter()
-                .any(|&form| !trace_ir::signature_references_compatible(form, references))
-            {
-                return false;
-            }
-            forms.push(references);
-        }
-    }
-    true
+    pool.iter().all(|def| same_source_position(first, def))
+        && (pool.iter().all(|def| def.signature == first.signature) || one_linkage_signature(pool))
 }
 
 fn resolve_definition_pool(
@@ -1170,42 +1148,73 @@ pub fn merge_databases<P: AsRef<Path>>(
             continue;
         }
 
+        // A legacy argument list can share a bucket with one recorded
+        // primary kind. If both kinds occur, keep their diagnostics separate.
+        let mut primary_kinds = FxHashMap::default();
+        for d in defs {
+            let (storage, _) = trace_ir::split_signature_references(&d.signature);
+            let (key, kind) = linkage_signature(storage);
+            if let Some(kind) = kind {
+                primary_kinds
+                    .entry(key)
+                    .and_modify(|known| {
+                        if *known != Some(kind) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(Some(kind));
+            }
+        }
+        let diagnostic_key = |storage| {
+            let (key, kind) = linkage_signature(storage);
+            let kind = if primary_kinds.get(&key) == Some(&None) {
+                kind
+            } else {
+                None
+            };
+            (key, kind)
+        };
+
         // A wholly unannotated export can join a uniquely identified
-        // current overload, but must not tie different overloads together.
-        let mut annotated: FxHashMap<&str, Option<&str>> = FxHashMap::default();
+        // current overload. Different reference forms keep separate buckets.
+        let mut annotated: FxHashMap<_, Option<&str>> = FxHashMap::default();
         for d in defs {
             let (storage, references) = trace_ir::split_signature_references(&d.signature);
             if !references.is_empty() {
                 annotated
-                    .entry(storage)
+                    .entry(diagnostic_key(storage))
                     .and_modify(|known| {
-                        if known.is_some_and(|sig| sig != d.signature) {
+                        if known.is_some_and(|form| form != references) {
                             *known = None;
                         }
                     })
-                    .or_insert(Some(&d.signature));
+                    .or_insert(Some(references));
             }
         }
-        let mut defs_by_sig: FxHashMap<&str, Vec<&DefRecord>> = FxHashMap::default();
+        let mut defs_by_sig: FxHashMap<_, Vec<_>> = FxHashMap::default();
         for d in defs {
             let (storage, references) = trace_ir::split_signature_references(&d.signature);
-            let key = if references.is_empty() {
-                annotated
-                    .get(storage)
-                    .copied()
-                    .flatten()
-                    .unwrap_or(&d.signature)
+            let key = diagnostic_key(storage);
+            if key.0 .1 == LinkageIdentity::Other(UNKNOWN_SPECIALIZATION) {
+                continue;
+            }
+            let references = if references.is_empty() {
+                annotated.get(&key).copied().flatten().unwrap_or(references)
             } else {
-                &d.signature
+                references
             };
-            defs_by_sig.entry(key).or_default().push(d);
+            defs_by_sig.entry((key, references)).or_default().push(d);
         }
 
-        let mut sigs: Vec<&&str> = defs_by_sig.keys().collect();
-        sigs.sort();
+        let mut groups: Vec<_> = defs_by_sig.into_iter().collect();
+        groups.sort_by_key(|(key, _)| *key);
 
-        for sig in sigs {
-            let sig_defs = &defs_by_sig[sig];
+        for (_, sig_defs) in groups {
+            let sig = sig_defs
+                .iter()
+                .map(|def| def.signature.as_str())
+                .min()
+                .unwrap();
             let strong_defs: Vec<&DefRecord> =
                 sig_defs.iter().copied().filter(|d| !d.is_weak).collect();
             let mut strong_db_indices: FxHashSet<usize> = FxHashSet::default();

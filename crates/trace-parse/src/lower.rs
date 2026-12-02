@@ -27708,14 +27708,16 @@ fn allocator_template_metadata(
             arguments: args.into_boxed_slice(),
             complete,
             padded_from,
-            pack_primary: primary.is_some_and(|primary| {
-                matches!(
-                    primary.allocator_template.as_deref(),
-                    Some(trace_ir::AllocatorTemplate::Primary {
-                        trailing_pack: true,
-                        ..
-                    })
-                )
+            primary_kind: primary.and_then(|primary| match primary.allocator_template.as_deref() {
+                Some(trace_ir::AllocatorTemplate::Primary {
+                    trailing_pack: true,
+                    ..
+                }) => Some(trace_ir::AllocatorPrimaryKind::Pack),
+                Some(trace_ir::AllocatorTemplate::Primary {
+                    trailing_pack: false,
+                    ..
+                }) => Some(trace_ir::AllocatorPrimaryKind::Fixed),
+                _ => None,
             }),
         }));
     }
