@@ -470,7 +470,7 @@ fn prefer_definitions(
         for def in strong {
             let (signature, references) = trace_ir::split_signature_references(&def.signature);
             signatures
-                .entry(ordinary_signature(signature))
+                .entry(linkage_signature(signature))
                 .or_default()
                 .push(references);
         }
@@ -482,7 +482,7 @@ fn prefer_definitions(
                 }
                 let (signature, references) = trace_ir::split_signature_references(&def.signature);
                 !signatures
-                    .get(ordinary_signature(signature))
+                    .get(&linkage_signature(signature))
                     .is_some_and(|forms| {
                         forms
                             .iter()
@@ -509,9 +509,23 @@ fn prefer_definitions(
     }
 }
 
-/// A legacy ordinary signature can compete with its marked counterpart.
-fn ordinary_signature(storage: &str) -> &str {
-    storage.strip_suffix(" <ordinary>").unwrap_or(storage)
+/// Normalize legacy spellings for exact matching and strength selection.
+/// Keep specializations separate from ordinary functions with the same storage.
+fn linkage_signature(storage: &str) -> (&str, Option<&str>) {
+    let (bare, marker) = trace_ir::split_signature_template_identity(storage);
+    match marker {
+        None | Some("<ordinary>") => (bare, None),
+        Some("<specialized>") => (bare, Some("<>>")),
+        Some(marker) => (
+            bare,
+            Some(
+                marker
+                    .strip_prefix("<specialized-pack")
+                    .or_else(|| marker.strip_prefix("<specialized"))
+                    .unwrap_or(marker),
+            ),
+        ),
+    }
 }
 
 fn allocator_signature_parts(signature: &str) -> (&str, Option<&str>) {
@@ -528,10 +542,7 @@ fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> boo
     let (b_storage, b) = allocator_signature_parts(b);
     match (a, b) {
         (Some(a), Some(b)) => {
-            a == b
-                || (a == "<specialized>" && b.starts_with("<specialized<"))
-                || (b == "<specialized>" && a.starts_with("<specialized<"))
-                || trace_ir::exported_specialization_arguments_compatible(a, b)
+            a == b || trace_ir::exported_specialization_arguments_compatible(a, b)
         }
         (None, None | Some("<ordinary>")) | (Some("<ordinary>"), None) => true,
         _ => a_storage == b_storage,
@@ -569,7 +580,7 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         let (candidate, candidate_references) =
             trace_ir::split_signature_references(&def.signature);
         if trace_ir::signature_references_compatible(references, candidate_references) {
-            if ordinary_signature(candidate) == ordinary_signature(signature) {
+            if linkage_signature(candidate) == linkage_signature(signature) {
                 same_type.push(def);
             } else if trace_ir::is_allocator_name(name)
                 && trace_ir::split_signature_template_identity(candidate).0 == storage
@@ -588,7 +599,7 @@ fn matching_definitions<'a>(defs: &'a [DefRecord], signature: &str) -> (Vec<&'a 
         let (first, _) = trace_ir::split_signature_references(&first.signature);
         let mixed_identities = same_storage.iter().skip(1).any(|def| {
             let (candidate, _) = trace_ir::split_signature_references(&def.signature);
-            ordinary_signature(candidate) != ordinary_signature(first)
+            linkage_signature(candidate) != linkage_signature(first)
         });
         (same_storage, mixed_identities)
     } else {

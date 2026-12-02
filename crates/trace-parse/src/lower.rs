@@ -28356,6 +28356,15 @@ fn allocator_template_metadata(
             arguments: args.into_boxed_slice(),
             complete,
             padded_from,
+            pack_primary: primary.is_some_and(|primary| {
+                matches!(
+                    primary.allocator_template.as_deref(),
+                    Some(trace_ir::AllocatorTemplate::Primary {
+                        trailing_pack: true,
+                        ..
+                    })
+                )
+            }),
         }));
     }
     let template = function_template_parameters(node)?;
