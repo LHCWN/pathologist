@@ -5036,7 +5036,7 @@ template<> int* realloc<int, long>(int, long&&) { return nullptr; }
     }
     // The completed identity is the same string in both databases, so the
     // relink below can compare it as part of the callee signature.
-    let identity = "app::realloc(int, long*) <specialized<int,long*>> [refs=-,value]";
+    let identity = "app::realloc(int, long*) <specialized-fixed<int,long*>> [refs=-,value]";
     for db in &inputs {
         let conn = Connection::open(db).unwrap();
         let count: i64 = conn
@@ -5078,27 +5078,27 @@ template<> int* realloc<int, long>(int, long&&) { return nullptr; }
         [
             (
                 "deduced".into(),
-                "app::calloc(int) <specialized<int>>".into(),
+                "app::calloc(int) <specialized-fixed<int>>".into(),
                 9
             ),
             (
                 "partially_written".into(),
-                "app::realloc(int, long*) <specialized<int,long*>> [refs=-,value]".into(),
+                "app::realloc(int, long*) <specialized-fixed<int,long*>> [refs=-,value]".into(),
                 12
             ),
             (
                 "reference_argument".into(),
-                "app::calloc(int, long*) <specialized<int,long>> [refs=-,const&]".into(),
+                "app::calloc(int, long*) <specialized-fixed<int,long>> [refs=-,const&]".into(),
                 14
             ),
             (
                 "run".into(),
-                "app::malloc(int) <specialized<1:Int>>".into(),
+                "app::malloc(int) <specialized-fixed<1:Int>>".into(),
                 8
             ),
             (
                 "rvalue_argument".into(),
-                "rvalue::realloc(int, long*) <specialized<int,long>> [refs=-,&&]".into(),
+                "rvalue::realloc(int, long*) <specialized-fixed<int,long>> [refs=-,&&]".into(),
                 18
             ),
         ]
@@ -5288,7 +5288,10 @@ template<> int* malloc<2>(int) { return nullptr; }
     .unwrap();
     let conn = Connection::open(out).unwrap();
     for (caller, identity) in [
-        ("unresolved", Some("app::malloc(int) <specialized<2>>")),
+        (
+            "unresolved",
+            Some("app::malloc(int) <specialized-fixed<2>>"),
+        ),
         ("different", None),
     ] {
         let mut stmt = conn
@@ -5435,8 +5438,8 @@ fn unresolved_allocator_arguments_keep_distinct_weak_specializations() {
         assert_eq!(
             targets,
             [
-                ("app::malloc(int) <specialized<2>>".into(), weak),
-                ("app::malloc(int) <specialized<3>>".into(), 0),
+                ("app::malloc(int) <specialized-fixed<2>>".into(), weak),
+                ("app::malloc(int) <specialized-fixed<3>>".into(), 0),
             ]
         );
     }
@@ -5490,7 +5493,7 @@ fn check_mixed_padded_specializations(weak_caller: bool) {
         inputs.push(db);
     }
 
-    let current = "<specialized<int,~>>";
+    let current = "<specialized-fixed<int,~>>";
     let legacy_signatures = ["<specialized<int>>", "<specialized<int,?>>"];
     for (case, (legacy_input, legacy)) in [0, 1]
         .into_iter()
@@ -5606,7 +5609,7 @@ fn allocator_relinking_preserves_pack_length_with_unresolved_arguments() {
 }
 
 #[test]
-fn allocator_pack_does_not_relink_to_a_padded_fixed_arity_specialization() {
+fn allocator_pack_does_not_relink_to_fixed_arity_specializations() {
     let dir = tempdir().unwrap();
     let mut inputs = Vec::new();
     for (name, source) in [
@@ -5626,6 +5629,15 @@ void run(long* arg) { app::malloc<int, long>(7, arg); }
 namespace app {
 template<class T, class U> int* malloc(T, U*);
 template<> int* malloc<int>(int, long*) { return nullptr; }
+}
+"#,
+        ),
+        (
+            "provider_full",
+            r#"
+namespace app {
+template<class T, class U> int* malloc(T, U*);
+template<> int* malloc<int, long>(int, long*) { return nullptr; }
 }
 "#,
         ),
@@ -5669,7 +5681,6 @@ template<> int* malloc<int>(int, long*) { return nullptr; }
 #[test]
 fn legacy_allocator_packs_prefer_strong_definitions() {
     for (arguments, spellings) in [
-        ("", ["<specialized-pack<>>", "<specialized>"]),
         ("", ["<specialized-pack<>>", "<specialized<>>"]),
         ("1", ["<specialized-pack<1>>", "<specialized<1>>"]),
     ] {
@@ -5680,11 +5691,6 @@ fn legacy_allocator_packs_prefer_strong_definitions() {
 fn check_legacy_allocator_pack_strength(arguments: &str, spellings: [&str; 2]) {
     let dir = tempdir().unwrap();
     let mut inputs = Vec::new();
-    let competitor = if spellings[1] == "<specialized>" {
-        ""
-    } else {
-        "template<> int* malloc<2>(int) { return nullptr; }"
-    };
     for (name, attribute, caller) in [
         (
             "caller",
@@ -5702,7 +5708,7 @@ fn check_legacy_allocator_pack_strength(arguments: &str, spellings: [&str; 2]) {
 namespace app {{
 template<int... Ns> int* malloc(int);
 template<> {attribute} int* malloc<{arguments}>(int) {{ return nullptr; }}
-{competitor}
+template<> int* malloc<2>(int) {{ return nullptr; }}
 }}
 {caller}
 "#
@@ -5791,8 +5797,8 @@ fn legacy_unknown_allocator_arguments_keep_fixed_and_empty_pack_candidates() {
             let conn = Connection::open(&db).unwrap();
             assert_eq!(
                 conn.execute(
-                    "UPDATE functions SET signature = replace(signature, '<specialized<~>>', '<specialized>')
-                     WHERE name = 'app::malloc' AND instr(signature, '<specialized<~>>') > 0",
+                    "UPDATE functions SET signature = replace(signature, '<specialized-fixed<~>>', '<specialized>')
+                     WHERE name = 'app::malloc' AND instr(signature, '<specialized-fixed<~>>') > 0",
                     [],
                 )
                 .unwrap(),
@@ -5829,11 +5835,11 @@ fn legacy_unknown_allocator_arguments_keep_fixed_and_empty_pack_candidates() {
         targets,
         [
             (
-                "app::malloc(int*) <specialized-pack<>> [refs=value]".into(),
+                "app::malloc(int*) <specialized-fixed<int>> [refs=value]".into(),
                 "ambiguous".into()
             ),
             (
-                "app::malloc(int*) <specialized<int>> [refs=value]".into(),
+                "app::malloc(int*) <specialized-pack<>> [refs=value]".into(),
                 "ambiguous".into()
             ),
         ]
@@ -5841,22 +5847,57 @@ fn legacy_unknown_allocator_arguments_keep_fixed_and_empty_pack_candidates() {
 }
 
 #[test]
-fn allocator_pack_signature_versions_keep_shared_header_definition_origin() {
+fn allocator_signature_versions_keep_shared_header_definition_origin() {
+    check_allocator_header_origins(
+        "template<int... Ns> int* malloc(int);",
+        "malloc<1>(int)",
+        "app::malloc<1>(0)",
+        ["<specialized-pack<1>>", "<specialized<1>>"],
+        false,
+    );
+    check_allocator_header_origins(
+        "template<class T, class U> int* malloc(T, U*);",
+        "malloc<int>(int, long*)",
+        "app::malloc<int>(0, static_cast<long*>(nullptr))",
+        ["<specialized-fixed<int,~>>", "<specialized<int>>"],
+        false,
+    );
+}
+
+#[test]
+fn allocator_pack_signature_versions_report_distinct_strong_definitions() {
+    check_allocator_header_origins(
+        "template<int... Ns> int* malloc(int);",
+        "malloc<1>(int)",
+        "app::malloc<1>(0)",
+        ["<specialized-pack<1>>", "<specialized<1>>"],
+        true,
+    );
+}
+
+fn check_allocator_header_origins(
+    primary: &str,
+    specialization: &str,
+    call: &str,
+    spellings: [&str; 2],
+    distinct_origins: bool,
+) {
     let dir = tempdir().unwrap();
-    let include = dir.path().join("include");
-    fs::create_dir(&include).unwrap();
-    fs::write(
-        include.join("common.h"),
-        "namespace app {
-            template<int... Ns> int* malloc(int);
-            template<> inline int* malloc<1>(int) { return nullptr; }
-        }",
-    )
-    .unwrap();
+    let shared_include = dir.path().join("include");
+    let header = format!(
+        "namespace app {{ {primary} template<> inline int* {specialization} {{ return nullptr; }} }}"
+    );
     let mut inputs = Vec::new();
     for name in ["legacy", "current"] {
         let repo = dir.path().join(name);
         fs::create_dir(&repo).unwrap();
+        let include = if distinct_origins {
+            repo.join("include")
+        } else {
+            shared_include.clone()
+        };
+        fs::create_dir_all(&include).unwrap();
+        fs::write(include.join("common.h"), &header).unwrap();
         fs::write(
             repo.join("main.cpp"),
             "#include \"common.h\"\nint main() {}\n",
@@ -5865,17 +5906,7 @@ fn allocator_pack_signature_versions_keep_shared_header_definition_origin() {
         let db = dir.path().join(format!("{name}.db"));
         analyze_executable(&repo, &include, &db, false);
         if name == "legacy" {
-            let conn = Connection::open(&db).unwrap();
-            assert_eq!(
-                conn.execute(
-                    "UPDATE functions SET signature = replace(signature, '<specialized-pack<1>>', '<specialized<1>>')
-                     WHERE name = 'app::malloc' AND instr(signature, '<specialized-pack<1>>') > 0",
-                    [],
-                )
-                .unwrap(),
-                1
-            );
-            trace_db::record_database_identity(&conn).unwrap();
+            rewrite_allocator_marker(&db, spellings[0], spellings[1]);
         }
         inputs.push(db);
     }
@@ -5883,13 +5914,8 @@ fn allocator_pack_signature_versions_keep_shared_header_definition_origin() {
     fs::create_dir(&caller).unwrap();
     fs::write(
         caller.join("main.cpp"),
-        "namespace app {
-            template<int... Ns> int* malloc(int);
-            template<> int* malloc<1>(int);
-        }
-        void run() { app::malloc<1>(0); }",
-    )
-    .unwrap();
+        format!("namespace app {{ {primary} template<> int* {specialization}; }} void run() {{ {call}; }}"),
+    ).unwrap();
     let db = dir.path().join("caller.db");
     analyze_repo(&caller, &db);
     inputs.push(db);
@@ -5902,15 +5928,179 @@ fn allocator_pack_signature_versions_keep_shared_header_definition_origin() {
         },
     )
     .unwrap();
-    assert_eq!(report.ambiguous_calls, 0);
+    let collisions = report
+        .warnings
+        .iter()
+        .filter(|w| {
+            w.kind == WarningKind::MultipleDefinitions && w.symbol.as_deref() == Some("app::malloc")
+        })
+        .count();
+    assert_eq!(collisions, usize::from(distinct_origins), "{spellings:?}");
+    assert_eq!(
+        report.ambiguous_calls > 0,
+        distinct_origins,
+        "{spellings:?}"
+    );
+    let resolution = if distinct_origins {
+        "ambiguous"
+    } else {
+        "direct"
+    };
     let conn = Connection::open(output).unwrap();
-    let direct_images: i64 = conn.query_row(
+    let images: i64 = conn.query_row(
         "SELECT count(DISTINCT b.target_id) FROM call_edges e
          JOIN functions a ON a.id = e.caller_fn_id
          JOIN functions b ON b.id = e.callee_fn_id
-         WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1 AND e.resolution = 'direct'",
-        [],
+         WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1 AND e.resolution = ?1",
+        [resolution],
         |row| row.get(0),
     ).unwrap();
-    assert_eq!(direct_images, 2);
+    assert_eq!(images, 2, "{spellings:?}");
+}
+
+fn rewrite_allocator_marker(db: &std::path::Path, old: &str, new: &str) {
+    let conn = Connection::open(db).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE functions SET signature = replace(signature, ?1, ?2)
+             WHERE name = 'app::malloc' AND instr(signature, ?1) > 0",
+            [old, new],
+        )
+        .unwrap(),
+        1
+    );
+    trace_db::record_database_identity(&conn).unwrap();
+}
+
+#[test]
+fn legacy_unknown_allocator_definition_does_not_override_a_known_pack() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, source) in [
+        (
+            "caller",
+            "namespace app {
+                template<class... Ts> int* malloc(int*);
+                template<> __attribute__((weak)) int* malloc<>(int*) { return nullptr; }
+            }
+            void run(int* p) { app::malloc<>(p); }",
+        ),
+        (
+            "provider",
+            "namespace app {
+                template<class T> int* malloc(T*);
+                template<> int* malloc<>(int*) { return nullptr; }
+            }",
+        ),
+    ] {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("main.cpp"), source).unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&repo, &db);
+        if name == "provider" {
+            rewrite_allocator_marker(&db, "<specialized-fixed<~>>", "<specialized>");
+        }
+        inputs.push(db);
+    }
+    let output = dir.path().join("merged.db");
+    merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    let targets: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT b.signature, b.is_weak FROM call_edges e
+         JOIN functions a ON a.id = e.caller_fn_id
+         JOIN functions b ON b.id = e.callee_fn_id
+         WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        targets,
+        [(
+            "app::malloc(int*) <specialized-pack<>> [refs=value]".into(),
+            1
+        )]
+    );
+}
+
+#[test]
+fn allocator_fallback_replaces_weak_legacy_padding_alias() {
+    let dir = tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for (name, specialization, caller) in [
+        (
+            "caller",
+            "template<> int* malloc<>(int*, long*);",
+            "void run(int* p, long* q) { app::malloc<>(p, q); }",
+        ),
+        (
+            "weak",
+            "template<> __attribute__((weak)) int* malloc<int>(int*, long*) { return nullptr; }",
+            "",
+        ),
+        (
+            "strong",
+            "template<> int* malloc<int>(int*, long*) { return nullptr; }",
+            "",
+        ),
+        (
+            "other",
+            "template<int... Ns> int* malloc(int*, long*);
+             template<> __attribute__((weak)) int* malloc<2>(int*, long*) { return nullptr; }",
+            "",
+        ),
+    ] {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        let primary = if name == "other" {
+            ""
+        } else {
+            "template<class T, class U> int* malloc(T*, U*);"
+        };
+        fs::write(
+            repo.join("main.cpp"),
+            format!("namespace app {{ {primary} {specialization} }}\n{caller}"),
+        )
+        .unwrap();
+        let db = dir.path().join(format!("{name}.db"));
+        analyze_repo(&repo, &db);
+        if name == "caller" {
+            rewrite_allocator_marker(&db, "<specialized-fixed<~,~>>", "<specialized>");
+        } else if name == "weak" {
+            rewrite_allocator_marker(&db, "<specialized-fixed<int,~>>", "<specialized<int>>");
+        }
+        inputs.push(db);
+    }
+    for count in [3, 4] {
+        let output = dir.path().join(format!("merged-{count}.db"));
+        merge_into(&inputs[..count], &output);
+        let conn = Connection::open(output).unwrap();
+        let targets: Vec<(String, i64)> = conn
+            .prepare(
+                "SELECT b.signature, b.is_weak FROM call_edges e
+         JOIN functions a ON a.id = e.caller_fn_id
+         JOIN functions b ON b.id = e.callee_fn_id
+         WHERE a.name = 'run' AND b.name = 'app::malloc' AND b.is_defined = 1 ORDER BY b.signature",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut expected = vec![(
+            "app::malloc(int*, long*) <specialized-fixed<int,~>> [refs=value,value]".into(),
+            0,
+        )];
+        if count == 4 {
+            expected.push((
+                "app::malloc(int*, long*) <specialized-pack<2>> [refs=value,value]".into(),
+                1,
+            ));
+        }
+        assert_eq!(targets, expected);
+    }
 }

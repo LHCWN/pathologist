@@ -476,30 +476,32 @@ query them.
 
 The signature marks C++ member templates and free allocator templates with
 ` <template>`. Ordinary allocator declarations and definitions use
-` <ordinary>`. Allocator specializations use ` <specialized<args>>`, with
-`?` for an unresolved argument and `~` for an unresolved slot supplied
-by a known fixed-arity primary. The identity also includes arguments that
-lowering can deduce directly from the formal parameters. When lowering
-identifies a primary with a trailing template pack, it uses
-` <specialized-pack<args>>`, including ` <specialized-pack<>>` for a known
-empty list. A known empty list without pack provenance uses ` <specialized<>>`.
+` <ordinary>`. Allocator specializations use ` <specialized-fixed<args>>`
+for a known fixed-arity primary and ` <specialized-pack<args>>` for a known
+primary with a trailing template pack. The fixed-arity marker also applies
+when every argument is written explicitly. ` <specialized<args>>` records
+arguments with unknown primary kind. Each list uses `?` for an unresolved
+argument and `~` for an unresolved slot supplied by a known fixed-arity
+primary. The list also includes arguments that lowering can deduce directly
+from the formal parameters. An empty recorded list uses the corresponding
+marker with empty inner brackets, for example ` <specialized-pack<>>`.
 An unknown list with no recorded slots uses ` <specialized>` and remains
 eligible for specialization fallback. A deduced integral argument includes
 its type, for example `1:Int` or `1:UnsignedInt`.
 
-Cross-database fallback requires compatible template identity. An unresolved
-slot matches a concrete argument in the same position. A signature with
-known pack provenance rejects `~` slots from a fixed-arity primary. Other
-signatures can omit trailing `~` slots. A trailing `?` still counts as a
-slot because older exports used it for both unresolved written arguments
-and omitted slots. Pack and legacy spellings with identical argument lists
-share one identity for exact matching and shared-source classification.
-A strong definition can replace an exact weak match when the two signatures
-differ only in how they record unresolved fixed-arity padding. The legacy
-` <specialized>` marker supplies no argument count, so same-storage fallback
-keeps different recorded argument lists eligible. This marker can join
-strong-over-weak selection across spellings when there is a single recorded
-specialization identity. Distinct concrete argument lists compete for strength separately.
+Cross-database fallback requires compatible template identity. Known fixed
+and pack primaries are distinct. Legacy lists with `~` already carry
+fixed-arity evidence. A legacy list with unknown primary kind can match
+known signatures when its recorded arguments agree. An unresolved slot
+matches a concrete argument in the same position for fallback, and a legacy
+list can omit trailing `~` slots. A trailing `?` still counts as a slot.
+When unresolved fixed-arity padding is the only difference, older spellings
+can participate in strong-over-weak selection and preserve all copies of a
+shared source definition. A legacy ` <specialized>` signature can participate
+in same-storage fallback. Its missing argument list alone cannot identify
+which weak specialization a strong definition supersedes. Duplicate-definition
+diagnostics group equivalent spellings with the same recorded list and
+compatible primary provenance.
 Older unmarked allocator signatures can
 match a marked template with the same storage and compatible bindings. For
 ordinary definitions, marked and unmarked signatures with matching storage

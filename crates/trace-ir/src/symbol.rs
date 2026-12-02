@@ -210,12 +210,58 @@ impl AllocatorTemplateArgument {
 
 const OMITTED_SPECIALIZATION_ARGUMENT: &str = "~";
 
+/// The primary template family known at a specialization declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AllocatorPrimaryKind {
+    Fixed,
+    Pack,
+}
+
+fn specialization_slots(list: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0i32;
+    list.split(move |ch| match ch {
+        '<' | '(' | '[' | '{' => {
+            depth += 1;
+            false
+        }
+        '>' | ')' | ']' | '}' => {
+            depth -= 1;
+            false
+        }
+        ',' => depth == 0,
+        _ => false,
+    })
+    .filter(|slot| !slot.is_empty())
+}
+
+/// Read recorded arguments and primary provenance from an exported marker.
+pub fn exported_specialization_parts(marker: &str) -> Option<(&str, Option<AllocatorPrimaryKind>)> {
+    use AllocatorPrimaryKind::{Fixed, Pack};
+    let (list, kind) = if let Some(list) = marker.strip_prefix("<specialized-fixed<") {
+        (list, Some(Fixed))
+    } else if let Some(list) = marker.strip_prefix("<specialized-pack<") {
+        (list, Some(Pack))
+    } else {
+        (marker.strip_prefix("<specialized<")?, None)
+    };
+    let list = list.strip_suffix(">>")?;
+    let kind = kind.or_else(|| {
+        (list.contains(OMITTED_SPECIALIZATION_ARGUMENT)
+            && specialization_slots(list).any(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT))
+        .then_some(Fixed)
+    });
+    Some((list, kind))
+}
+
+fn primary_kinds_agree(a: Option<AllocatorPrimaryKind>, b: Option<AllocatorPrimaryKind>) -> bool {
+    a.zip(b).is_none_or(|(a, b)| a == b)
+}
+
 /// Compare exported allocator specialization slots. Nested type arguments
 /// can contain commas of their own. Only evidence of omitted fixed-arity
-/// slots allows a shorter signature to match a longer one, and a
-/// pack-primary marker (`<specialized-pack<...>>`) never matches a slot
-/// that a fixed-arity primary supplied. A legacy unknown-list marker
-/// (`<specialized>`) matches any other recorded marker.
+/// slots allows a shorter signature to match a longer one. Known pack and
+/// fixed-arity primaries are distinct. The legacy `<specialized>` marker
+/// matches any recorded argument list for fallback.
 pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     compare_exported_specialization_arguments(a, b, false)
 }
@@ -227,33 +273,6 @@ pub fn exported_specialization_padding_equivalent(a: &str, b: &str) -> bool {
 }
 
 fn compare_exported_specialization_arguments(a: &str, b: &str, padding_only: bool) -> bool {
-    fn arguments(marker: &str) -> Option<(bool, impl Iterator<Item = &str>)> {
-        let pack = marker.starts_with("<specialized-pack<");
-        let prefix = if pack {
-            "<specialized-pack<"
-        } else {
-            "<specialized<"
-        };
-        let list = marker.strip_prefix(prefix)?.strip_suffix(">>")?;
-        let mut depth = 0i32;
-        Some((
-            pack,
-            list.split(move |ch| match ch {
-                '<' | '(' | '[' | '{' => {
-                    depth += 1;
-                    false
-                }
-                '>' | ')' | ']' | '}' => {
-                    depth -= 1;
-                    false
-                }
-                ',' => depth == 0,
-                _ => false,
-            })
-            .filter(|slot| !slot.is_empty()),
-        ))
-    }
-
     fn slots_compatible(a: &str, b: &str, padding_only: bool) -> bool {
         if a == b {
             return true;
@@ -273,28 +292,30 @@ fn compare_exported_specialization_arguments(a: &str, b: &str, padding_only: boo
             || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())
     }
 
-    let (left, right) = (arguments(a), arguments(b));
+    let (left, right) = (
+        exported_specialization_parts(a),
+        exported_specialization_parts(b),
+    );
     if a == "<specialized>" || b == "<specialized>" {
         // A legacy unknown list can be any specialization of the same
         // storage, including another unknown list.
         return !padding_only && (left.is_some() || right.is_some() || a == b);
     }
-    let (Some((a_pack, mut a)), Some((b_pack, mut b))) = (left, right) else {
+    let (Some((a, a_kind)), Some((b, b_kind))) = (left, right) else {
         return false;
     };
+    if !primary_kinds_agree(a_kind, b_kind) {
+        return false;
+    }
+    let (mut a, mut b) = (specialization_slots(a), specialization_slots(b));
     loop {
         let (left, right) = (a.next(), b.next());
-        if (a_pack && right == Some(OMITTED_SPECIALIZATION_ARGUMENT))
-            || (b_pack && left == Some(OMITTED_SPECIALIZATION_ARGUMENT))
-        {
-            return false;
-        }
         match (left, right) {
             (Some(a), Some(b)) if slots_compatible(a, b, padding_only) => {}
-            (Some(OMITTED_SPECIALIZATION_ARGUMENT), None) => {
+            (Some(OMITTED_SPECIALIZATION_ARGUMENT), None) if b_kind.is_none() => {
                 return a.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
             }
-            (None, Some(OMITTED_SPECIALIZATION_ARGUMENT)) => {
+            (None, Some(OMITTED_SPECIALIZATION_ARGUMENT)) if a_kind.is_none() => {
                 return b.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
             }
             (None, None) => return true,
@@ -329,8 +350,8 @@ pub enum AllocatorTemplate {
         complete: bool,
         /// First slot added from the arity of a known fixed-arity primary.
         padded_from: Option<usize>,
-        /// The sole primary seen in this unit has a trailing template pack.
-        pack_primary: bool,
+        /// Primary kind when a sole primary was visible in this unit.
+        primary_kind: Option<AllocatorPrimaryKind>,
     },
 }
 
@@ -341,7 +362,7 @@ impl AllocatorTemplate {
             arguments,
             complete,
             padded_from,
-            pack_primary,
+            primary_kind,
         } = self
         else {
             return None;
@@ -349,11 +370,11 @@ impl AllocatorTemplate {
         if arguments.is_empty() && !complete {
             return Some("<specialized>".into());
         }
-        let mut identity = if *pack_primary {
-            String::from("<specialized-pack<")
-        } else {
-            String::from("<specialized<")
-        };
+        let mut identity = String::from(match primary_kind {
+            Some(AllocatorPrimaryKind::Fixed) => "<specialized-fixed<",
+            Some(AllocatorPrimaryKind::Pack) => "<specialized-pack<",
+            None => "<specialized<",
+        });
         for (index, argument) in arguments.iter().enumerate() {
             if index > 0 {
                 identity.push(',');
@@ -669,13 +690,13 @@ impl Function {
                     arguments: a,
                     complete: ac,
                     padded_from: a_padding,
-                    pack_primary: a_pack,
+                    primary_kind: a_kind,
                 }),
                 Some(AllocatorTemplate::Specialization {
                     arguments: b,
                     complete: bc,
                     padded_from: b_padding,
-                    pack_primary: b_pack,
+                    primary_kind: b_kind,
                 }),
             ) => {
                 let trailing_padding = |longer: &[Option<AllocatorTemplateArgument>],
@@ -686,7 +707,7 @@ impl Function {
                             .get(shorter..)
                             .is_some_and(|tail| tail.iter().all(Option::is_none))
                 };
-                !(*a_pack && b_padding.is_some() || *b_pack && a_padding.is_some())
+                primary_kinds_agree(*a_kind, *b_kind)
                     && (a.len() == b.len()
                         || (!ac && !bc && (a.is_empty() || b.is_empty()))
                         || (!bc && b_padding.is_none() && trailing_padding(a, *a_padding, b.len()))
@@ -1232,13 +1253,13 @@ fn absorb_redeclaration(
                 arguments: known,
                 complete,
                 padded_from,
-                pack_primary,
+                primary_kind,
             }),
             Some(AllocatorTemplate::Specialization {
                 arguments: new,
                 complete: new_complete,
                 padded_from: new_padding,
-                pack_primary: new_pack,
+                primary_kind: new_kind,
             }),
         ) => {
             let mut combined = known.to_vec();
@@ -1251,7 +1272,7 @@ fn absorb_redeclaration(
             *known = combined.into_boxed_slice();
             *complete |= new_complete;
             *padded_from = padded_from.iter().chain(new_padding).min().copied();
-            *pack_primary |= new_pack;
+            *primary_kind = primary_kind.or(*new_kind);
         }
         (None, Some(new)) => existing.allocator_template = Some(Box::new(new.clone())),
         _ => {}
@@ -4697,6 +4718,7 @@ mod tests {
             // Padding names a different primary template, not a pack slot.
             ("<specialized<int,~>>", false),
             ("<specialized<int,~,~>>", false),
+            ("<specialized-fixed<int,long>>", false),
             ("<specialized<int,long>>", true),
             // An older spelling of the same written pack arguments matches.
             ("<specialized<int,?>>", true),
