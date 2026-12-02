@@ -479,16 +479,23 @@ The signature marks C++ member templates and free allocator templates with
 ` <ordinary>`. Allocator specializations use ` <specialized<args>>`, with
 `?` for an unresolved argument and `~` for an unresolved slot supplied
 by a known fixed-arity primary. The identity also includes arguments that
-lowering can deduce directly from the formal parameters. A known empty
-argument list uses ` <specialized<>>`. An unknown list with no recorded
-slots uses ` <specialized>` and can match another specialization. A deduced
-integral argument includes its type, for example `1:Int` or `1:UnsignedInt`.
+lowering can deduce directly from the formal parameters. When lowering
+identifies a primary with a trailing template pack, it uses
+` <specialized-pack<args>>`, including ` <specialized-pack<>>` for a known
+empty list. A known empty list without pack provenance uses ` <specialized<>>`.
+An unknown list with no recorded slots uses ` <specialized>` and remains
+eligible for specialization fallback. A deduced integral argument includes
+its type, for example `1:Int` or `1:UnsignedInt`.
+
 Cross-database fallback requires compatible template identity. An unresolved
-slot matches a concrete argument in the same position. An older signature can
-omit trailing `~` slots. A trailing `?` still counts as a slot, since older
-exports that used `?` for both cases cannot distinguish an omitted slot
-from a written pack element. Strength selection within this fallback compares
-definitions that share an identity and compatible reference bindings.
+slot matches a concrete argument in the same position. A signature with
+known pack provenance rejects `~` slots from a fixed-arity primary. Other
+signatures can omit trailing `~` slots. A trailing `?` still counts as a
+slot because older exports used it for both unresolved written arguments
+and omitted slots. For exact matching and strong-over-weak selection,
+pack and legacy spellings with identical argument lists share one identity.
+The legacy ` <specialized>` marker also shares that identity with known
+empty lists. Distinct concrete argument lists compete for strength separately.
 Older unmarked allocator signatures can
 match a marked template with the same storage and compatible bindings. For
 ordinary definitions, marked and unmarked signatures with matching storage

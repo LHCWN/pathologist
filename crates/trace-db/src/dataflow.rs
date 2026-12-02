@@ -1796,6 +1796,8 @@ mod tests {
             "app::malloc() <ordinary>",
             "app::malloc() <template>",
             "app::malloc() <specialized<int>>",
+            "app::malloc() <specialized-pack<int,long>>",
+            "app::malloc() <specialized>",
         ] {
             scope.signature = signature.into();
             assert!(

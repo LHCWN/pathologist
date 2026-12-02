@@ -194,12 +194,22 @@ const OMITTED_SPECIALIZATION_ARGUMENT: &str = "~";
 
 /// Compare exported allocator specialization slots. Nested type arguments
 /// can contain commas of their own. Only evidence of omitted fixed-arity
-/// slots allows a shorter signature to match a longer one.
+/// slots allows a shorter signature to match a longer one, and a
+/// pack-primary marker (`<specialized-pack<...>>`) never matches a slot
+/// that a fixed-arity primary supplied. A legacy unknown-list marker
+/// (`<specialized>`) matches any other recorded marker.
 pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
-    fn arguments(marker: &str) -> Option<impl Iterator<Item = &str>> {
-        let list = marker.strip_prefix("<specialized<")?.strip_suffix(">>")?;
+    fn arguments(marker: &str) -> Option<(bool, impl Iterator<Item = &str>)> {
+        let pack = marker.starts_with("<specialized-pack<");
+        let prefix = if pack {
+            "<specialized-pack<"
+        } else {
+            "<specialized<"
+        };
+        let list = marker.strip_prefix(prefix)?.strip_suffix(">>")?;
         let mut depth = 0i32;
-        Some(
+        Some((
+            pack,
             list.split(move |ch| match ch {
                 '<' | '(' | '[' | '{' => {
                     depth += 1;
@@ -213,7 +223,7 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
                 _ => false,
             })
             .filter(|slot| !slot.is_empty()),
-        )
+        ))
     }
 
     fn slots_compatible(a: &str, b: &str) -> bool {
@@ -227,11 +237,23 @@ pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
             || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())
     }
 
-    let (Some(mut a), Some(mut b)) = (arguments(a), arguments(b)) else {
+    let (left, right) = (arguments(a), arguments(b));
+    if a == "<specialized>" || b == "<specialized>" {
+        // A legacy unknown list can be any specialization of the same
+        // storage, including another unknown list.
+        return left.is_some() || right.is_some() || a == b;
+    }
+    let (Some((a_pack, mut a)), Some((b_pack, mut b))) = (left, right) else {
         return false;
     };
     loop {
-        match (a.next(), b.next()) {
+        let (left, right) = (a.next(), b.next());
+        if (a_pack && right == Some(OMITTED_SPECIALIZATION_ARGUMENT))
+            || (b_pack && left == Some(OMITTED_SPECIALIZATION_ARGUMENT))
+        {
+            return false;
+        }
+        match (left, right) {
             (Some(a), Some(b)) if slots_compatible(a, b) => {}
             (Some(OMITTED_SPECIALIZATION_ARGUMENT), None) => {
                 return a.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
@@ -271,25 +293,31 @@ pub enum AllocatorTemplate {
         complete: bool,
         /// First slot added from the arity of a known fixed-arity primary.
         padded_from: Option<usize>,
+        /// The sole primary seen in this unit has a trailing template pack.
+        pack_primary: bool,
     },
 }
 
 impl AllocatorTemplate {
-    /// Export the template argument list, distinguishing an unknown value
-    /// in a written slot from a slot supplied by the primary.
+    /// Export the specialization marker, retaining pack and padding evidence.
     pub fn specialization_identity(&self) -> Option<String> {
         let Self::Specialization {
             arguments,
             complete,
             padded_from,
+            pack_primary,
         } = self
         else {
             return None;
         };
         if arguments.is_empty() && !complete {
-            return Some(String::new());
+            return Some("<specialized>".into());
         }
-        let mut identity = String::from("<");
+        let mut identity = if *pack_primary {
+            String::from("<specialized-pack<")
+        } else {
+            String::from("<specialized<")
+        };
         for (index, argument) in arguments.iter().enumerate() {
             if index > 0 {
                 identity.push(',');
@@ -302,7 +330,7 @@ impl AllocatorTemplate {
                 None => identity.push('?'),
             }
         }
-        identity.push('>');
+        identity.push_str(">>");
         Some(identity)
     }
 }
@@ -581,15 +609,18 @@ impl Function {
                 Some(AllocatorTemplate::Specialization {
                     arguments: a,
                     complete: ac,
-                    ..
+                    padded_from: a_padding,
+                    pack_primary: a_pack,
                 }),
                 Some(AllocatorTemplate::Specialization {
                     arguments: b,
                     complete: bc,
-                    ..
+                    padded_from: b_padding,
+                    pack_primary: b_pack,
                 }),
             ) => {
-                (a.len() == b.len() || (!ac && !bc && (a.is_empty() || b.is_empty())))
+                !(*a_pack && b_padding.is_some() || *b_pack && a_padding.is_some())
+                    && (a.len() == b.len() || (!ac && !bc && (a.is_empty() || b.is_empty())))
                     && specialization_arguments_agree(a, b)
             }
             (Some(AllocatorTemplate::Specialization { .. }), _)
@@ -1093,11 +1124,13 @@ fn absorb_redeclaration(
                 arguments: known,
                 complete,
                 padded_from,
+                pack_primary,
             }),
             Some(AllocatorTemplate::Specialization {
                 arguments: new,
                 complete: new_complete,
                 padded_from: new_padding,
+                pack_primary: new_pack,
             }),
         ) => {
             let mut combined = known.to_vec();
@@ -1110,6 +1143,7 @@ fn absorb_redeclaration(
             *known = combined.into_boxed_slice();
             *complete |= new_complete;
             *padded_from = padded_from.iter().chain(new_padding).min().copied();
+            *pack_primary |= new_pack;
         }
         (None, Some(new)) => existing.allocator_template = Some(Box::new(new.clone())),
         _ => {}
@@ -4487,6 +4521,61 @@ mod tests {
             assert_eq!(
                 exported_specialization_arguments_compatible(long, short),
                 compatible
+            );
+        }
+    }
+
+    #[test]
+    fn exported_pack_specializations_reject_fixed_arity_padding() {
+        for (other, compatible) in [
+            // Padding names a different primary template, not a pack slot.
+            ("<specialized<int,~>>", false),
+            ("<specialized<int,~,~>>", false),
+            ("<specialized<int,long>>", true),
+            // An older spelling of the same written pack arguments matches.
+            ("<specialized<int,?>>", true),
+            ("<specialized<int>>", false),
+            ("<specialized<>>", false),
+            ("<specialized>", true),
+        ] {
+            let marker = "<specialized-pack<int,long>>";
+            assert_eq!(
+                exported_specialization_arguments_compatible(marker, other),
+                compatible,
+                "{other}"
+            );
+            assert_eq!(
+                exported_specialization_arguments_compatible(other, marker),
+                compatible,
+                "{other}"
+            );
+        }
+        assert!(!exported_specialization_arguments_compatible(
+            "<specialized-pack<>>",
+            "<specialized<~>>",
+        ));
+    }
+
+    #[test]
+    fn exported_legacy_unknown_lists_match_any_recorded_marker() {
+        for (other, compatible) in [
+            ("<specialized>", true),
+            ("<specialized<>>", true),
+            ("<specialized-pack<>>", true),
+            ("<specialized<int>>", true),
+            ("<specialized-pack<int,long>>", true),
+            // Not a specialization marker at all.
+            ("<template>", false),
+        ] {
+            assert_eq!(
+                exported_specialization_arguments_compatible("<specialized>", other),
+                compatible,
+                "{other}"
+            );
+            assert_eq!(
+                exported_specialization_arguments_compatible(other, "<specialized>"),
+                compatible,
+                "{other}"
             );
         }
     }
