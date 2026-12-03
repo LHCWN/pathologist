@@ -2117,19 +2117,24 @@ fn forwarding_static_member_decltype_uses_receiver_specialization() {
 struct M { void pick() & {} void pick() && {} };
 template<class T> struct H { static M&& ref; };
 using Specialized = H<int>;
+using SpecializedPtr = H<int>*;
 template<> struct H<int> { static M& ref; };
 void primary(H<double>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
 void specialized(Specialized* h) { std::forward<decltype(h->ref)>(h->ref).pick(); }
+void pointer_alias(SpecializedPtr h) { std::forward<decltype(h->ref)>(h->ref).pick(); }
 "#,
     );
     assert_eq!(
         method_qualifiers(&p, &a, "primary", "M::pick"),
         [(false, Some(true))]
     );
-    assert_eq!(
-        method_qualifiers(&p, &a, "specialized", "M::pick"),
-        [(false, Some(false))]
-    );
+    for caller in ["specialized", "pointer_alias"] {
+        assert_eq!(
+            method_qualifiers(&p, &a, caller, "M::pick"),
+            [(false, Some(false))],
+            "{caller}",
+        );
+    }
 }
 
 #[test]

@@ -69,6 +69,13 @@ per corpus, the same 33 passing checks, and the same 18 Windows-reference
 differences. Both debug canonical runs reached fixpoint. Reports are under
 `target/review/dec03-followup/canonical/`.
 
+The next review round exercised reference-qualified allocator primaries,
+default-origin compatibility, defaults before packs, and early pointer
+aliases. Pinned debug HiView and Camera again matched all 137 analysis
+relations per corpus and reached fixpoint. The same 33 checks pass and
+the same 18 Windows-reference checks differ. The comparison reports are
+under `target/review/dec03-round3/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

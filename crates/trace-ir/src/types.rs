@@ -425,7 +425,7 @@ pub struct ReferenceParameter {
 }
 
 impl ReferenceParameter {
-    pub(crate) fn compatible_with(self, other: Self) -> bool {
+    pub fn compatible_with(self, other: Self) -> bool {
         self.rvalue == other.rvalue
             && self
                 .is_const

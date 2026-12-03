@@ -1,6 +1,7 @@
 use crate::{CallName, CallSiteId, FileId, FnId, Span, TypeId, VarId, SYNTHETIC_CALL_SITE};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -246,6 +247,50 @@ fn primary_kinds_agree(a: Option<AllocatorPrimaryKind>, b: Option<AllocatorPrima
 /// matches any recorded argument list for fallback.
 pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
     compare_exported_specialization_arguments(a, b, false)
+        || legacy_specialization_missing_default(a, b)
+        || legacy_specialization_missing_default(b, a)
+}
+
+/// Default origin is evidence for fallback, separate from the argument value
+/// used as the linkage and diagnostic key.
+pub fn specialization_argument_values(list: &str) -> Cow<'_, str> {
+    if !list.contains('=') || !specialization_slots(list).any(|s| s.starts_with('=')) {
+        return Cow::Borrowed(list);
+    }
+    Cow::Owned(
+        specialization_slots(list)
+            .map(|s| s.strip_prefix('=').unwrap_or(s))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// A kindless old spelling may omit a current fixed-arity definition's
+/// defaulted suffix. It supplies no concrete value for that suffix.
+pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> bool {
+    let (Some((shorter, None)), Some((longer, Some(AllocatorPrimaryKind::Fixed)))) = (
+        exported_specialization_parts(shorter),
+        exported_specialization_parts(longer),
+    ) else {
+        return false;
+    };
+    if !longer.contains('=') {
+        return false;
+    }
+    let mut longer = specialization_slots(longer);
+    if !specialization_slots(shorter).all(|a| {
+        longer
+            .next()
+            .is_some_and(|b| a == b.strip_prefix('=').unwrap_or(b))
+    }) {
+        return false;
+    }
+    let mut has_default = false;
+    longer.all(|slot| {
+        let default = slot.starts_with('=');
+        has_default |= default;
+        default || slot == OMITTED_SPECIALIZATION_ARGUMENT
+    }) && has_default
 }
 
 /// Compare recorded slots, allowing omitted trailing padding in legacy
@@ -256,6 +301,8 @@ pub fn exported_specialization_padding_compatible(a: &str, b: &str) -> bool {
 
 fn compare_exported_specialization_arguments(a: &str, b: &str, padding_only: bool) -> bool {
     fn slots_compatible(a: &str, b: &str, padding_only: bool) -> bool {
+        let a = a.strip_prefix('=').unwrap_or(a);
+        let b = b.strip_prefix('=').unwrap_or(b);
         a == b
             || (!padding_only
                 && (a == "?"
@@ -314,6 +361,8 @@ pub enum AllocatorTemplate {
         formal_types: Box<[AllocatorFormalType]>,
         /// The final template parameter is a pack.
         trailing_pack: bool,
+        /// The trailing pack is mentioned by a function parameter or return type.
+        pack_can_deduce: bool,
         /// The known layout expands the pack once into each function slot.
         pack_expands_into_parameters: bool,
         /// Arguments cannot be deduced or filled by defaults.
@@ -326,6 +375,8 @@ pub enum AllocatorTemplate {
         complete: bool,
         /// First slot added from the arity of a known fixed-arity primary.
         padded_from: Option<usize>,
+        /// Concrete template arguments filled from a primary’s default.
+        defaulted_slots: Box<[usize]>,
         /// Primary kind when a sole primary was visible in this unit.
         primary_kind: Option<AllocatorPrimaryKind>,
     },
@@ -338,6 +389,7 @@ impl AllocatorTemplate {
             arguments,
             complete,
             padded_from,
+            defaulted_slots,
             primary_kind,
         } = self
         else {
@@ -356,7 +408,12 @@ impl AllocatorTemplate {
                 identity.push(',');
             }
             match argument {
-                Some(argument) => identity.push_str(&argument.identity_spelling()),
+                Some(argument) => {
+                    if defaulted_slots.binary_search(&index).is_ok() {
+                        identity.push('=');
+                    }
+                    identity.push_str(&argument.identity_spelling());
+                }
                 None if padded_from.is_some_and(|start| index >= start) => {
                     identity.push_str(OMITTED_SPECIALIZATION_ARGUMENT);
                 }
@@ -644,12 +701,14 @@ impl Function {
                     complete: ac,
                     padded_from: a_padding,
                     primary_kind: a_kind,
+                    ..
                 }),
                 Some(AllocatorTemplate::Specialization {
                     arguments: b,
                     complete: bc,
                     padded_from: b_padding,
                     primary_kind: b_kind,
+                    ..
                 }),
             ) => {
                 let trailing_padding = |longer: &[Option<AllocatorTemplateArgument>],
@@ -1195,12 +1254,14 @@ fn absorb_redeclaration(
                 arguments: known,
                 complete,
                 padded_from,
+                defaulted_slots,
                 primary_kind,
             }),
             Some(AllocatorTemplate::Specialization {
                 arguments: new,
                 complete: new_complete,
                 padded_from: new_padding,
+                defaulted_slots: new_defaults,
                 primary_kind: new_kind,
             }),
         ) => {
@@ -1214,6 +1275,13 @@ fn absorb_redeclaration(
             *known = combined.into_boxed_slice();
             *complete |= new_complete;
             *padded_from = padded_from.iter().chain(new_padding).min().copied();
+            if !new_defaults.is_empty() && *defaulted_slots != *new_defaults {
+                let mut merged = defaulted_slots.to_vec();
+                merged.extend_from_slice(new_defaults);
+                merged.sort_unstable();
+                merged.dedup();
+                *defaulted_slots = merged.into_boxed_slice();
+            }
             *primary_kind = primary_kind.or(*new_kind);
         }
         (None, Some(new)) => existing.allocator_template = Some(Box::new(new.clone())),

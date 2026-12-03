@@ -5026,7 +5026,7 @@ fn declared_alias(
     // Keep an alias's template-id independently of the coarse storage
     // type. Its explicit specialization may be declared later in this unit.
     let class_specialization = if ctx.is_cpp {
-        if let TypeDesc::Struct { name: primary, .. } = &desc {
+        if let TypeDesc::Struct { name: primary, .. } = desc.innermost().0 {
             let ty = peel_cpp_type_node(declaration.cached_field("type").unwrap_or(declaration));
             let written = node_text(source, &ty);
             if written.contains('<')
@@ -27787,43 +27787,49 @@ fn allocator_template_metadata(
                 .count()
                 == args.len()
         });
-        let mut complete = whole_list
-            && primary.is_some_and(|primary| {
-                matches!(
-                    primary.allocator_template.as_deref(),
-                    Some(trace_ir::AllocatorTemplate::Primary {
-                        written_arguments_complete: true,
-                        ..
-                    })
-                ) || (args.is_empty()
-                    && formal_count == 0
-                    && primary.pack_positions.as_slice() == [0]
-                    && matches!(primary.allocator_template.as_deref(), Some(trace_ir::AllocatorTemplate::Primary {
-                        trailing_pack: true, deduced_types, ..
-                    }) if deduced_types.len() == 1))
-            });
+        let mut complete = false;
         let mut padded_from = None;
-        if whole_list {
-            if let Some(trace_ir::AllocatorTemplate::Primary {
-                deduced_types,
-                template_defaults,
-                trailing_pack: false,
-                ..
-            }) = primary.and_then(|primary| primary.allocator_template.as_deref())
-            {
-                if args.len() < deduced_types.len() {
+        let mut defaulted_slots = Vec::new();
+        if let Some(trace_ir::AllocatorTemplate::Primary {
+            deduced_types,
+            template_defaults,
+            trailing_pack,
+            pack_can_deduce,
+            written_arguments_complete,
+            ..
+        }) = primary.and_then(|primary| primary.allocator_template.as_deref())
+        {
+            let fixed_slots = deduced_types.len() - usize::from(*trailing_pack);
+            let pack_known = *trailing_pack
+                && (!pack_can_deduce
+                    || (fixed_slots == 0
+                        && args.is_empty()
+                        && formal_count == 0
+                        && primary.is_some_and(|p| p.pack_positions.as_slice() == [0])));
+            if whole_list {
+                complete = *written_arguments_complete || (pack_known && args.len() >= fixed_slots);
+                let complete_pack_prefix = pack_known
+                    && template_defaults
+                        .get(args.len()..fixed_slots)
+                        .is_some_and(|defaults| defaults.iter().all(Option::is_some));
+                if args.len() < fixed_slots && (!trailing_pack || complete_pack_prefix) {
                     let written = args.len();
                     let suffix = deduced_allocator_argument_suffix(
                         program, ctx, source, decl, primary, written,
                     )
                     .unwrap_or_default();
-                    padded_from = Some(written);
-                    args.extend((written..deduced_types.len()).map(|slot| {
-                        suffix
-                            .get(slot - written)
-                            .cloned()
-                            .flatten()
-                            .or_else(|| template_defaults.get(slot).cloned().flatten())
+                    if !trailing_pack {
+                        padded_from = Some(written);
+                    }
+                    args.extend((written..fixed_slots).map(|slot| {
+                        if let Some(arg) = suffix.get(slot - written).cloned().flatten() {
+                            return Some(arg);
+                        }
+                        let default = template_defaults.get(slot).cloned().flatten();
+                        if default.is_some() {
+                            defaulted_slots.push(slot);
+                        }
+                        default
                     }));
                     complete = args.iter().all(Option::is_some);
                 }
@@ -27833,6 +27839,7 @@ fn allocator_template_metadata(
             arguments: args.into_boxed_slice(),
             complete,
             padded_from,
+            defaulted_slots: defaulted_slots.into_boxed_slice(),
             primary_kind: primary.and_then(|primary| match primary.allocator_template.as_deref() {
                 Some(trace_ir::AllocatorTemplate::Primary {
                     trailing_pack: true,
@@ -27851,11 +27858,22 @@ fn allocator_template_metadata(
     let mut type_parameters = Vec::new();
     let mut pack = false;
     let mut defaults = false;
+    let mut pack_can_deduce = false;
+    let mentions = |node: Node, name: &str| {
+        spelling_mentions(node_text(source, &node), Spelling::Source, name)
+    };
+    let used_in_signature = |name| {
+        mentions(decl, name) || declared_return_type_node(node).is_some_and(|ty| mentions(ty, name))
+    };
     for param in template.named_children(&mut template.walk()) {
         match param.cached_kind() {
             "comment" => continue,
             _ if pack => return None,
-            "variadic_type_parameter_declaration" | "variadic_parameter_declaration" => pack = true,
+            "variadic_type_parameter_declaration" | "variadic_parameter_declaration" => {
+                pack = true;
+                pack_can_deduce = template_parameter_name(param)
+                    .is_none_or(|name| used_in_signature(node_text(source, &name)));
+            }
             "type_parameter_declaration"
             | "optional_type_parameter_declaration"
             | "parameter_declaration"
@@ -27880,9 +27898,6 @@ fn allocator_template_metadata(
         );
     }
     let template_defaults = if defaults {
-        let mentions = |node: Node, name: &str| {
-            spelling_mentions(node_text(source, &node), Spelling::Source, name)
-        };
         template
             .named_children(&mut template.walk())
             .filter(|param| param.cached_kind() != "comment")
@@ -27892,8 +27907,7 @@ fn allocator_template_metadata(
                     .cached_field("default_type")
                     .or_else(|| param.cached_field("default_value"))?;
                 let name = node_text(source, &template_parameter_name(param)?);
-                if mentions(decl, name)
-                    || declared_return_type_node(node).is_some_and(|ty| mentions(ty, name))
+                if used_in_signature(name)
                     || spelling_is_dependent(
                         ctx,
                         source,
@@ -27972,6 +27986,7 @@ fn allocator_template_metadata(
                 .collect()
         }),
         trailing_pack: pack,
+        pack_can_deduce,
         pack_expands_into_parameters: non_deduced_pack,
         written_arguments_complete: !defaults
             && declared_return_type_node(node).is_none_or(|ty| {
@@ -28441,6 +28456,16 @@ fn allocator_primary_formals_compatible(
                                 || matches!(declared, TypeDesc::Unknown | TypeDesc::Array { .. }))
                     }
                     Fixed => {
+                        if primary
+                            .parameter_references
+                            .get(slot)
+                            .copied()
+                            .flatten()
+                            .zip(specialized_references.get(slot).copied().flatten())
+                            .is_some_and(|(a, b)| !a.compatible_with(b))
+                        {
+                            return false;
+                        }
                         trace_ir::same_param_type_or_unresolved(&program.types, a, b)
                             || trace_ir::spelled_alike(
                                 &program.types,
@@ -35542,15 +35567,17 @@ fn type_desc_from_node(
 }
 
 fn class_alias_specialization(program: &Program, desc: &TypeDesc, owner: Option<&str>) -> TypeDesc {
-    if let (TypeDesc::Struct { name, fields }, Some(owner)) = (desc, owner) {
+    let (base, pointers) = desc.innermost();
+    if let (TypeDesc::Struct { name, fields }, Some(owner)) = (base, owner) {
         if receiver_lookup_name(owner) == name.as_str()
             && program.types.has_explicit_class_specialization(owner)
             && program.types.has_specialized_reference_field(name, owner)
         {
-            return TypeDesc::Struct {
+            let specialized = TypeDesc::Struct {
                 name: owner.to_owned(),
                 fields: fields.clone(),
             };
+            return (0..pointers).fold(specialized, |ty, _| TypeDesc::Ptr(Box::new(ty)));
         }
     }
     desc.clone()
