@@ -6283,24 +6283,18 @@ fn lower_struct_specifier(
         }
         _ => ctx.qualify(&name),
     };
-    if is_cpp_class && has_empty_template_prefix(node) {
-        if let Some(name) = name_node {
-            if let Some(template) = initializer_callee_template_leaf(name)
-                .filter(|leaf| leaf.cached_kind() == "template_type")
-            {
-                let owner = explicit_class_specialization_key(
-                    program,
-                    ctx,
-                    source,
-                    name,
-                    template,
-                    Some(&reg_name),
-                );
-                if let Some(owner) = owner {
-                    program.types.note_explicit_class_specialization(owner);
-                }
-            }
-        }
+    let explicit_owner = (is_cpp_class && has_empty_template_prefix(node))
+        .then(|| {
+            let name = name_node?;
+            let template = initializer_callee_template_leaf(name)
+                .filter(|leaf| leaf.cached_kind() == "template_type")?;
+            explicit_class_specialization_key(program, ctx, source, name, template, Some(&reg_name))
+        })
+        .flatten();
+    if let Some(owner) = &explicit_owner {
+        program
+            .types
+            .note_explicit_class_specialization(owner.clone());
     }
     let reg_name = container_elements::declaration_owner(program, ctx, source, node, &reg_name)
         .unwrap_or(reg_name);
@@ -6548,7 +6542,14 @@ fn lower_struct_specifier(
                         }
                     }
                     if is_cpp_class && declaration_is_static(child) {
-                        register_static_data_member(program, ctx, source, child, &reg_name);
+                        register_static_data_member(
+                            program,
+                            ctx,
+                            source,
+                            child,
+                            &reg_name,
+                            explicit_owner.as_deref(),
+                        );
                         continue;
                     }
                     for (declarator, initializer) in field_declarators(child) {
@@ -6683,6 +6684,7 @@ fn register_static_data_member(
     source: &str,
     field: Node,
     cls_qual: &str,
+    explicit_owner: Option<&str>,
 ) {
     let Some(type_node) = field.cached_field("type") else {
         return;
@@ -6731,7 +6733,7 @@ fn register_static_data_member(
             let reference_category =
                 data_member_reference_category(program, ctx, source, field, decl);
             program.types.note_field_qualification(
-                cls_qual,
+                explicit_owner.unwrap_or(cls_qual),
                 &name,
                 trace_ir::FieldQualification {
                     cv,
@@ -27922,6 +27924,14 @@ impl MoveForward<'_> {
             return reference;
         }
         if ty.cached_kind() == "decltype" {
+            if explicit
+                .cached_field("declarator")
+                .is_some_and(|decl| declarator_pointer_depth(decl) > 0)
+            {
+                // A pointer declarator supplies a value type, including in
+                // recovery when the decltype operand names a reference.
+                return Some(true);
+            }
             let operand = ty.named_child(0)?;
             // An explicit rvalue-reference declarator still collapses when
             // decltype denotes an lvalue reference.
@@ -28307,9 +28317,9 @@ fn allocator_template_metadata(
             .resolve_function_candidates(name, Some(ctx.current_file));
         // An overload with an incompatible formal arity does not prevent
         // identifying the primary this declaration completes from.
-        if let Some(formals) = find_params(decl)
-            .map(|params| param_list_shape(program, ctx, source, params).declared())
-        {
+        let formal_count = find_params(decl)
+            .map(|params| param_list_shape(program, ctx, source, params).declared());
+        if let Some(formals) = formal_count {
             candidates.retain(|&id| {
                 allocator_primary_arity_compatible(program.symbols.function(id), formals)
             });
@@ -28330,26 +28340,37 @@ fn allocator_template_metadata(
                         written_arguments_complete: true,
                         ..
                     })
-                )
+                ) || (args.is_empty()
+                    && formal_count == Some(0)
+                    && primary.pack_positions.as_slice() == [0]
+                    && matches!(primary.allocator_template.as_deref(), Some(trace_ir::AllocatorTemplate::Primary {
+                        trailing_pack: true, deduced_types, ..
+                    }) if deduced_types.len() == 1))
             });
         let mut padded_from = None;
         if whole_list {
-            if let Some(suffix) =
-                deduced_allocator_argument_suffix(program, ctx, source, decl, primary, args.len())
-            {
-                args.extend(suffix.into_iter().map(Some));
-                complete = true;
-            } else if let Some(trace_ir::AllocatorTemplate::Primary {
+            if let Some(trace_ir::AllocatorTemplate::Primary {
                 deduced_types,
+                template_defaults,
                 trailing_pack: false,
                 ..
             }) = primary.and_then(|primary| primary.allocator_template.as_deref())
             {
-                // A fixed-arity primary determines the number of slots even
-                // when the declaration cannot supply the deduced suffix.
                 if args.len() < deduced_types.len() {
-                    padded_from = Some(args.len());
-                    args.resize(deduced_types.len(), None);
+                    let written = args.len();
+                    let suffix = deduced_allocator_argument_suffix(
+                        program, ctx, source, decl, primary, written,
+                    )
+                    .unwrap_or_default();
+                    padded_from = Some(written);
+                    args.extend((written..deduced_types.len()).map(|slot| {
+                        suffix
+                            .get(slot - written)
+                            .cloned()
+                            .flatten()
+                            .or_else(|| template_defaults.get(slot).cloned().flatten())
+                    }));
+                    complete = args.iter().all(Option::is_some);
                 }
             }
         }
@@ -28396,7 +28417,38 @@ fn allocator_template_metadata(
                 .is_some_and(|ty| is_placeholder_type(ctx, ty)),
         );
     }
+    let template_defaults = if defaults {
+        let mentions = |node: Node, name: &str| {
+            spelling_mentions(node_text(source, &node), Spelling::Source, name)
+        };
+        template
+            .named_children(&mut template.walk())
+            .filter(|param| param.cached_kind() != "comment")
+            .map(|param| {
+                let default = param.cached_field("default_type")?;
+                let name = node_text(source, &param.cached_field("name")?);
+                if mentions(decl, name)
+                    || declared_return_type_node(node).is_some_and(|ty| mentions(ty, name))
+                    || spelling_is_dependent(
+                        ctx,
+                        source,
+                        default,
+                        node_text(source, &default),
+                        Spelling::Source,
+                    )
+                {
+                    return None;
+                }
+                let spelling =
+                    container_elements::type_spelling_node(program, ctx, source, default)?;
+                concrete_allocator_type_argument(program, spelling)
+            })
+            .collect()
+    } else {
+        Box::default()
+    };
     Some(Box::new(trace_ir::AllocatorTemplate::Primary {
+        template_defaults,
         deduced_types: deduced_types.into_boxed_slice(),
         direct_type_formals: if pack {
             Box::default()
@@ -28538,7 +28590,7 @@ fn deduced_allocator_argument_suffix(
     decl: Node,
     primary: Option<&Function>,
     written: usize,
-) -> Option<Vec<trace_ir::AllocatorTemplateArgument>> {
+) -> Option<Vec<Option<trace_ir::AllocatorTemplateArgument>>> {
     let trace_ir::AllocatorTemplate::Primary {
         direct_type_formals,
         ..
@@ -28554,50 +28606,53 @@ fn deduced_allocator_argument_suffix(
         .named_children(&mut params.walk())
         .filter(|formal| formal.cached_kind() != "comment")
         .collect();
-    direct_type_formals[written..]
-        .iter()
-        .map(|&slot| {
-            let (slot, deduction) = slot?;
-            let formal = *formals.get(slot)?;
-            let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
-            if let trace_ir::AllocatorTypeDeduction::Reference {
-                rvalue,
-                constant,
-                volatile,
-            } = deduction
-            {
-                let suffix = if rvalue { "&&" } else { "&" };
-                let Some(referent) = spelling.strip_suffix(suffix) else {
-                    // A plain U&& can deduce U as an lvalue reference.
-                    let referent = spelling.strip_suffix('&')?;
-                    return (rvalue
-                        && !constant
-                        && !volatile
-                        && !referent.contains(['&', '(', ')', '[', ']']))
-                    .then(|| concrete_allocator_type_argument(program, spelling))
-                    .flatten();
-                };
-                let referent = referent.trim_end();
-                if referent.contains(['&', '(', ')', '[', ']']) {
+    Some(
+        direct_type_formals[written..]
+            .iter()
+            .map(|&slot| {
+                let (slot, deduction) = slot?;
+                let formal = *formals.get(slot)?;
+                let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
+                if let trace_ir::AllocatorTypeDeduction::Reference {
+                    rvalue,
+                    constant,
+                    volatile,
+                } = deduction
+                {
+                    let suffix = if rvalue { "&&" } else { "&" };
+                    let Some(referent) = spelling.strip_suffix(suffix) else {
+                        // A plain U&& can deduce U as an lvalue reference.
+                        let referent = spelling.strip_suffix('&')?;
+                        return (rvalue
+                            && !constant
+                            && !volatile
+                            && !referent.contains(['&', '(', ')', '[', ']']))
+                        .then(|| concrete_allocator_type_argument(program, spelling))
+                        .flatten();
+                    };
+                    let referent = referent.trim_end();
+                    if referent.contains(['&', '(', ')', '[', ']']) {
+                        return None;
+                    }
+                    let argument =
+                        container_elements::remove_added_cv(referent, constant, volatile)?;
+                    return concrete_allocator_type_argument(program, argument);
+                }
+                // Pointee qualifiers belong to the argument. A top-level
+                // qualifier or array/function adjustment obscures the original
+                // argument, and a reference is not deduced for a by-value formal.
+                if spelling.contains(['&', '(', ')', '[', ']'])
+                    || spelling.rsplit_once('*').map_or_else(
+                        || strip_cv(&spelling) != spelling,
+                        |(_, outer)| !outer.trim().is_empty(),
+                    )
+                {
                     return None;
                 }
-                let argument = container_elements::remove_added_cv(referent, constant, volatile)?;
-                return concrete_allocator_type_argument(program, argument);
-            }
-            // Pointee qualifiers belong to the argument. A top-level
-            // qualifier or array/function adjustment obscures the original
-            // argument, and a reference is not deduced for a by-value formal.
-            if spelling.contains(['&', '(', ')', '[', ']'])
-                || spelling.rsplit_once('*').map_or_else(
-                    || strip_cv(&spelling) != spelling,
-                    |(_, outer)| !outer.trim().is_empty(),
-                )
-            {
-                return None;
-            }
-            concrete_allocator_type_argument(program, spelling)
-        })
-        .collect()
+                concrete_allocator_type_argument(program, spelling)
+            })
+            .collect(),
+    )
 }
 
 /// Qualify each template argument in its declaration scope, retaining the
@@ -32969,9 +33024,23 @@ fn member_declared_qualification(
     if let Some(var) = static_member_access(program, ctx, source, field) {
         let member = program.symbols.variable(var);
         let (class, name) = member.qualified_name.as_deref()?.rsplit_once("::")?;
-        let mut qualification = program.types.field_qualification(class, name)?;
-        qualification.cv = var_cv(program, ctx, var);
-        return Some(qualification);
+        let base = field.cached_field("argument")?;
+        if let Some(receiver) = receiver_desc(program, ctx, source, base) {
+            let arrow_owner;
+            let owner = if is_arrow_access(field) {
+                arrow_owner = resolve_operator_arrow_receiver(program, receiver);
+                arrow_owner.as_deref()
+            } else {
+                class_spelling_of_desc(&receiver)
+            };
+            if let Some(owner) = owner.filter(|owner| {
+                receiver_lookup_name(owner) == class
+                    && program.types.has_explicit_class_specialization(owner)
+            }) {
+                return program.types.field_qualification(owner, name);
+            }
+        }
+        return program.types.field_qualification(class, name);
     }
     let base = field.cached_field("argument")?;
     let class = if is_arrow_access(field) {
@@ -35755,6 +35824,25 @@ fn type_desc_from_node(
                 } else {
                     None
                 }
+            });
+            let specialization = specialization.or_else(|| {
+                if !tail.is_empty() {
+                    return None;
+                }
+                let template = initializer_callee_template_leaf(node)?;
+                let owner = explicit_class_specialization_key(
+                    program,
+                    ctx,
+                    source,
+                    node,
+                    template,
+                    Some(&cls),
+                )?;
+                // Keep instance names here only when needed to find a
+                // specialized static member's reference qualification.
+                (program.types.has_explicit_class_specialization(&owner)
+                    && program.types.has_specialized_reference_field(&cls, &owner))
+                .then_some(owner)
             });
             if let (Some(iterator), Some(instance)) = (iterator, &specialization) {
                 return TypeDesc::Struct {
@@ -39830,6 +39918,51 @@ mod qualified_variable_lookup_tests {
             is_static_member: false,
         });
         id
+    }
+
+    #[test]
+    fn forward_decltype_pointer_classifies_the_outer_declarator() {
+        let mut program = Program::new(PathBuf::from("/t"));
+        let file = program.symbols.add_file(PathBuf::from("/t/main.cpp"));
+        let x = global_var(&mut program, file, "x", None);
+        let mut ctx = test_ctx(
+            file,
+            None,
+            Vec::new(),
+            HashMap::from_iter([("x".into(), x)]),
+        );
+        ctx.local_reference_categories.insert(x, false);
+
+        for (argument, expected) in [
+            ("decltype(x)", false),
+            ("decltype(x)*", true),
+            ("decltype(x)*&&", true),
+            ("decltype((x))*", true),
+        ] {
+            let source = format!("void f() {{ std::forward<{argument}>(p); }}");
+            let parsed = crate::parse::parse_source_with_lang(
+                Arc::from(source.as_str()),
+                crate::parse::SourceLang::Cpp,
+            )
+            .unwrap();
+            let call = parsed
+                .tree
+                .root_node()
+                .named_child(0)
+                .unwrap()
+                .cached_field("body")
+                .unwrap()
+                .named_child(0)
+                .unwrap()
+                .named_child(0)
+                .unwrap();
+            let forward = std_move_forward(&program, &ctx, &source, call).unwrap();
+            assert_eq!(
+                forward.is_rvalue(&program, &ctx, &source),
+                Some(expected),
+                "{argument}"
+            );
+        }
     }
 
     #[test]

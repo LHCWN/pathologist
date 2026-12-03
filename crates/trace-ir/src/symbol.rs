@@ -277,12 +277,9 @@ fn compare_exported_specialization_arguments(a: &str, b: &str, padding_only: boo
         a == b
             || (!padding_only
                 && (a == "?"
-            || b == "?"
-            || a == OMITTED_SPECIALIZATION_ARGUMENT
-            || b == OMITTED_SPECIALIZATION_ARGUMENT
-            // A fixed integral argument carries only its value.
-            || a.split_once(':').is_some_and(|(value, _)| value == b && b.parse::<i128>().is_ok())
-            || b.split_once(':').is_some_and(|(value, _)| value == a && a.parse::<i128>().is_ok())))
+                    || b == "?"
+                    || a == OMITTED_SPECIALIZATION_ARGUMENT
+                    || b == OMITTED_SPECIALIZATION_ARGUMENT))
     }
 
     let (left, right) = (
@@ -327,6 +324,8 @@ pub enum AllocatorTemplate {
         /// parameter, paired with the type modifiers added by the formal.
         /// Indexed by template argument.
         direct_type_formals: Box<[Option<(usize, AllocatorTypeDeduction)>]>,
+        /// Concrete template defaults for slots the function declaration cannot deduce.
+        template_defaults: Box<[Option<AllocatorTemplateArgument>]>,
         /// Type information available before instantiating each explicit formal.
         formal_types: Box<[AllocatorFormalType]>,
         /// The final template parameter is a pack.
@@ -1234,13 +1233,26 @@ fn absorb_redeclaration(
         (
             Some(AllocatorTemplate::Primary {
                 written_arguments_complete: known,
+                template_defaults: known_defaults,
                 ..
             }),
             Some(AllocatorTemplate::Primary {
                 written_arguments_complete: new,
+                template_defaults: new_defaults,
                 ..
             }),
-        ) => *known &= new,
+        ) => {
+            *known &= new;
+            if known_defaults.is_empty() {
+                known_defaults.clone_from(new_defaults);
+            } else {
+                for (known, new) in known_defaults.iter_mut().zip(new_defaults.iter()) {
+                    if known.is_none() {
+                        known.clone_from(new);
+                    }
+                }
+            }
+        }
         (
             Some(AllocatorTemplate::Specialization {
                 arguments: known,

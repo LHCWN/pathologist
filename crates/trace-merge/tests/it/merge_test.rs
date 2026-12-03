@@ -5179,13 +5179,15 @@ template<class T> int* malloc(int) { return nullptr; }
 }
 
 #[test]
-fn legacy_allocator_signature_relinks_to_a_marked_template() {
+fn legacy_unmarked_allocator_keeps_template_and_strong_ordinary_candidates() {
     let dir = tempdir().unwrap();
     let mut inputs = Vec::new();
     for (name, source) in [
         ("legacy", "namespace app { template<class T> void* malloc(int); }\nvoid legacy() { app::malloc<char>(0); }"),
         ("ordinary", "namespace app { void* malloc(int); }\nvoid ordinary() { app::malloc(0); }"),
         ("provider", "namespace app { template<class T> void* malloc(int) { return nullptr; } }"),
+        ("weak", "namespace app { __attribute__((weak)) void* malloc(int) { return nullptr; } }"),
+        ("strong", "namespace app { void* malloc(int) { return nullptr; } }"),
     ] {
         let root = dir.path().join(name);
         fs::create_dir(&root).unwrap();
@@ -5215,22 +5217,28 @@ fn legacy_allocator_signature_relinks_to_a_marked_template() {
     let conn = Connection::open(out).unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT a.name, b.signature, b.is_defined FROM call_edges e
+            "SELECT a.name, b.signature, b.is_defined, b.is_weak FROM call_edges e
          JOIN functions a ON a.id = e.caller_fn_id
          JOIN functions b ON b.id = e.callee_fn_id
-         WHERE b.name = 'app::malloc' ORDER BY a.name",
+         WHERE b.name = 'app::malloc' ORDER BY a.name, b.signature",
         )
         .unwrap();
-    let targets: Vec<(String, String, i64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let targets: Vec<(String, String, i64, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect();
     assert_eq!(
         targets,
         [
-            ("legacy".into(), "app::malloc(int) <template>".into(), 1),
-            ("ordinary".into(), "app::malloc(int) <ordinary>".into(), 0),
+            ("legacy".into(), "app::malloc(int) <ordinary>".into(), 1, 0),
+            ("legacy".into(), "app::malloc(int) <template>".into(), 1, 0),
+            (
+                "ordinary".into(),
+                "app::malloc(int) <ordinary>".into(),
+                1,
+                0
+            ),
         ]
     );
 }
@@ -6228,4 +6236,117 @@ fn short_legacy_allocator_pack_does_not_override_fixed_padding() {
         .warnings
         .iter()
         .any(|w| w.kind == WarningKind::WeakOverride));
+}
+
+#[test]
+fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
+    for (caller, provider, expected, defined, kind) in [
+        (
+            "template<class T, class U = int> int* malloc(int);
+             template<> int* malloc<char, long>(int);
+             void run() { malloc<char, long>(0); }",
+            "template<class T, class U = int> int* malloc(int);
+             template<> int* malloc<char>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-fixed<char,long>>",
+            0,
+            "external",
+        ),
+        (
+            "template<class T, class U = int> int* malloc(int);
+             template<> int* malloc<char, int>(int);
+             void run() { malloc<char, int>(0); }",
+            "template<class T, class U = int> int* malloc(int);
+             template<> int* malloc<char>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-fixed<char,int>>",
+            1,
+            "direct",
+        ),
+        (
+            "template<unsigned N> int* malloc(int);
+             template<> int* malloc<1>(int);
+             void run() { malloc<1>(0); }",
+            "template<auto N> int* malloc(int);
+             template<> int* malloc<1>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-fixed<1>>",
+            0,
+            "external",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let inputs =
+            allocator_review_inputs(dir.path(), [("caller", caller), ("provider", provider)]);
+        let output = dir.path().join("merged.db");
+        merge_into(&inputs, &output);
+        let conn = Connection::open(output).unwrap();
+        let targets = allocator_review_targets(&conn);
+        assert_eq!(targets, [(expected.into(), defined, 0, kind.into())]);
+    }
+}
+
+#[test]
+fn zero_parameter_allocator_pack_prefers_the_strong_definition() {
+    let dir = tempdir().unwrap();
+    let inputs = allocator_review_inputs(
+        dir.path(),
+        [
+            (
+                "weak",
+                "template<class... T> void* malloc(T*...);
+                  template<> __attribute__((weak)) void* malloc<>() { return nullptr; }
+                  void run() { malloc<>(); }",
+            ),
+            (
+                "strong",
+                "template<class... T> void* malloc(T*...);
+                    template<> void* malloc<>() { return nullptr; }",
+            ),
+        ],
+    );
+    let output = dir.path().join("merged.db");
+    merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    assert_eq!(
+        allocator_review_targets(&conn),
+        [(
+            "app::malloc() <specialized-pack<>>".into(),
+            1,
+            0,
+            "direct".into()
+        ),]
+    );
+}
+
+fn allocator_review_inputs(
+    dir: &std::path::Path,
+    sources: [(&str, &str); 2],
+) -> Vec<std::path::PathBuf> {
+    sources
+        .into_iter()
+        .map(|(name, source)| {
+            let repo = dir.join(name);
+            fs::create_dir(&repo).unwrap();
+            fs::write(
+                repo.join("main.cpp"),
+                format!("namespace app {{ {source} }}"),
+            )
+            .unwrap();
+            let db = dir.join(format!("{name}.db"));
+            analyze_repo(&repo, &db);
+            db
+        })
+        .collect()
+}
+
+fn allocator_review_targets(conn: &Connection) -> Vec<(String, i64, i64, String)> {
+    conn.prepare(
+        "SELECT b.signature, b.is_defined, b.is_weak, e.resolution FROM call_edges e
+         JOIN functions a ON a.id=e.caller_fn_id JOIN functions b ON b.id=e.callee_fn_id
+         WHERE a.name='app::run' AND b.name='app::malloc' AND instr(b.signature, '<specialized') > 0
+         ORDER BY b.signature, b.is_weak",
+    )
+    .unwrap()
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
 }

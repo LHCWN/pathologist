@@ -482,12 +482,14 @@ primary with a trailing template pack. The fixed-arity marker also applies
 when every argument is written explicitly. ` <specialized<args>>` records
 arguments with unknown primary kind. Each list uses `?` for an unresolved
 argument and `~` for an unresolved slot supplied by a known fixed-arity
-primary. The list also includes arguments that lowering can deduce directly
-from the formal parameters. An empty recorded list uses the corresponding
+primary. The list includes arguments that lowering can deduce directly
+from the formal parameters and concrete type defaults for slots the function
+declaration cannot deduce. An empty recorded list uses the corresponding
 marker with empty inner brackets, for example ` <specialized-pack<>>`.
 An unknown list with no recorded slots uses ` <specialized>` and remains
 eligible for specialization fallback. A deduced integral argument includes
-its type, for example `1:Int` or `1:UnsignedInt`.
+its type, for example `1:Int` or `1:UnsignedInt`. Equal numeric values alone
+cannot match a typed argument to a value-only spelling across exports.
 
 Cross-database fallback requires compatible template identity. Known fixed
 and pack primaries are distinct. Legacy lists with `~` already carry
@@ -514,10 +516,9 @@ A legacy ` <specialized>` signature can participate in same-storage fallback.
 When it shares the file, source line, and compatible parameter signature of
 a known empty-pack definition, both copies remain reachable. An unknown
 argument list supplies no evidence for replacing a weak specialization.
-Older unmarked allocator signatures can
-match a marked template with the same storage and compatible bindings. For
-ordinary definitions, marked and unmarked signatures with matching storage
-and compatible bindings compete in the same strong-over-weak selection.
+Older unmarked allocator signatures retain ordinary and template candidates
+with the same storage and compatible bindings. Ordinary definitions still
+compete on strength across marked and unmarked spellings.
 
 The optional signature suffix ` [refs=...]` lists explicit parameter bindings
 in declaration order. `&` and `&&` record lvalue and rvalue references,

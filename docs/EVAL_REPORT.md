@@ -55,6 +55,14 @@ value for value (Ability Runtime's solver consumed the same 774,588
 pops at fixpoint), all 199 default checks pass, and the canonical runs
 pass the same 33 of 51 checks.
 
+The December 2–3 review fixes were rerun with the same pinned debug
+canonical setup. HiView and Camera each match the saved macOS baseline
+across 137 analysis relations, with differences confined to database
+identity and build metadata. Both solvers reached fixpoint. The same 18
+Windows-reference checks differ and the other 33 pass. Evaluation
+expectations require no adjustment for these fixes. The local reports are
+under `target/review/dec03/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from
