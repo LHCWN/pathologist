@@ -10,6 +10,7 @@
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -511,10 +512,10 @@ fn prefer_definitions<'a>(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum LinkageIdentity<'a> {
     Ordinary,
-    Specialization(&'a str),
+    Specialization(Cow<'a, str>),
     Other(&'a str),
 }
 
@@ -529,7 +530,13 @@ fn linkage_signature(
     match marker {
         None | Some("<ordinary>") => ((bare, LinkageIdentity::Ordinary), None),
         Some(marker) => match trace_ir::exported_specialization_parts(marker) {
-            Some((args, kind)) => ((bare, LinkageIdentity::Specialization(args)), kind),
+            Some((args, kind)) => (
+                (
+                    bare,
+                    LinkageIdentity::Specialization(trace_ir::specialization_argument_values(args)),
+                ),
+                kind,
+            ),
             None => ((bare, LinkageIdentity::Other(marker)), None),
         },
     }
@@ -576,6 +583,8 @@ fn definition_signatures_match(
         (Some(UNKNOWN_SPECIALIZATION), _) | (_, Some(UNKNOWN_SPECIALIZATION)) => false,
         (Some(left), Some(right)) => {
             left == right
+                || (linkage_signature(left_sig) == linkage_signature(right_sig)
+                    && trace_ir::exported_specialization_parts(left).is_some())
                 || ((mode != DefinitionMatch::Linkage
                     || padding_alias_evidenced(a, b, primaries))
                     && trace_ir::exported_specialization_padding_compatible(left, right))
@@ -656,7 +665,7 @@ fn join_padding_diagnostic_groups(
             continue;
         };
         let mut matches = fixed.iter().copied().filter(|&target| {
-            signatures[target].0 != (*storage, *identity)
+            signatures[target].0 != signatures[index].0
                 && groups[index].iter().all(|legacy| {
                     groups[target]
                         .iter()
@@ -705,12 +714,28 @@ fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> boo
         | (Some(a), Some(b @ UNKNOWN_SPECIALIZATION)) => {
             a_storage == b_storage && trace_ir::exported_specialization_arguments_compatible(a, b)
         }
+        (Some(a), Some(b))
+            if trace_ir::legacy_specialization_missing_default(a, b)
+                || trace_ir::legacy_specialization_missing_default(b, a) =>
+        {
+            a_storage == b_storage
+        }
         (Some(a), Some(b)) => {
             a == b || trace_ir::exported_specialization_arguments_compatible(a, b)
         }
         (None, None | Some("<ordinary>")) | (Some("<ordinary>"), None) => true,
         _ => a_storage == b_storage,
     }
+}
+
+fn default_completion_candidate(a: &str, b: &str) -> bool {
+    allocator_signature_parts(a)
+        .1
+        .zip(allocator_signature_parts(b).1)
+        .is_some_and(|(a, b)| {
+            trace_ir::legacy_specialization_missing_default(a, b)
+                || trace_ir::legacy_specialization_missing_default(b, a)
+        })
 }
 
 fn matching_definitions<'a>(
@@ -771,6 +796,7 @@ fn matching_definitions<'a>(
                 // A legacy unmarked call may already have selected a template.
                 // Its ordinary candidates still compete on strength below.
                 marker.is_none()
+                    || default_completion_candidate(signature, &candidate.signature)
                     || same_type.iter().all(|def| {
                         definition_signatures_match(
                             def,
@@ -1368,7 +1394,7 @@ pub fn merge_databases<P: AsRef<Path>>(
         }
 
         let mut groups: Vec<_> = defs_by_sig.into_iter().collect();
-        groups.sort_by_key(|(key, _)| *key);
+        groups.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut groups: Vec<_> = groups.into_iter().map(|(_, defs)| defs).collect();
         if trace_ir::is_allocator_name(name) {
             join_padding_diagnostic_groups(&mut groups, &primary_storages);
@@ -1608,10 +1634,22 @@ pub fn merge_databases<P: AsRef<Path>>(
                     if let Some(defs) = definitions_by_name.get(&orig_callee.name) {
                         let (candidates, is_fallback) =
                             matching_definitions(defs, &orig_callee.signature, &primary_storages);
+                        let default_fallback = candidates.iter().any(|candidate| {
+                            default_completion_candidate(&orig_callee.signature, &candidate.signature)
+                        });
                         let candidates = prefer_definitions(candidates,
                             unified_functions[(new_caller_id - 1) as usize].target_id,
-                            is_fallback, &primary_storages);
-                        if !candidates.is_empty() {
+                            is_fallback || default_fallback, &primary_storages);
+                        if default_fallback {
+                            // The older row has no value for the omitted slot.
+                            // Keep the original edge alongside possible definitions.
+                            let mut ids: Vec<_> = candidates.iter().map(|def| def.new_fn_id).collect();
+                            ids.push(fn_remap[db_idx][&edge.callee_fn_id]);
+                            ids.sort_unstable();
+                            ids.dedup();
+                            report.ambiguous_calls += 1;
+                            (ids, "ambiguous".to_string())
+                        } else if !candidates.is_empty() {
                             resolve_definition_pool(&candidates, db_idx, resolved_resolution,
                                 &primary_storages, &mut report)
                         } else if is_weak_call {

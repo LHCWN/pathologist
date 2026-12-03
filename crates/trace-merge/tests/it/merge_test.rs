@@ -6257,7 +6257,7 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
              void run() { malloc<char, int>(0); }",
             "template<class T, class U = int> int* malloc(int);
              template<> int* malloc<char>(int) { return nullptr; }",
-            "app::malloc(int) <specialized-fixed<char,int>>",
+            "app::malloc(int) <specialized-fixed<char,=int>>",
             1,
             "direct",
         ),
@@ -6309,9 +6309,50 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
              void run() { malloc<char,1>(0); }",
             "template<class T, int N = 1> int* malloc(int);
              template<> int* malloc<char>(int) { return nullptr; }",
-            "app::malloc(int) <specialized-fixed<char,1>>",
+            "app::malloc(int) <specialized-fixed<char,=1>>",
             1,
             "direct",
+        ),
+        (
+            "template<auto N> int* malloc(int&);
+             template<auto N> int* malloc(int&&);
+             template<> int* malloc<1>(int&);
+             void run(int& x) { malloc<1>(x); }",
+            "template<auto N> int* malloc(int&);
+             template<> int* malloc<1>(int&) { return nullptr; }",
+            "app::malloc(int*) <specialized-fixed<1:Int>> [refs=&]",
+            1,
+            "direct",
+        ),
+        (
+            "template<class T = int, class... Ts> int* malloc(int);
+             template<> int* malloc<long>(int);
+             void run() { malloc<long>(0); }",
+            "template<class T = int, class... Ts> int* malloc(int);
+             template<> int* malloc<>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-pack<long>>",
+            0,
+            "external",
+        ),
+        (
+            "template<class T = int, class... Ts> int* malloc(int);
+             template<> int* malloc<int>(int);
+             void run() { malloc<int>(0); }",
+            "template<class T = int, class... Ts> int* malloc(int);
+             template<> int* malloc<>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-pack<=int>>",
+            1,
+            "direct",
+        ),
+        (
+            "template<class T, class U = T, class... Ts> int* malloc(int);
+             template<> int* malloc<char,long>(int);
+             void run() { malloc<char,long>(0); }",
+            "template<class T, class U = T, class... Ts> int* malloc(int);
+             template<> int* malloc<char>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-pack<char,long>>",
+            0,
+            "external",
         ),
     ] {
         let dir = tempdir().unwrap();
@@ -6322,6 +6363,55 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
         let conn = Connection::open(output).unwrap();
         let targets = allocator_review_targets(&conn);
         assert_eq!(targets, [(expected.into(), defined, 0, kind.into())]);
+    }
+}
+
+#[test]
+fn legacy_short_allocator_signature_keeps_default_candidate_and_unresolved_edge() {
+    for (provider, default_available) in [
+        (
+            "template<> int* malloc<char>(int) { return nullptr; }",
+            true,
+        ),
+        (
+            "template<> int* malloc<char,long>(int) { return nullptr; }",
+            false,
+        ),
+        (
+            "template<> int* malloc<char,int>(int) { return nullptr; }",
+            false,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let caller = "template<class T, class U = int> int* malloc(int);
+             template<> int* malloc<char,int>(int);
+             void run() { malloc<char,int>(0); }";
+        let provider = format!("template<class T, class U = int> int* malloc(int); {provider}");
+        let inputs =
+            allocator_review_inputs(dir.path(), [("caller", caller), ("provider", &provider)]);
+        rewrite_allocator_marker(
+            &inputs[0],
+            "<specialized-fixed<char,int>>",
+            "<specialized<char>>",
+        );
+        let output = dir.path().join("merged.db");
+        merge_into(&inputs, &output);
+        let conn = Connection::open(output).unwrap();
+        let original = "app::malloc(int) <specialized<char>>".into();
+        let expected = if default_available {
+            vec![
+                (
+                    "app::malloc(int) <specialized-fixed<char,=int>>".into(),
+                    1,
+                    0,
+                    "ambiguous".into(),
+                ),
+                (original, 0, 0, "ambiguous".into()),
+            ]
+        } else {
+            vec![(original, 0, 0, "external".into())]
+        };
+        assert_eq!(allocator_review_targets(&conn), expected);
     }
 }
 
