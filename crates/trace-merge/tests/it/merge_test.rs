@@ -6354,6 +6354,37 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
             0,
             "external",
         ),
+        (
+            "template<auto N> int* malloc(int*);
+             template<auto N> int* malloc(int*&&);
+             template<> int* malloc<1>(int*);
+             void run(int* x) { malloc<1>(x); }",
+            "template<auto N> int* malloc(int*);
+             template<> int* malloc<1>(int*) { return nullptr; }",
+            "app::malloc(int*) <specialized-fixed<1:Int>> [refs=value]",
+            1,
+            "direct",
+        ),
+        (
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<long>();
+             void run() { malloc<long>(); }",
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<>() { return nullptr; }",
+            "app::malloc() <specialized-pack<long>>",
+            0,
+            "external",
+        ),
+        (
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<int>();
+             void run() { malloc<int>(); }",
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<>() { return nullptr; }",
+            "app::malloc() <specialized-pack<=int>>",
+            1,
+            "direct",
+        ),
     ] {
         let dir = tempdir().unwrap();
         let inputs =
@@ -6368,50 +6399,53 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
 
 #[test]
 fn legacy_short_allocator_signature_keeps_default_candidate_and_unresolved_edge() {
-    for (provider, default_available) in [
-        (
-            "template<> int* malloc<char>(int) { return nullptr; }",
-            true,
-        ),
-        (
-            "template<> int* malloc<char,long>(int) { return nullptr; }",
-            false,
-        ),
-        (
-            "template<> int* malloc<char,int>(int) { return nullptr; }",
-            false,
-        ),
+    for (primary_parameters, kind) in [
+        ("class T, class U = int", "fixed"),
+        ("class T, class U = int, class... Ts", "pack"),
     ] {
-        let dir = tempdir().unwrap();
-        let caller = "template<class T, class U = int> int* malloc(int);
+        let primary = format!("template<{primary_parameters}> int* malloc(int);");
+        let caller = format!(
+            "{primary}
              template<> int* malloc<char,int>(int);
-             void run() { malloc<char,int>(0); }";
-        let provider = format!("template<class T, class U = int> int* malloc(int); {provider}");
-        let inputs =
-            allocator_review_inputs(dir.path(), [("caller", caller), ("provider", &provider)]);
-        rewrite_allocator_marker(
-            &inputs[0],
-            "<specialized-fixed<char,int>>",
-            "<specialized<char>>",
+             void run() {{ malloc<char,int>(0); }}"
         );
-        let output = dir.path().join("merged.db");
-        merge_into(&inputs, &output);
-        let conn = Connection::open(output).unwrap();
-        let original = "app::malloc(int) <specialized<char>>".into();
-        let expected = if default_available {
-            vec![
-                (
-                    "app::malloc(int) <specialized-fixed<char,=int>>".into(),
-                    1,
-                    0,
-                    "ambiguous".into(),
-                ),
-                (original, 0, 0, "ambiguous".into()),
-            ]
-        } else {
-            vec![(original, 0, 0, "external".into())]
-        };
-        assert_eq!(allocator_review_targets(&conn), expected);
+        for (provider_arguments, default_available) in
+            [("char", true), ("char,long", false), ("char,int", false)]
+        {
+            let dir = tempdir().unwrap();
+            let provider = format!(
+                "{primary} template<> int* malloc<{provider_arguments}>(int) {{ return nullptr; }}"
+            );
+            let inputs =
+                allocator_review_inputs(dir.path(), [("caller", &caller), ("provider", &provider)]);
+            rewrite_allocator_marker(
+                &inputs[0],
+                &format!("<specialized-{kind}<char,int>>"),
+                "<specialized<char>>",
+            );
+            let output = dir.path().join("merged.db");
+            merge_into(&inputs, &output);
+            let conn = Connection::open(output).unwrap();
+            let original = "app::malloc(int) <specialized<char>>".into();
+            let expected = if default_available {
+                vec![
+                    (
+                        format!("app::malloc(int) <specialized-{kind}<char,=int>>"),
+                        1,
+                        0,
+                        "ambiguous".into(),
+                    ),
+                    (original, 0, 0, "ambiguous".into()),
+                ]
+            } else {
+                vec![(original, 0, 0, "external".into())]
+            };
+            assert_eq!(
+                allocator_review_targets(&conn),
+                expected,
+                "{kind}, {provider_arguments}"
+            );
+        }
     }
 }
 

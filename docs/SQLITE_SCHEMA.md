@@ -491,8 +491,10 @@ parameters to identify the primary
 when overloads are visible. A concrete slot filled from a template default
 has an `=` prefix, as in ` <specialized-fixed<char,=int>>`. Complete argument
 lists compare by value regardless of default provenance. A kindless short
-legacy list can reach a same-storage definition whose remaining slots are
-recorded defaults or omitted padding, with at least one recorded default.
+legacy list can reach a same-storage definition with a fixed or pack primary
+when its missing suffix consists of recorded defaults. A fixed primary can
+also include omitted padding in that suffix. At least one recorded default
+is required for this fallback.
 The merge retains the original target and marks those edges ambiguous
 because the legacy list supplies no concrete value for the omitted slot.
 This fallback does not establish identity for strength selection or merge

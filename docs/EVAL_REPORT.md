@@ -76,6 +76,11 @@ relations per corpus and reached fixpoint. The same 33 checks pass and
 the same 18 Windows-reference checks differ. The comparison reports are
 under `target/review/dec03-round3/canonical/`.
 
+The pointer-value and empty-pack follow-up reproduced all 137 analysis
+relations on each pinned debug canonical corpus. Both solvers reached
+fixpoint, with the same 33 passing checks and 18 Windows-reference
+differences. Reports are under `target/review/dec03-round4/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

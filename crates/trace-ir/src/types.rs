@@ -436,6 +436,21 @@ impl ReferenceParameter {
                 .zip(other.pointee_const)
                 .is_none_or(|(a, b)| a == b)
     }
+
+    /// Compare one explicit slot using written forms first. A pointer
+    /// reference can retain value storage, so its own flag cannot prove
+    /// a by-value binding. An absent flag supplies no binding evidence.
+    pub fn bindings_compatible(
+        a: (Option<Self>, Option<bool>),
+        b: (Option<Self>, Option<bool>),
+    ) -> bool {
+        match (a.0, b.0) {
+            (Some(x), Some(y)) => x.compatible_with(y),
+            (Some(_), None) => b.1 != Some(false),
+            (None, Some(_)) => a.1 != Some(false),
+            (None, None) => true,
+        }
+    }
 }
 
 const SIGNATURE_REFERENCES: &str = " [refs=";
@@ -2800,6 +2815,40 @@ fn instantiated_template(name: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn written_pointer_reference_binding_takes_precedence_over_storage() {
+        let written_reference = (
+            Some(ReferenceParameter {
+                rvalue: true,
+                is_const: Some(false),
+                pointee_const: Some(false),
+            }),
+            Some(false),
+        );
+        let value = (None, Some(false));
+        let unknown = (None, None);
+        assert!(ReferenceParameter::bindings_compatible(
+            written_reference,
+            written_reference,
+        ));
+        assert!(!ReferenceParameter::bindings_compatible(
+            written_reference,
+            value
+        ));
+        assert!(!ReferenceParameter::bindings_compatible(
+            value,
+            written_reference
+        ));
+        assert!(ReferenceParameter::bindings_compatible(
+            written_reference,
+            unknown
+        ));
+        assert!(ReferenceParameter::bindings_compatible(
+            unknown,
+            written_reference
+        ));
+    }
+
     /// An alias of an instantiation kept with its arguments names the
     /// template's class; a member of an instantiation names none.
     #[test]
