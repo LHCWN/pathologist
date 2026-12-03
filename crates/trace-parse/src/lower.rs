@@ -28422,6 +28422,7 @@ fn allocator_template_metadata(
                             .map(|&id| program.symbols.variable(id).type_id)
                     },
                     &shape.reference_forms,
+                    &shape.references,
                 )
         });
         let primary = sole_allocator_primary(program, &candidates);
@@ -28449,10 +28450,11 @@ fn allocator_template_metadata(
             let fixed_slots = deduced_types.len() - usize::from(*trailing_pack);
             let pack_known = *trailing_pack
                 && (!pack_can_deduce
-                    || (fixed_slots == 0
-                        && args.is_empty()
-                        && formal_count == 0
-                        && primary.is_some_and(|p| p.pack_positions.as_slice() == [0])));
+                    || (formal_count == 0
+                        && args.len() <= fixed_slots
+                        && primary.is_some_and(|p| {
+                            p.explicit_arity == Some(0) && p.pack_positions.as_slice() == [0]
+                        })));
             if whole_list {
                 complete = *written_arguments_complete || (pack_known && args.len() >= fixed_slots);
                 let complete_pack_prefix = pack_known
@@ -29076,6 +29078,7 @@ fn allocator_primary_formals_compatible(
     primary: &Function,
     specialized_param: impl Fn(usize) -> Option<trace_ir::TypeId>,
     specialized_references: &[Option<trace_ir::ReferenceParameter>],
+    specialized_storage: &[bool],
 ) -> bool {
     let Some(trace_ir::AllocatorTemplate::Primary { formal_types, .. }) =
         primary.allocator_template.as_deref()
@@ -29103,14 +29106,16 @@ fn allocator_primary_formals_compatible(
                                 || matches!(declared, TypeDesc::Unknown | TypeDesc::Array { .. }))
                     }
                     Fixed => {
-                        if primary
-                            .parameter_references
-                            .get(slot)
-                            .copied()
-                            .flatten()
-                            .zip(specialized_references.get(slot).copied().flatten())
-                            .is_some_and(|(a, b)| !a.compatible_with(b))
-                        {
+                        if !trace_ir::ReferenceParameter::bindings_compatible(
+                            (
+                                primary.parameter_references.get(slot).copied().flatten(),
+                                primary.reference_params.get(slot).copied(),
+                            ),
+                            (
+                                specialized_references.get(slot).copied().flatten(),
+                                specialized_storage.get(slot).copied(),
+                            ),
+                        ) {
                             return false;
                         }
                         trace_ir::same_param_type_or_unresolved(&program.types, a, b)
@@ -29146,6 +29151,7 @@ fn allocator_default_source(program: &Program, ctx: &LowerContext, callee: FnId)
                 primary,
                 |slot| explicit_params.as_ref().and_then(|params| params.get(slot)),
                 &function.parameter_references,
+                &function.reference_params,
             )
     });
     sole_allocator_primary(program, &candidates)

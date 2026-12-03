@@ -283,10 +283,10 @@ pub fn specialization_argument_values(list: &str) -> Cow<'_, str> {
     )
 }
 
-/// A kindless old spelling may omit a current fixed-arity definition's
-/// defaulted suffix. It supplies no concrete value for that suffix.
+/// A kindless old spelling may omit a current definition's defaulted
+/// suffix. It supplies no concrete value for that suffix.
 pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> bool {
-    let (Some((shorter, None)), Some((longer, Some(AllocatorPrimaryKind::Fixed)))) = (
+    let (Some((shorter, None)), Some((longer, Some(kind)))) = (
         exported_specialization_parts(shorter),
         exported_specialization_parts(longer),
     ) else {
@@ -307,7 +307,7 @@ pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> boo
     longer.all(|slot| {
         let default = slot.starts_with('=');
         has_default |= default;
-        default || slot == OMITTED_SPECIALIZATION_ARGUMENT
+        default || (kind == AllocatorPrimaryKind::Fixed && slot == OMITTED_SPECIALIZATION_ARGUMENT)
     }) && has_default
 }
 
@@ -3220,21 +3220,17 @@ impl SymbolTable {
     }
 
     fn reference_forms_alike(a: &Function, b: &Function) -> bool {
-        let form = |f: &Function, i| f.parameter_references.get(i).copied().flatten();
+        let binding = |f: &Function, i| {
+            (
+                f.parameter_references.get(i).copied().flatten(),
+                f.reference_params.get(i).copied(),
+            )
+        };
         (0..a
             .parameter_references
             .len()
             .max(b.parameter_references.len()))
-            .all(|i| {
-                match (form(a, i), form(b, i)) {
-                    (Some(x), Some(y)) => x.compatible_with(y),
-                    // A written pointer reference may use value storage. Check
-                    // the binding only on the side without a written form.
-                    (Some(_), None) => b.reference_params.get(i) != Some(&false),
-                    (None, Some(_)) => a.reference_params.get(i) != Some(&false),
-                    (None, None) => true,
-                }
-            })
+            .all(|i| crate::ReferenceParameter::bindings_compatible(binding(a, i), binding(b, i)))
     }
 
     /// Type of a parameter variable, for overload signature comparison.
