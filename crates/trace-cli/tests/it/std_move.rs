@@ -2116,8 +2116,8 @@ fn forwarding_static_member_decltype_uses_receiver_specialization() {
         r#"
 struct M { void pick() & {} void pick() && {} };
 template<class T> struct H { static M&& ref; };
-template<> struct H<int> { static M& ref; };
 using Specialized = H<int>;
+template<> struct H<int> { static M& ref; };
 void primary(H<double>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
 void specialized(Specialized* h) { std::forward<decltype(h->ref)>(h->ref).pick(); }
 "#,

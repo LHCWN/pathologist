@@ -1832,6 +1832,12 @@ fn merge_types(
         {
             dst.set_alias_type_spelling(alias, spelling);
         }
+        if let Some(owner) = src
+            .alias_class_specialization(alias)
+            .filter(|_| dst.alias_class_specialization(alias).is_none())
+        {
+            dst.set_alias_class_specialization(alias, owner);
+        }
         // The callable return category is independent of alias registration.
         // Merge it monotonically even when an earlier unit supplied the name.
         if src.alias_callable_returns_reference(alias) {

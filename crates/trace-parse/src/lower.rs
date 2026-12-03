@@ -5230,6 +5230,7 @@ fn register_typedef_alias(
         qualification: cv,
         callable_reference,
         type_spelling,
+        class_specialization,
     } = alias;
     let (reference, rvalue_reference) = match ref_kind {
         Some(true) => (true, true),
@@ -5253,6 +5254,9 @@ fn register_typedef_alias(
             if let Some(spelling) = &type_spelling {
                 program.types.set_alias_type_spelling(&name, spelling);
             }
+            if let Some(owner) = &class_specialization {
+                program.types.set_alias_class_specialization(&name, owner);
+            }
             program
                 .types
                 .set_alias_callable_reference(&name, callable_reference);
@@ -5270,6 +5274,9 @@ fn register_typedef_alias(
         program.types.register_alias_qualification(&qual, cv);
         if let Some(spelling) = &type_spelling {
             program.types.set_alias_type_spelling(&qual, spelling);
+        }
+        if let Some(owner) = &class_specialization {
+            program.types.set_alias_class_specialization(&qual, owner);
         }
         program
             .types
@@ -5289,6 +5296,9 @@ fn register_typedef_alias(
     }
     if let Some(spelling) = &type_spelling {
         program.types.set_alias_type_spelling(&alias, spelling);
+    }
+    if let Some(owner) = &class_specialization {
+        program.types.set_alias_class_specialization(&alias, owner);
     }
     program
         .types
@@ -5349,6 +5359,50 @@ fn declared_alias(
     .then(|| container_elements::type_spelling_implicit_defaults(program, ctx, source, declaration))
     .flatten()
     .map(Arc::from);
+    // Keep an alias's template-id independently of the coarse storage
+    // type. Its explicit specialization may be declared later in this unit.
+    let class_specialization = if ctx.is_cpp {
+        if let TypeDesc::Struct { name: primary, .. } = &desc {
+            let ty = peel_cpp_type_node(declaration.cached_field("type").unwrap_or(declaration));
+            let written = node_text(source, &ty);
+            if written.contains('<')
+                && template_tail(written).trim().is_empty()
+                && !primary.contains('<')
+            {
+                initializer_callee_template_leaf(ty)
+                    .and_then(|leaf| {
+                        explicit_class_specialization_key(
+                            program,
+                            ctx,
+                            source,
+                            ty,
+                            leaf,
+                            Some(primary),
+                        )
+                    })
+                    .map(Arc::from)
+            } else if !written.contains('<') {
+                let name = normalize_qualified(written);
+                if let Some(alias) = local_alias_info(ctx, &name) {
+                    alias.class_specialization.clone()
+                } else {
+                    find_alias_in_scope(program, ctx, &name, |candidate, _| {
+                        // A closer alias without a specialization hides a
+                        // farther one just as it does in ordinary lookup.
+                        program.types.resolve_alias(candidate)?;
+                        Some(program.types.alias_class_specialization(candidate).cloned())
+                    })
+                    .flatten()
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(trace_ir::InitializerAlias {
         name,
         desc,
@@ -5361,6 +5415,7 @@ fn declared_alias(
             declaration,
         ),
         type_spelling,
+        class_specialization,
     })
 }
 
@@ -8530,6 +8585,8 @@ fn register_member_prototype(
             node,
             &full_name,
             non_deduced_pack,
+            &shape,
+            &[],
         )
     })
     .flatten();
@@ -8920,7 +8977,19 @@ fn lower_function_signature(
     let allocator_template = (allocator
         && !shape.has_placeholder_parameter
         && (eff_class.is_none() || is_member_template || has_empty_template_prefix(node)))
-    .then(|| allocator_template_metadata(program, ctx, source, node, decl, &name, non_deduced_pack))
+    .then(|| {
+        allocator_template_metadata(
+            program,
+            ctx,
+            source,
+            node,
+            decl,
+            &name,
+            non_deduced_pack,
+            &shape,
+            &params[usize::from(eff_class.is_some())..],
+        )
+    })
     .flatten();
     // Only a member meets an in-class prototype, the one kind of declaration
     // that records an unresolved parameter as unknown.
@@ -17682,7 +17751,17 @@ fn lower_function_decl(
     let allocator_template = declaration
         .filter(|_| !shape.has_placeholder_parameter && is_allocator_name(&name))
         .and_then(|node| {
-            allocator_template_metadata(program, ctx, source, node, decl, &name, non_deduced_pack)
+            allocator_template_metadata(
+                program,
+                ctx,
+                source,
+                node,
+                decl,
+                &name,
+                non_deduced_pack,
+                &shape,
+                &params,
+            )
         });
     let local_defaults = ctx.current_fn.is_some().then(|| {
         program
@@ -26884,7 +26963,16 @@ fn scoped_type_desc(program: &Program, ctx: &LowerContext, name: &str) -> Option
         if global && !spelled_global && !candidate.contains("::") {
             return None;
         }
-        program.types.resolve_alias(candidate).cloned()
+        program.types.resolve_alias(candidate).map(|desc| {
+            class_alias_specialization(
+                program,
+                desc,
+                program
+                    .types
+                    .alias_class_specialization(candidate)
+                    .map(AsRef::as_ref),
+            )
+        })
     })
 }
 
@@ -28287,6 +28375,8 @@ fn allocator_template_metadata(
     decl: Node,
     name: &str,
     non_deduced_pack: bool,
+    shape: &ParamListShape,
+    explicit_params: &[VarId],
 ) -> Option<Box<trace_ir::AllocatorTemplate>> {
     if !ctx.is_cpp {
         return None;
@@ -28317,15 +28407,27 @@ fn allocator_template_metadata(
             .resolve_function_candidates(name, Some(ctx.current_file));
         // An overload with an incompatible formal arity does not prevent
         // identifying the primary this declaration completes from.
-        let formal_count = find_params(decl)
-            .map(|params| param_list_shape(program, ctx, source, params).declared());
-        if let Some(formals) = formal_count {
-            candidates.retain(|&id| {
-                allocator_primary_arity_compatible(program.symbols.function(id), formals)
-            });
-        }
+        let formal_count = shape.declared();
+        let mut args = allocator_template_arguments(program, ctx, source, arguments, None);
+        candidates.retain(|&id| {
+            let primary = program.symbols.function(id);
+            allocator_primary_arity_compatible(primary, formal_count)
+                && allocator_primary_accepts_arguments(primary, &args)
+                && allocator_primary_formals_compatible(
+                    program,
+                    primary,
+                    |slot| {
+                        explicit_params
+                            .get(slot)
+                            .map(|&id| program.symbols.variable(id).type_id)
+                    },
+                    &shape.reference_forms,
+                )
+        });
         let primary = sole_allocator_primary(program, &candidates);
-        let mut args = allocator_template_arguments(program, ctx, source, arguments, primary);
+        if primary.is_some() {
+            args = allocator_template_arguments(program, ctx, source, arguments, primary);
+        }
         let whole_list = arguments.is_none_or(|list| {
             list.named_children(&mut list.walk())
                 .filter(|n| n.cached_kind() != "comment")
@@ -28341,7 +28443,7 @@ fn allocator_template_metadata(
                         ..
                     })
                 ) || (args.is_empty()
-                    && formal_count == Some(0)
+                    && formal_count == 0
                     && primary.pack_positions.as_slice() == [0]
                     && matches!(primary.allocator_template.as_deref(), Some(trace_ir::AllocatorTemplate::Primary {
                         trailing_pack: true, deduced_types, ..
@@ -28393,6 +28495,7 @@ fn allocator_template_metadata(
     }
     let template = function_template_parameters(node)?;
     let mut deduced_types = Vec::new();
+    let mut type_parameters = Vec::new();
     let mut pack = false;
     let mut defaults = false;
     for param in template.named_children(&mut template.walk()) {
@@ -28411,6 +28514,12 @@ fn allocator_template_metadata(
             }
             _ => return None,
         }
+        type_parameters.push(matches!(
+            param.cached_kind(),
+            "type_parameter_declaration"
+                | "optional_type_parameter_declaration"
+                | "variadic_type_parameter_declaration"
+        ));
         deduced_types.push(
             param
                 .cached_field("type")
@@ -28424,9 +28533,12 @@ fn allocator_template_metadata(
         template
             .named_children(&mut template.walk())
             .filter(|param| param.cached_kind() != "comment")
-            .map(|param| {
-                let default = param.cached_field("default_type")?;
-                let name = node_text(source, &param.cached_field("name")?);
+            .enumerate()
+            .map(|(slot, param)| {
+                let default = param
+                    .cached_field("default_type")
+                    .or_else(|| param.cached_field("default_value"))?;
+                let name = node_text(source, &template_parameter_name(param)?);
                 if mentions(decl, name)
                     || declared_return_type_node(node).is_some_and(|ty| mentions(ty, name))
                     || spelling_is_dependent(
@@ -28439,9 +28551,27 @@ fn allocator_template_metadata(
                 {
                     return None;
                 }
-                let spelling =
-                    container_elements::type_spelling_node(program, ctx, source, default)?;
-                concrete_allocator_type_argument(program, spelling)
+                if type_parameters[slot] {
+                    let spelling =
+                        container_elements::type_spelling_node(program, ctx, source, default)?;
+                    return concrete_allocator_type_argument(program, spelling);
+                }
+                let ty = node_text(source, &param.cached_field("type")?);
+                if param.cached_field("declarator")?.cached_kind() != "identifier"
+                    || (!deduced_types[slot]
+                        && !matches!(
+                            primitive_scalar_desc(ty),
+                            Some(
+                                TypeDesc::Int
+                                    | TypeDesc::Short
+                                    | TypeDesc::Long
+                                    | TypeDesc::LongLong
+                            )
+                        ))
+                {
+                    return None;
+                }
+                allocator_integral_literal(program, ctx, source, default, deduced_types[slot])
             })
             .collect()
     } else {
@@ -28450,6 +28580,7 @@ fn allocator_template_metadata(
     Some(Box::new(trace_ir::AllocatorTemplate::Primary {
         template_defaults,
         deduced_types: deduced_types.into_boxed_slice(),
+        type_parameters: type_parameters.into_boxed_slice(),
         direct_type_formals: if pack {
             Box::default()
         } else {
@@ -28721,6 +28852,53 @@ fn sole_allocator_primary<'a>(program: &'a Program, candidates: &[FnId]) -> Opti
     primaries.next().filter(|_| primaries.next().is_none())
 }
 
+fn allocator_primary_accepts_arguments(
+    primary: &Function,
+    arguments: &[Option<trace_ir::AllocatorTemplateArgument>],
+) -> bool {
+    use trace_ir::AllocatorTemplateArgument::Type;
+    let Some(trace_ir::AllocatorTemplate::Primary {
+        type_parameters,
+        trailing_pack,
+        ..
+    }) = primary.allocator_template.as_deref()
+    else {
+        return true;
+    };
+    if !trailing_pack && arguments.len() > type_parameters.len() {
+        return false;
+    }
+    arguments.iter().enumerate().all(|(slot, argument)| {
+        let parameter = type_parameters
+            .get(slot)
+            .or_else(|| type_parameters.last().filter(|_| *trailing_pack));
+        parameter
+            .zip(argument.as_ref())
+            .is_none_or(|(&is_type, arg)| is_type == matches!(arg, Type(_)))
+    })
+}
+
+fn allocator_integral_literal(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    value: Node,
+    deduces_type: bool,
+) -> Option<trace_ir::AllocatorTemplateArgument> {
+    use trace_ir::AllocatorTemplateArgument::{DeducedInteger, Integer};
+    let value = peel_expression(value);
+    if value.cached_kind() != "number_literal" {
+        return None;
+    }
+    let integer = integer_constant_expression(program, ctx, source, value, 0)?;
+    if deduces_type {
+        integral_literal_type(node_text(source, &value), integer)
+            .map(|ty| DeducedInteger(integer, ty))
+    } else {
+        Some(Integer(integer))
+    }
+}
+
 fn allocator_template_arguments(
     program: &Program,
     ctx: &LowerContext,
@@ -28744,14 +28922,13 @@ fn allocator_template_arguments(
             // to ordinary conservative matching.
             let value = peel_expression(arg);
             if value.cached_kind() == "number_literal" {
-                use trace_ir::AllocatorTemplateArgument::{DeducedInteger, Integer};
-                let integer = integer_constant_expression(program, ctx, source, value, 0)?;
-                return if primary.is_some_and(|f| f.template_argument_deduces_type(slot)) {
-                    integral_literal_type(node_text(source, &value), integer)
-                        .map(|ty| DeducedInteger(integer, ty))
-                } else {
-                    Some(Integer(integer))
-                };
+                return allocator_integral_literal(
+                    program,
+                    ctx,
+                    source,
+                    value,
+                    primary.is_some_and(|f| f.template_argument_deduces_type(slot)),
+                );
             }
             // Use the alias-aware type spelling for concrete types.
             // The coarse flow type cannot distinguish unsigned, cv,
@@ -28786,9 +28963,17 @@ fn allocator_template_candidates(
     if let Some(leaf) =
         initializer_callee_template_leaf(func).filter(|&leaf| is_callee_template_id(leaf))
     {
-        let primary = sole_allocator_primary(program, &candidates);
         let arguments = callee_template_argument_list(leaf);
-        let written = allocator_template_arguments(program, ctx, source, arguments, primary);
+        let untyped = allocator_template_arguments(program, ctx, source, arguments, None);
+        candidates.retain(|&id| {
+            allocator_primary_accepts_arguments(program.symbols.function(id), &untyped)
+        });
+        let primary = sole_allocator_primary(program, &candidates);
+        let written = if primary.is_some() {
+            allocator_template_arguments(program, ctx, source, arguments, primary)
+        } else {
+            untyped
+        };
         let written_count_known = arguments.is_none_or(|list| {
             list.named_children(&mut list.walk())
                 .filter(|n| n.cached_kind() != "comment")
@@ -28874,7 +29059,8 @@ fn allocator_default_formals_align(primary: &Function) -> bool {
 fn allocator_primary_formals_compatible(
     program: &Program,
     primary: &Function,
-    specialization: &Function,
+    specialized_param: impl Fn(usize) -> Option<trace_ir::TypeId>,
+    specialized_references: &[Option<trace_ir::ReferenceParameter>],
 ) -> bool {
     let Some(trace_ir::AllocatorTemplate::Primary { formal_types, .. }) =
         primary.allocator_template.as_deref()
@@ -28884,26 +29070,20 @@ fn allocator_primary_formals_compatible(
     if !allocator_default_formals_align(primary) {
         return true;
     }
-    let (Some(primary_params), Some(specialized_params)) = (
-        program.symbols.explicit_params(primary),
-        program.symbols.explicit_params(specialization),
-    ) else {
+    let Some(primary_params) = program.symbols.explicit_params(primary) else {
         return true;
     };
     formal_types.iter().enumerate().all(|(slot, &formal)| {
         use trace_ir::AllocatorFormalType::*;
         primary_params
             .get(slot)
-            .zip(specialized_params.get(slot))
+            .zip(specialized_param(slot))
             .is_none_or(|(a, b)| {
                 let declared = program.types.get(b).desc.as_ref();
                 match formal {
                     Dependent => true,
                     DependentPointer => {
-                        specialization
-                            .parameter_references
-                            .get(slot)
-                            .is_none_or(Option::is_none)
+                        specialized_references.get(slot).is_none_or(Option::is_none)
                             && (declared.is_pointer_like()
                                 || matches!(declared, TypeDesc::Unknown | TypeDesc::Array { .. }))
                     }
@@ -28930,12 +29110,18 @@ fn allocator_default_source(program: &Program, ctx: &LowerContext, callee: FnId)
     let mut candidates = program
         .symbols
         .resolve_function_candidates(&function.name, Some(ctx.current_file));
+    let explicit_params = program.symbols.explicit_params(function);
     candidates.retain(|&id| {
         let primary = program.symbols.function(id);
         function
             .explicit_arity
             .is_none_or(|formals| allocator_primary_arity_compatible(primary, formals))
-            && allocator_primary_formals_compatible(program, primary, function)
+            && allocator_primary_formals_compatible(
+                program,
+                primary,
+                |slot| explicit_params.as_ref().and_then(|params| params.get(slot)),
+                &function.parameter_references,
+            )
     });
     sole_allocator_primary(program, &candidates)
         .filter(|primary| allocator_default_formals_align(primary))
@@ -35765,8 +35951,12 @@ fn type_desc_from_node(
             // refine supported initializers separately.
             return TypeDesc::Unknown;
         }
-        if let Some(desc) = local_alias(ctx, &raw) {
-            return desc.clone();
+        if let Some(alias) = local_alias_info(ctx, &raw) {
+            return class_alias_specialization(
+                program,
+                &alias.desc,
+                alias.class_specialization.as_deref(),
+            );
         }
         if ctx.is_cpp && !text.contains('<') {
             if let Some(desc) = container_elements::aliased_iterator(program, ctx, &raw) {
@@ -35979,7 +36169,14 @@ fn type_desc_from_node(
         let alias = text.trim();
         if !alias.contains(char::is_whitespace) && !alias.is_empty() {
             if let Some(desc) = program.types.resolve_alias(alias) {
-                return desc.clone();
+                return class_alias_specialization(
+                    program,
+                    desc,
+                    program
+                        .types
+                        .alias_class_specialization(alias)
+                        .map(AsRef::as_ref),
+                );
             }
         }
         match undeclared_class_guess(program, ctx, source, node) {
@@ -35993,6 +36190,21 @@ fn type_desc_from_node(
             None => TypeDesc::Int,
         }
     }
+}
+
+fn class_alias_specialization(program: &Program, desc: &TypeDesc, owner: Option<&str>) -> TypeDesc {
+    if let (TypeDesc::Struct { name, fields }, Some(owner)) = (desc, owner) {
+        if receiver_lookup_name(owner) == name.as_str()
+            && program.types.has_explicit_class_specialization(owner)
+            && program.types.has_specialized_reference_field(name, owner)
+        {
+            return TypeDesc::Struct {
+                name: owner.to_owned(),
+                fields: fields.clone(),
+            };
+        }
+    }
+    desc.clone()
 }
 
 /// The qualified class a C++ type name the unit cannot resolve is taken to

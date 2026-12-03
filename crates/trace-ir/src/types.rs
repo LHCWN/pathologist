@@ -415,6 +415,7 @@ pub struct InitializerAlias {
     pub qualification: CvQualification,
     pub callable_reference: bool,
     pub type_spelling: Option<Arc<str>>,
+    pub class_specialization: Option<Arc<str>>,
 }
 
 /// A namespace or file-scope using declaration visible to a member initializer.
@@ -802,6 +803,7 @@ pub struct TypeTable {
     aliases: IndexMap<String, Arc<TypeDesc>, FxBuildHasher>,
     /// C++ alias syntax distinguishes types that have the same flow shape.
     alias_type_spellings: FxHashMap<String, Arc<str>>,
+    alias_class_specializations: FxHashMap<String, Arc<str>>,
     /// Type arguments lowered where a specialization is declared. The key
     /// includes the canonical argument spelling and survives a header merge.
     template_element_types: FxHashMap<String, (Arc<TypeDesc>, CvQualification)>,
@@ -881,6 +883,7 @@ impl TypeTable {
             union_epoch: 0,
             aliases: IndexMap::default(),
             alias_type_spellings: FxHashMap::default(),
+            alias_class_specializations: FxHashMap::default(),
             template_element_types: FxHashMap::default(),
             container_specializations: None,
             container_members: None,
@@ -1273,6 +1276,7 @@ impl TypeTable {
             let shared = self.descriptors.share(desc);
             self.aliases.insert(alias.to_string(), shared);
             self.alias_type_spellings.remove(alias);
+            self.alias_class_specializations.remove(alias);
             self.alias_leaves.insert(alias_leaf_hash(alias));
             if reference {
                 self.reference_aliases.insert(alias.to_owned());
@@ -1291,6 +1295,15 @@ impl TypeTable {
     pub fn set_alias_type_spelling(&mut self, alias: &str, spelling: &Arc<str>) {
         self.alias_type_spellings
             .insert(alias.to_owned(), Arc::clone(spelling));
+    }
+
+    pub fn set_alias_class_specialization(&mut self, alias: &str, owner: &Arc<str>) {
+        self.alias_class_specializations
+            .insert(alias.to_owned(), Arc::clone(owner));
+    }
+
+    pub fn alias_class_specialization(&self, alias: &str) -> Option<&Arc<str>> {
+        self.alias_class_specializations.get(alias)
     }
 
     pub fn alias_type_spelling(&self, alias: &str) -> Option<&Arc<str>> {
@@ -1688,6 +1701,7 @@ impl TypeTable {
         self.types.shrink_to_fit();
         self.aliases.shrink_to_fit();
         self.alias_type_spellings.shrink_to_fit();
+        self.alias_class_specializations.shrink_to_fit();
         self.template_element_types.shrink_to_fit();
         // Only lowering asks; a merge rebuilds the destination's from its names.
         self.alias_leaves = FxHashSet::default();
