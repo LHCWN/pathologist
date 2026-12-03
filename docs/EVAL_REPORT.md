@@ -63,6 +63,12 @@ Windows-reference checks differ and the other 33 pass. Evaluation
 expectations require no adjustment for these fixes. The local reports are
 under `target/review/dec03/canonical/`.
 
+The follow-up for overloaded allocator primaries, integral defaults, and
+early specialization aliases reproduced the same 137 analysis relations
+per corpus, the same 33 passing checks, and the same 18 Windows-reference
+differences. Both debug canonical runs reached fixpoint. Reports are under
+`target/review/dec03-followup/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

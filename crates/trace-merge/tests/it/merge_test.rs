@@ -6271,6 +6271,48 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
             0,
             "external",
         ),
+        (
+            "template<class T> int* malloc(int);
+             template<auto N> int* malloc(int);
+             template<> int* malloc<1>(int);
+             void run() { malloc<1>(0); }",
+            "template<auto N> int* malloc(int);
+             template<> int* malloc<1>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-fixed<1:Int>>",
+            1,
+            "direct",
+        ),
+        (
+            "template<auto N> int* malloc(int);
+             template<auto N, auto M> int* malloc(int);
+             template<> int* malloc<1,2>(int);
+             void run() { malloc<1,2>(0); }",
+            "template<auto N, auto M> int* malloc(int);
+             template<> int* malloc<1,2>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-fixed<1:Int,2:Int>>",
+            1,
+            "direct",
+        ),
+        (
+            "template<class T, int N = 1> int* malloc(int);
+             template<> int* malloc<char,2>(int);
+             void run() { malloc<char,2>(0); }",
+            "template<class T, int N = 1> int* malloc(int);
+             template<> int* malloc<char>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-fixed<char,2>>",
+            0,
+            "external",
+        ),
+        (
+            "template<class T, int N = 1> int* malloc(int);
+             template<> int* malloc<char,1>(int);
+             void run() { malloc<char,1>(0); }",
+            "template<class T, int N = 1> int* malloc(int);
+             template<> int* malloc<char>(int) { return nullptr; }",
+            "app::malloc(int) <specialized-fixed<char,1>>",
+            1,
+            "direct",
+        ),
     ] {
         let dir = tempdir().unwrap();
         let inputs =

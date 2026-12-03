@@ -302,6 +302,8 @@ pub enum AllocatorTemplate {
     Primary {
         /// Parameters which deduce the type of a non-type argument.
         deduced_types: Box<[bool]>,
+        /// True for type parameters, false for non-type parameters.
+        type_parameters: Box<[bool]>,
         /// Explicit formal slots that directly spell a type template
         /// parameter, paired with the type modifiers added by the formal.
         /// Indexed by template argument.
@@ -665,6 +667,20 @@ impl Function {
                         || (!ac && a_padding.is_none() && trailing_padding(b, *b_padding, a.len())))
                     && specialization_arguments_agree(a, b)
             }
+            (
+                Some(AllocatorTemplate::Primary {
+                    type_parameters: a,
+                    deduced_types: a_deduced,
+                    trailing_pack: a_pack,
+                    ..
+                }),
+                Some(AllocatorTemplate::Primary {
+                    type_parameters: b,
+                    deduced_types: b_deduced,
+                    trailing_pack: b_pack,
+                    ..
+                }),
+            ) => a == b && a_deduced == b_deduced && a_pack == b_pack,
             (Some(AllocatorTemplate::Specialization { .. }), _)
             | (_, Some(AllocatorTemplate::Specialization { .. })) => false,
             _ => true,

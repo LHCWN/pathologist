@@ -483,8 +483,10 @@ when every argument is written explicitly. ` <specialized<args>>` records
 arguments with unknown primary kind. Each list uses `?` for an unresolved
 argument and `~` for an unresolved slot supplied by a known fixed-arity
 primary. The list includes arguments that lowering can deduce directly
-from the formal parameters and concrete type defaults for slots the function
-declaration cannot deduce. An empty recorded list uses the corresponding
+from the formal parameters and concrete type or integral-literal defaults
+for slots the function declaration cannot deduce. Lowering uses the written
+template arguments and compatible function parameters to identify the primary
+when overloads are visible. An empty recorded list uses the corresponding
 marker with empty inner brackets, for example ` <specialized-pack<>>`.
 An unknown list with no recorded slots uses ` <specialized>` and remains
 eligible for specialization fallback. A deduced integral argument includes

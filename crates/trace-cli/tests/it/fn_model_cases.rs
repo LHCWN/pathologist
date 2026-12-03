@@ -2512,6 +2512,51 @@ template<> app::Tag* app::malloc<int, long>(int, long) { return &expected; }
 }
 
 #[test]
+fn allocator_default_completion_ignores_a_primary_with_different_formals() {
+    let dir = scratch(&[
+        (
+            "caller.cpp",
+            r#"
+namespace app {
+struct Tag {};
+template<class T, class U = int> Tag* malloc(int);
+template<> Tag* malloc<char>(int);
+}
+auto* run() { return app::malloc<char>(0); }
+"#,
+        ),
+        (
+            "impl.cpp",
+            r#"
+namespace app {
+struct Tag {};
+template<class T, class U = int> Tag* malloc(int);
+template<int N> Tag* malloc(double);
+template<class T> Tag* malloc(double);
+Tag expected;
+template<> Tag* malloc<char>(int) { return &expected; }
+}
+"#,
+        ),
+    ]);
+    let program = build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let specializations: Vec<_> = program
+        .symbols
+        .functions
+        .iter()
+        .filter(|f| f.name == "app::malloc" && f.allocator_specialization_args().is_some())
+        .collect();
+    assert_eq!(specializations.len(), 1, "{specializations:?}");
+    assert!(specializations[0].is_defined, "{specializations:?}");
+    let result = analyze_builtin(&program);
+    assert!(result
+        .call_edges
+        .iter()
+        .any(|edge| edge.callee == specializations[0].id
+            && program.symbols.function(edge.caller).name == "run"));
+}
+
+#[test]
 fn allocator_specialization_matches_a_redeclaration_with_a_deduced_pointer_argument() {
     let dir = scratch(&[
         (
