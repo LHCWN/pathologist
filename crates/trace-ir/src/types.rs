@@ -1389,6 +1389,21 @@ impl TypeTable {
             .copied()
     }
 
+    /// Whether a specialized field needs its owner to distinguish its
+    /// declared reference from the primary's declaration.
+    pub fn has_specialized_reference_field(&self, primary: &str, specialization: &str) -> bool {
+        self.field_qualifications
+            .get(specialization)
+            .is_some_and(|fields| {
+                fields.iter().any(|(name, qualification)| {
+                    qualification.is_reference
+                        || self
+                            .field_qualification(primary, name)
+                            .is_some_and(|primary| primary.is_reference)
+                })
+            })
+    }
+
     pub fn note_member_initializer(
         &mut self,
         class: &str,

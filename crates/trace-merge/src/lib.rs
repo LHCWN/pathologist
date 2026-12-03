@@ -768,16 +768,20 @@ fn matching_definitions<'a>(
         // selection. Source position can still identify shared copies.
         if allocator {
             same_storage.retain(|candidate| {
-                same_type.iter().all(|def| {
-                    definition_signatures_match(
-                        def,
-                        candidate,
-                        DefinitionMatch::Candidate,
-                        primaries,
-                    )
-                }) || same_type
-                    .iter()
-                    .any(|def| same_definition_copy(def, candidate, primaries))
+                // A legacy unmarked call may already have selected a template.
+                // Its ordinary candidates still compete on strength below.
+                marker.is_none()
+                    || same_type.iter().all(|def| {
+                        definition_signatures_match(
+                            def,
+                            candidate,
+                            DefinitionMatch::Candidate,
+                            primaries,
+                        )
+                    })
+                    || same_type
+                        .iter()
+                        .any(|def| same_definition_copy(def, candidate, primaries))
             });
             same_type.extend(same_storage);
         }

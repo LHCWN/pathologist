@@ -866,6 +866,9 @@ C++-aware only where it must be — everything else reuses the C machinery.
   type and qualification, including applicable explicit qualifiers.
   Unparenthesized member access uses the member's declared type, including
   its reference category and qualifiers, for both instance and static members.
+  Static-member lookup uses the receiver's explicit class specialization when
+  known. An explicit pointer declarator on a `decltype` type supplies its own
+  forwarding category, including when recovering a pointer-to-reference spelling.
   A member's written `&&` leaves the category unresolved when its dependent
   type can still collapse to an lvalue reference.
   `std::move` and forwarding through a known

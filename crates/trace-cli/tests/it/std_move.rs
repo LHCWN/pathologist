@@ -2109,3 +2109,49 @@ template<class T> void volatile_local(S& value) {
         [(false, Some(true))],
     );
 }
+
+#[test]
+fn forwarding_static_member_decltype_uses_receiver_specialization() {
+    let (p, a) = analyze(
+        r#"
+struct M { void pick() & {} void pick() && {} };
+template<class T> struct H { static M&& ref; };
+template<> struct H<int> { static M& ref; };
+using Specialized = H<int>;
+void primary(H<double>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+void specialized(Specialized* h) { std::forward<decltype(h->ref)>(h->ref).pick(); }
+"#,
+    );
+    assert_eq!(
+        method_qualifiers(&p, &a, "primary", "M::pick"),
+        [(false, Some(true))]
+    );
+    assert_eq!(
+        method_qualifiers(&p, &a, "specialized", "M::pick"),
+        [(false, Some(false))]
+    );
+}
+
+#[test]
+fn forwarding_decltype_pointer_declarators_preserve_the_outer_category() {
+    let (p, a) = analyze(
+        r#"
+struct S {};
+void sink(S*&) {}
+void sink(S*&&) {}
+void legal(S x, S* p) { sink(std::forward<decltype(x)*>(p)); }
+// The next three template arguments are ill-formed. Exercise recovery.
+void recover_named(S& x, S* p) { sink(std::forward<decltype(x)*>(p)); }
+void recover_parenthesized(S& x, S* p) { sink(std::forward<decltype((x))*>(p)); }
+void recover_rref(S& x, S* p) { sink(std::forward<decltype(x)*&&>(p)); }
+"#,
+    );
+    for caller in [
+        "legal",
+        "recover_named",
+        "recover_parenthesized",
+        "recover_rref",
+    ] {
+        assert_reference_target(&p, &a, caller, "sink", true);
+    }
+}
