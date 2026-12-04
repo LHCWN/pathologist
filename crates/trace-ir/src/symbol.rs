@@ -265,16 +265,22 @@ pub fn specialization_argument_values(list: &str) -> Cow<'_, str> {
     )
 }
 
-/// A kindless old spelling may omit a current definition's defaulted
-/// suffix. It supplies no concrete value for that suffix.
+/// An older signature may omit defaults even when it records the primary
+/// kind. The omitted values supply fallback evidence, not linkage identity.
 pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> bool {
-    let (Some((shorter, None)), Some((longer, Some(kind)))) = (
-        exported_specialization_parts(shorter),
-        exported_specialization_parts(longer),
-    ) else {
+    let Some((longer, Some(kind))) = exported_specialization_parts(longer) else {
         return false;
     };
     if !longer.contains('=') {
+        return false;
+    }
+    if shorter == "<specialized>" {
+        return specialization_slots(longer).any(|slot| slot.starts_with('='));
+    }
+    let Some((shorter, shorter_kind)) = exported_specialization_parts(shorter) else {
+        return false;
+    };
+    if !primary_kinds_agree(shorter_kind, Some(kind)) {
         return false;
     }
     let mut longer = specialization_slots(longer);

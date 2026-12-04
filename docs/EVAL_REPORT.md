@@ -81,6 +81,11 @@ relations on each pinned debug canonical corpus. Both solvers reached
 fixpoint, with the same 33 passing checks and 18 Windows-reference
 differences. Reports are under `target/review/dec03-round4/canonical/`.
 
+The incomplete-signature and deduced-prefix follow-up reproduced the same
+137 analysis relations per corpus in the pinned debug canonical runs.
+Both solvers reached fixpoint and the same 18 Windows-reference checks
+differed. Reports are under `target/review/dec03-round5/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

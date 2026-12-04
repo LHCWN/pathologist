@@ -484,19 +484,22 @@ arguments with unknown primary kind. Each list uses `?` for an unresolved
 argument and `~` for an unresolved slot supplied by a known fixed-arity
 primary. The list includes arguments that lowering can deduce directly
 from the formal parameters and concrete type or integral-literal defaults
-for slots the function declaration cannot deduce. A defaulted prefix before
-a pack is completed when its omitted slots and the pack length are known.
+for slots the function declaration cannot deduce. A prefix before a pack
+can combine deduced and defaulted slots when all omitted prefix slots and
+the pack length are known.
 Lowering uses the written template arguments and compatible function
 parameters to identify the primary
 when overloads are visible. A concrete slot filled from a template default
 has an `=` prefix, as in ` <specialized-fixed<char,=int>>`. Complete argument
-lists compare by value regardless of default provenance. A kindless short
-legacy list can reach a same-storage definition with a fixed or pack primary
-when its missing suffix consists of recorded defaults. A fixed primary can
-also include omitted padding in that suffix. At least one recorded default
-is required for this fallback.
-The merge retains the original target and marks those edges ambiguous
-because the legacy list supplies no concrete value for the omitted slot.
+lists compare by value regardless of default provenance. A short legacy
+list can reach a same-storage definition when its recorded arguments and
+any recorded primary kind agree, and the missing suffix consists of
+recorded defaults. A fixed primary can also include omitted padding in
+that suffix. At least one recorded default is needed for this fallback.
+The unknown ` <specialized>` marker can reach a same-storage
+definition with any recorded default. The merge retains the original
+target and marks those edges ambiguous because the legacy signature supplies
+no concrete value for the omitted argument.
 This fallback does not establish identity for strength selection or merge
 diagnostics. An empty recorded list uses the corresponding
 marker with empty inner brackets, for example ` <specialized-pack<>>`.
