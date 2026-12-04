@@ -89,12 +89,14 @@ fn shape(t: &TypeDesc) -> TypeDesc {
         TypeDesc::MemberPointer {
             owner_dependent,
             qualifiers,
+            parameter_references,
             owner,
             member,
             is_function,
         } => TypeDesc::MemberPointer {
             owner_dependent: *owner_dependent,
             qualifiers: *qualifiers,
+            parameter_references: parameter_references.clone(),
             owner: owner.clone(),
             member: Box::new(shape(member)),
             is_function: *is_function,
@@ -358,6 +360,7 @@ mod member_pointer_tests {
             fields,
         };
         let member = |ty| TypeDesc::MemberPointer {
+            parameter_references: None,
             qualifiers: None,
             owner_dependent: false,
             owner: "C".into(),
@@ -371,6 +374,7 @@ mod member_pointer_tests {
             matches!(shape(&complete), TypeDesc::MemberPointer { owner, is_function: false, .. } if owner == "C")
         );
         let guessed = TypeDesc::MemberPointer {
+            parameter_references: None,
             qualifiers: None,
             owner_dependent: false,
             owner: "C".into(),

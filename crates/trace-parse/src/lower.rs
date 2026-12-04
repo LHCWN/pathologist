@@ -33,8 +33,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use trace_ir::{
     is_anonymous_tag, BoundArg, CallOccurrence, CallSite, CallSiteDetails, ContainerModels,
-    Diagnostic, DiagnosticSeverity, FieldId, FlowConstraint, FnId, Function, Linkage, Program,
-    ReturnFlow, ScalarKind, Span, StorageClass, TempKind, TypeDesc, VarId, Variable,
+    Diagnostic, DiagnosticSeverity, FieldId, FlowConstraint, FnId, Function, Linkage,
+    ParameterReference, ParameterReferenceKind, Program, ReturnFlow, ScalarKind, Span,
+    StorageClass, TempKind, TypeDesc, VarId, Variable,
 };
 use trace_ir::{is_template_literal, split_pointer_suffix, strip_trailing_cv};
 use trace_preproc::{Language, PreprocessOptions};
@@ -2725,6 +2726,7 @@ fn finalize_extern_callees(program: &mut Program) {
             explicit_arity: None,
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_reference_kinds: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -2861,6 +2863,7 @@ fn finalize_target_extern_callees(program: &mut Program) {
             is_static_member: false,
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_reference_kinds: Box::default(),
             is_virtual: false,
             is_final: false,
             is_cpp: false,
@@ -5169,7 +5172,9 @@ fn type_reference_kind(
         }
     }
     let name = normalize_qualified(ty_text);
+    // A template parameter hides an outer alias with the same spelling.
     resolve_alias_reference_kind(program, ctx, &name)
+        .filter(|_| !spelling_is_dependent(ctx, source, ty, &name, Spelling::Source))
 }
 
 fn declaration_reference_kind(
@@ -5215,19 +5220,20 @@ fn declaration_is_reference(
     source: &str,
     node: Node,
 ) -> bool {
+    !parameter_reference_keeps_pointer_value(node)
+        && declaration_reference_kind(program, ctx, source, node).is_some()
+}
+
+fn parameter_reference_keeps_pointer_value(node: Node) -> bool {
     // Pointer-reference parameters retain the IR's collapsed pointer value;
     // their written binding does not add a referent-address storage layer.
-    if is_parameter_node(node.cached_kind())
+    is_parameter_node(node.cached_kind())
         && node.cached_field("declarator").is_some_and(|decl| {
             matches!(
                 ungroup_declarator(decl).cached_kind(),
                 "pointer_declarator" | "abstract_pointer_declarator"
             )
         })
-    {
-        return false;
-    }
-    declaration_reference_kind(program, ctx, source, node).is_some()
 }
 
 fn type_is_reference_alias(program: &Program, ctx: &LowerContext, source: &str, ty: Node) -> bool {
@@ -7920,6 +7926,7 @@ fn register_member_prototype(
             explicit_arity: Some(explicit_arity),
             default_args: shape.defaults,
             reference_params: shape.references,
+            parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
             owner_unresolved: false,
             variadic: shape.variadic,
             pack_positions: shape.pack_positions,
@@ -8281,6 +8288,7 @@ fn lower_function_signature(
             ),
             default_args: shape.defaults,
             reference_params: shape.references,
+            parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
             owner_unresolved,
             variadic: shape.variadic,
             pack_positions: shape.pack_positions,
@@ -8593,6 +8601,7 @@ fn declares_fixed_parameter(source: &str, param: Node) -> bool {
 #[derive(Default)]
 struct ParamListShape {
     references: Vec<bool>,
+    reference_kinds: Vec<Option<ParameterReference>>,
     defaults: u32,
     variadic: bool,
     /// Number of parameter packs lowered as formals: `explicit_arity`
@@ -8625,8 +8634,22 @@ impl ParamListShape {
             }
         };
         if declares {
+            let kind = declaration_reference_kind(program, ctx, source, param);
+            if let Some(rvalue) = kind.filter(|_| ctx.is_cpp) {
+                let class_const = referenced_class_const(program, ctx, source, param);
+                self.reference_kinds.resize(self.references.len(), None);
+                self.reference_kinds.push(Some(ParameterReference {
+                    kind: if rvalue {
+                        ParameterReferenceKind::Rvalue
+                    } else {
+                        ParameterReferenceKind::Lvalue
+                    },
+                    binds_class: class_const.is_some(),
+                    rejects_rvalues: !rvalue && class_const == Some(false),
+                }));
+            }
             self.references
-                .push(declaration_is_reference(program, ctx, source, param));
+                .push(kind.is_some() && !parameter_reference_keeps_pointer_value(param));
         }
     }
 
@@ -8634,6 +8657,45 @@ impl ParamListShape {
     fn declared(&self) -> u32 {
         (self.references.len() - self.pack_positions.len().max(usize::from(self.variadic))) as u32
     }
+}
+
+fn referenced_class_const(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    param: Node,
+) -> Option<bool> {
+    // A pointer layer or an array/function declarator can change the referent.
+    let declarator = param.cached_field("declarator").map(ungroup_declarator);
+    let written_reference = declarator.is_some_and(declares_reference);
+    if !written_reference && declarator.is_some_and(|decl| decl.cached_kind() != "identifier") {
+        return None;
+    }
+    let ty = param.cached_field("type")?;
+    let reference_alias = type_is_reference_alias(program, ctx, source, ty);
+    if !written_reference && !reference_alias {
+        return None;
+    }
+    let name = normalize_qualified(node_text(source, &ty));
+    let desc = local_alias(ctx, &name)
+        .cloned()
+        .or_else(|| scoped_type_desc(program, ctx, &name))
+        .or_else(|| program.types.resolve_alias(&name).cloned())?;
+    // A reference alias contributes exactly one address layer. A reference
+    // to a pointer alias leaves a pointer referent after that layer is removed.
+    let referent = if reference_alias {
+        desc.pointee()?
+    } else {
+        &desc
+    };
+    (referent.is_class_like()
+        && !program.types.is_undeclared_class(referent)
+        && !spelling_is_dependent(ctx, source, ty, &name, Spelling::Source))
+    .then(|| {
+        // A const qualifier applied to a reference alias has no effect.
+        (!reference_alias && declaration_has_const(source, param))
+            || spelled_type_cv(program, ctx, &name).object_const
+    })
 }
 
 /// A parameter list's [`ParamListShape`].
@@ -9066,6 +9128,7 @@ fn auto_initializer_type(
                     receiver_is_rvalue,
                     &args,
                     &nulls,
+                    &nodes,
                 )?
             }
         }
@@ -9121,6 +9184,117 @@ fn call_arg_nodes(call: Node) -> Vec<Node> {
             .collect(),
         None => Vec::new(),
     }
+}
+
+fn named_class_lvalue(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    node: Node,
+    desc: &TypeDesc,
+) -> bool {
+    let through_reference =
+        !ctx.address_references.is_empty() && desc.pointee().is_some_and(TypeDesc::is_class_like);
+    if !ctx.is_cpp || !(desc.is_class_like() || through_reference) {
+        return false;
+    }
+    lookup_var_node(program, ctx, source, peel_expression(node))
+        .is_some_and(|var| desc.is_class_like() || ctx.address_references.contains(&var))
+}
+
+#[derive(Clone)]
+enum ClassArgument {
+    Lvalue,
+    Rvalue(Box<TypeDesc>),
+}
+
+fn class_argument_category(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    node: Node,
+    desc: &TypeDesc,
+) -> Option<ClassArgument> {
+    if !ctx.is_cpp {
+        return None;
+    }
+    let node = peel_expression(node);
+    if named_class_lvalue(program, ctx, source, node, desc) {
+        return Some(ClassArgument::Lvalue);
+    }
+    let ty = if node.cached_kind() == "compound_literal_expression" {
+        let ty = node.cached_field("type")?;
+        if spelling_is_dependent(ctx, source, ty, node_text(source, &ty), Spelling::Source) {
+            return None;
+        }
+        receiver_desc(program, ctx, source, node)?
+    } else if let Some(cast) = cast_descriptor(source, node) {
+        let spelled = node_text(source, &cast);
+        if is_spelled_lvalue_reference(program, ctx, spelled)
+            || spelling_is_dependent(ctx, source, cast, spelled, Spelling::Source)
+        {
+            return None;
+        }
+        cast_referent_desc(program, ctx, source, node)?
+    } else if node.cached_kind() == "call_expression" {
+        let func = node.cached_field("function")?;
+        if !is_name(func) {
+            return None;
+        }
+        let name = normalize_qualified(node_text(source, &func));
+        if matches!(name.as_str(), "std::move" | "::std::move") {
+            let operand = peel_expression(node.cached_field("arguments")?.named_child(0)?);
+            let var = lookup_var_node(program, ctx, source, operand)?;
+            let ty = program
+                .types
+                .get(program.symbols.variable(var).type_id)
+                .desc
+                .as_ref();
+            if ctx.address_references.contains(&var) {
+                ty.pointee()?
+            } else {
+                ty
+            }
+            .clone()
+        } else {
+            if lookup_var_node(program, ctx, source, func).is_some()
+                || spelling_is_dependent(ctx, source, func, &name, Spelling::Source)
+            {
+                return None;
+            }
+            let class = constructed_class_in_scope(program, ctx, &name)?;
+            // The construction lookup can strip an alias's specialization.
+            if program.class_templates.contains_key(&class) {
+                return None;
+            }
+            TypeDesc::Struct {
+                name: class,
+                fields: Vec::new(),
+            }
+        }
+    } else {
+        return None;
+    };
+    ty.is_class_like()
+        .then(|| ClassArgument::Rvalue(Box::new(ty)))
+}
+
+fn class_argument_categories(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    nodes: &[Node],
+    args: &[TypeDesc],
+) -> Vec<(usize, ClassArgument)> {
+    nodes
+        .iter()
+        .zip(args)
+        .enumerate()
+        .take_while(|(_, (node, _))| node.cached_kind() != "parameter_pack_expansion")
+        .filter_map(|(i, (&node, desc))| {
+            class_argument_category(program, ctx, source, node, desc).map(|value| (i, value))
+        })
+        .collect()
 }
 
 /// What a call expression's result type is decided by, before any argument
@@ -9596,6 +9770,7 @@ fn call_result_among(
     receiver_is_rvalue: Option<bool>,
     args: &[TypeDesc],
     null_constants: &[bool],
+    arg_nodes: &[Node],
 ) -> Option<TypeDesc> {
     let func = value.cached_field("function")?;
     let (candidates, by_name) = match candidates {
@@ -9672,6 +9847,7 @@ fn call_result_among(
         candidates,
         args,
         null_constants,
+        &class_argument_categories(program, ctx, source, arg_nodes, args),
         receiver_is_const,
         receiver_is_rvalue,
         spells_template_args,
@@ -9721,11 +9897,13 @@ fn callee_spells_template_args(func: Node) -> bool {
 
 /// The overloads deciding both a call's static result type and whether
 /// its value represents a reference's address.
+#[allow(clippy::too_many_arguments)]
 fn result_overloads(
     program: &Program,
     candidates: Vec<FnId>,
     args: &[TypeDesc],
     null_constants: &[bool],
+    class_arguments: &[(usize, ClassArgument)],
     receiver_is_const: Option<bool>,
     receiver_is_rvalue: Option<bool>,
     spells_template_args: bool,
@@ -9783,6 +9961,7 @@ fn result_overloads(
     };
     // The candidates left must all take the arguments and agree on one
     // return type.
+    let candidates = filter_reference_bindings(program, candidates, args, class_arguments);
     let narrowed = narrow_overloads(
         program,
         candidates,
@@ -9907,7 +10086,12 @@ fn args_compatible_prefix(program: &Program, a: FnId, b: FnId, argc: usize) -> b
         (Some(pa), Some(pb)) if pa.len() >= argc && pb.len() >= argc => (0..argc).all(|i| {
             let ref_a = fa.reference_params.get(i).copied().unwrap_or(false);
             let ref_b = fb.reference_params.get(i).copied().unwrap_or(false);
-            if ref_a != ref_b {
+            if ref_a != ref_b
+                || pa
+                    .reference_kind(i)
+                    .zip(pb.reference_kind(i))
+                    .is_some_and(|(a, b)| a != b)
+            {
                 return false;
             }
             match (pa.get(i), pb.get(i)) {
@@ -12245,6 +12429,7 @@ fn call_return_reference_category(
         candidates,
         &args,
         &null_constant_args(source, &nodes),
+        &class_argument_categories(program, ctx, source, &nodes, &args),
         receiver_is_const,
         receiver_is_rvalue,
         spells_template_args,
@@ -13150,12 +13335,14 @@ fn without_fields(desc: &TypeDesc) -> TypeDesc {
         TypeDesc::MemberPointer {
             owner_dependent,
             qualifiers,
+            parameter_references,
             owner,
             is_function,
             member,
         } => TypeDesc::MemberPointer {
             owner_dependent: *owner_dependent,
             qualifiers: *qualifiers,
+            parameter_references: parameter_references.clone(),
             owner: owner.clone(),
             is_function: *is_function,
             member: Box::new(without_fields(member)),
@@ -15930,6 +16117,7 @@ fn lower_function_decl(
         explicit_arity,
         default_args: shape.defaults,
         reference_params: shape.references,
+        parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
         owner_unresolved: false,
         variadic: shape.variadic,
         pack_positions: shape.pack_positions,
@@ -16857,6 +17045,7 @@ fn collect_call_at_node_inner(
                     member_targets_upward(program, &cls, &kind),
                     &args.arg_desc,
                     &args.null_constants,
+                    &args.class_arguments,
                     receiver_is_const(program, ctx, source, func, false),
                     Some(expr_is_rvalue(program, ctx, source, func)),
                     false,
@@ -17297,6 +17486,7 @@ fn collect_call_at_node_inner(
     // Only ranking reads the types; the sites below need the positions.
     let arg_desc = std::mem::take(&mut args.arg_desc);
     let null_constants = std::mem::take(&mut args.null_constants);
+    let class_arguments = std::mem::take(&mut args.class_arguments);
 
     // ---- Resolution ----
     // C preserves the exact legacy semantics: one scoped lookup, zero or
@@ -17328,9 +17518,10 @@ fn collect_call_at_node_inner(
         // A qualified method call (`Base::m(a)`, `Cls::Static(a)`) lands here
         // too: its `this` is not one of the arguments.
         let by_arity = filter_targets_by_argc(program, candidates, argc, &arg_desc, argc == 0);
+        let viable = filter_reference_bindings(program, by_arity, &arg_desc, &class_arguments);
         let ranked = narrow_overloads(
             program,
-            by_arity,
+            viable,
             &arg_desc,
             &null_constants,
             OverloadChoice::Edges,
@@ -17493,6 +17684,8 @@ struct CallArgs {
     /// best-effort static type of the passed expression (literals, casts,
     /// variable types, pointer decay). Used to rank same-arity C++ overloads.
     arg_desc: Vec<TypeDesc>,
+    /// Fixed argument positions with known class value categories.
+    class_arguments: Vec<(usize, ClassArgument)>,
     /// Arguments whose pointer type is only the address of a class referent
     /// (`T &r`). A `T *` or `T *&` keeps its pointer type when testing copies.
     address_reference_args: Vec<u32>,
@@ -17549,6 +17742,13 @@ impl CallArgs {
         });
         let n_desc = (n as usize).min(self.arg_desc.len());
         self.arg_desc.drain(..n_desc);
+        self.class_arguments.retain_mut(|(index, _)| {
+            let Some(shifted) = index.checked_sub(n as usize) else {
+                return false;
+            };
+            *index = shifted;
+            true
+        });
         let n_null = (n as usize).min(self.null_constants.len());
         self.null_constants.drain(..n_null);
         self.argc = self.argc.saturating_sub(n);
@@ -17564,6 +17764,7 @@ impl CallArgs {
             deref_args: Vec::new(),
             argc: 0,
             arg_desc: Vec::new(),
+            class_arguments: Vec::new(),
             address_reference_args: Vec::new(),
             ctor_set_complete: false,
             ctors_filtered_by_list: false,
@@ -17839,6 +18040,7 @@ fn collect_call_arg_nodes<'t>(
     let mut addr_of_args = Vec::new();
     let mut deref_args = Vec::new();
     let mut arg_desc = Vec::new();
+    let mut class_arguments = Vec::new();
     let mut address_reference_args = Vec::new();
     let mut null_constants = Vec::new();
     let mut arg_index = 0u32;
@@ -17871,6 +18073,11 @@ fn collect_call_arg_nodes<'t>(
                 arg
             };
             let adesc = arg_expr_type(program, ctx, source, arg);
+            if pack_at.is_none() {
+                if let Some(value) = class_argument_category(program, ctx, source, arg, &adesc) {
+                    class_arguments.push((arg_index as usize, value));
+                }
+            }
             let value = peel_expression(arg);
             if matches!(adesc, TypeDesc::Ptr(_))
                 && !ctx.address_references.is_empty()
@@ -18082,6 +18289,7 @@ fn collect_call_arg_nodes<'t>(
         deref_args,
         argc: arg_index,
         arg_desc,
+        class_arguments,
         address_reference_args,
         ctor_set_complete: !ctx.header_unit,
         ctors_filtered_by_list: false,
@@ -18361,8 +18569,7 @@ fn rank_per_class(
     cls: &str,
     kind: &trace_ir::MethodKind,
     targets: Vec<FnId>,
-    arg_desc: &[TypeDesc],
-    null_constants: &[bool],
+    args: &CallArgs,
 ) -> Vec<FnId> {
     if targets.len() <= 1 {
         return targets;
@@ -18376,25 +18583,24 @@ fn rank_per_class(
         .copied()
         .filter(|f| declared.contains(f))
         .collect();
-    if own.len() == targets.len() {
-        return narrow_overloads(
+    let rank = |candidates| {
+        let viable =
+            filter_reference_bindings(program, candidates, &args.arg_desc, &args.class_arguments);
+        narrow_overloads(
             program,
-            targets,
-            arg_desc,
-            null_constants,
+            viable,
+            &args.arg_desc,
+            &args.null_constants,
             OverloadChoice::Edges,
-        );
+        )
+    };
+    if own.len() == targets.len() {
+        return rank(targets);
     }
     if own.is_empty() {
         return targets;
     }
-    let winners = narrow_overloads(
-        program,
-        own,
-        arg_desc,
-        null_constants,
-        OverloadChoice::Edges,
-    );
+    let winners = rank(own);
     targets
         .into_iter()
         .filter(|&f| {
@@ -18410,6 +18616,52 @@ fn rank_per_class(
                     }))
         })
         .collect()
+}
+
+/// Reject reference bindings only for a known value category and the same
+/// class. Other referents may accept a temporary produced by conversion.
+fn filter_reference_bindings(
+    program: &Program,
+    candidates: Vec<FnId>,
+    args: &[TypeDesc],
+    class_arguments: &[(usize, ClassArgument)],
+) -> Vec<FnId> {
+    if candidates.len() <= 1 || class_arguments.is_empty() {
+        return candidates;
+    }
+    let viable = |&id: &FnId| {
+        let Some(params) = program
+            .symbols
+            .explicit_params(program.symbols.function(id))
+        else {
+            return true;
+        };
+        !class_arguments.iter().any(|(i, category)| {
+            let (Some(reference), Some(formal)) = (params.reference(*i), params.argument_type(*i))
+            else {
+                return false;
+            };
+            let argument = match category {
+                ClassArgument::Lvalue
+                    if reference.binds_class
+                        && reference.kind == ParameterReferenceKind::Rvalue =>
+                {
+                    args.get(*i).map(|ty| ty.pointee().unwrap_or(ty))
+                }
+                ClassArgument::Rvalue(ty) if reference.rejects_rvalues => Some(ty.as_ref()),
+                _ => None,
+            };
+            argument
+                .zip(program.types.get(formal).desc.pointee())
+                .is_some_and(|(argument, referent)| trace_ir::same_type_shape(argument, referent))
+        })
+    };
+    let kept: Vec<_> = candidates.iter().copied().filter(viable).collect();
+    if kept.is_empty() {
+        candidates
+    } else {
+        kept
+    }
 }
 
 /// What an overload choice is for, which decides how far an argument of
@@ -18765,7 +19017,10 @@ fn is_bare_callee_node(func: Node, name: &str) -> bool {
 fn has_same_signature(program: &Program, a: FnId, b: FnId) -> bool {
     let fa = program.symbols.function(a);
     let fb = program.symbols.function(b);
-    if fa.variadic != fb.variadic || fa.is_member_template != fb.is_member_template {
+    if fa.variadic != fb.variadic
+        || fa.is_member_template != fb.is_member_template
+        || !fa.parameter_reference_kinds_agree(fb)
+    {
         return false;
     }
     if !fa.is_static_member
@@ -19092,6 +19347,7 @@ fn emit_unresolved_site(
         deref_args: _,
         argc,
         arg_desc: _,
+        class_arguments: _,
         address_reference_args: _,
         ctor_set_complete: _,
         ctors_filtered_by_list: _,
@@ -19289,14 +19545,7 @@ fn emit_member_targets(
     };
     // Same-arity overloads the argument types tell apart (`Set(int)`,
     // `Set(sptr<Base>)`) are one call, as a free function's are.
-    let targets = rank_per_class(
-        program,
-        cls,
-        kind,
-        targets,
-        &args.arg_desc,
-        &args.null_constants,
-    );
+    let targets = rank_per_class(program, cls, kind, targets, &args);
     if targets.is_empty() {
         // Unknown method: keep an unresolved site; the solver synthesizes
         // an external entry (mirrors plain-identifier C behavior).
@@ -20297,6 +20546,10 @@ fn lower_class_initializer(
         source,
         values.iter().map(|value| peel_casts(source, *value)),
     );
+    // Flow collection follows the operand of a cast or std::move. Its
+    // original expression still determines how a reference can bind.
+    call_args.class_arguments =
+        class_argument_categories(program, ctx, source, values, &call_args.arg_desc);
     // Rank across own and inherited candidates before separating declaring classes.
     let candidates: Vec<_> = constructors
         .iter()
@@ -20973,6 +21226,7 @@ fn lower_copy_subobject(
             fields: Vec::new(),
         };
         args.arg_desc = vec![TypeDesc::Ptr(Box::new(desc))];
+        args.class_arguments.clear();
         args.address_reference_args = vec![0];
         if let Some(caller) = ctx.current_fn {
             emit_member_targets(
@@ -21786,6 +22040,13 @@ fn confidently_takes(program: &Program, fid: FnId, arg_desc: &[TypeDesc]) -> boo
 /// `string` under an unresolved `using namespace std` beside `std::string`.
 /// An entry without parameter variables names no types.
 fn same_signature_loosely(program: &Program, a: FnId, b: FnId) -> bool {
+    if !program
+        .symbols
+        .function(a)
+        .parameter_reference_kinds_agree(program.symbols.function(b))
+    {
+        return false;
+    }
     fn same_type(a: &TypeDesc, b: &TypeDesc) -> bool {
         match (a, b) {
             (TypeDesc::Unknown, _) | (_, TypeDesc::Unknown) => true,
@@ -22013,6 +22274,7 @@ fn lower_lambda_expression(
         explicit_arity: Some(params.len() as u32),
         default_args: 0,
         reference_params: shape.references,
+        parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
         owner_unresolved: false,
         variadic: shape.variadic,
         pack_positions: Vec::new(),
@@ -23202,6 +23464,7 @@ fn receiver_desc(
                             return None;
                         };
                         return Some(TypeDesc::MemberPointer {
+                            parameter_references: None,
                             qualifiers: None,
                             owner_dependent: false,
                             owner: declaring_owner.clone(),
@@ -23258,6 +23521,7 @@ fn receiver_desc(
                     };
                     return Some(if let Some(owner) = owner {
                         TypeDesc::MemberPointer {
+                            parameter_references: None,
                             qualifiers: Some(trace_ir::MemberFunctionQualifiers {
                                 is_const: f.is_const_member,
                                 ref_qualifier: f.ref_qualifier,
@@ -23317,6 +23581,7 @@ fn receiver_desc(
                         receiver_is_rvalue,
                         &args,
                         &nulls,
+                        &nodes,
                     )
                 }
                 None => None,
@@ -23747,6 +24012,7 @@ fn enum_operator_result(
         candidates,
         args,
         &null_constants,
+        &[],
         None,
         None,
         false,
@@ -27439,6 +27705,7 @@ fn address_flow_inner(
                     candidates,
                     &args,
                     &null_constant_args(source, &nodes),
+                    &class_argument_categories(program, ctx, source, &nodes, &args),
                     receiver_is_const,
                     receiver_is_rvalue,
                     node.cached_field("function")
@@ -29370,6 +29637,7 @@ fn call_receiver_return_cv(
         candidates,
         &args,
         &null_constants,
+        &class_argument_categories(program, ctx, source, &nodes, &args),
         receiver_is_const,
         receiver_is_rvalue,
         spells_template_args,
@@ -30539,6 +30807,7 @@ fn arrow_star_overload(
             members,
             &[known_arg_type(program, ctx, source, member)],
             &[is_null_constant(source, member)],
+            &[],
             receiver_is_const(program, ctx, source, object, false),
             is_rvalue,
             false,
@@ -32415,6 +32684,7 @@ fn refine_data_member_layers(
                                 unreachable!()
                             };
                             *desc = TypeDesc::MemberPointer {
+                                parameter_references: None,
                                 qualifiers: None,
                                 owner_dependent: member_owner_is_dependent(
                                     ctx, spelling, *node, owner,
@@ -32555,6 +32825,7 @@ fn refine_callable_pointer(
                     normalize_qualified(owner_name).trim_end_matches("::"),
                 );
                 *callable = TypeDesc::MemberPointer {
+                    parameter_references: None,
                     qualifiers: None,
                     owner_dependent: member_owner_is_dependent(ctx, spelling, n, owner_name),
                     owner,
@@ -32563,14 +32834,19 @@ fn refine_callable_pointer(
                 };
             }
         }
+        let mut member_references = None;
         if let TypeDesc::MemberPointer {
-            member, qualifiers, ..
+            member,
+            qualifiers,
+            parameter_references,
+            ..
         } = callable
         {
             if let Some(inner) = n.cached_field("declarator") {
                 *qualifiers =
                     crate::parse::member_fn_pointer_qualifiers(spelling, inner.start_byte());
             }
+            member_references = Some(parameter_references);
             callable = member;
         }
         let TypeDesc::FnPtr { params: slots, ret } = callable else {
@@ -32600,6 +32876,23 @@ fn refine_callable_pointer(
             }
             if let Some(list) = n.cached_field("parameters") {
                 let shape = param_list_shape(program, ctx, source, list);
+                if let Some(references) = member_references {
+                    let fixed = shape
+                        .pack_positions
+                        .first()
+                        .map_or(usize::MAX, |&i| i as usize);
+                    let prefix = &shape.reference_kinds[..fixed.min(shape.reference_kinds.len())];
+                    let len = prefix
+                        .iter()
+                        .rposition(Option::is_some)
+                        .map_or(0, |i| i + 1);
+                    *references = (len != 0).then(|| {
+                        prefix[..len]
+                            .iter()
+                            .map(|kind| kind.map(|r| r.kind))
+                            .collect()
+                    });
+                }
                 for param in list
                     .named_children(&mut list.walk())
                     .filter(|p| is_parameter_node(p.cached_kind()))

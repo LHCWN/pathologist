@@ -34,12 +34,14 @@ fn parameter_shape(t: &TypeDesc, guesses: &[String], types: &mut TypeTable) -> T
         TypeDesc::MemberPointer {
             owner_dependent,
             qualifiers,
+            parameter_references,
             owner,
             member,
             is_function,
         } => TypeDesc::MemberPointer {
             owner_dependent: *owner_dependent,
             qualifiers: *qualifiers,
+            parameter_references: parameter_references.clone(),
             owner: owner.clone(),
             member: Box::new(parameter_shape(member, guesses, types)),
             is_function: *is_function,
@@ -130,6 +132,7 @@ pub fn link_graph_facts_in_targets(
             is_static_member: f.static_member,
             default_args: 0,
             reference_params: vec![],
+            parameter_reference_kinds: Box::default(),
             is_virtual: f.virtual_member,
             is_final: f.final_member,
             is_cpp: true,
@@ -564,6 +567,7 @@ mod tests {
             };
             let original = TypeDesc::Array {
                 elem: Box::new(TypeDesc::MemberPointer {
+                    parameter_references: None,
                     qualifiers: None,
                     owner_dependent: false,
                     owner: "C".into(),

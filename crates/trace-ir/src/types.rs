@@ -52,6 +52,9 @@ pub enum TypeDesc {
         is_function: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         qualifiers: Option<MemberFunctionQualifiers>,
+        /// Known reference kinds of explicit parameters, excluding the owner slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parameter_references: Option<Arc<[Option<crate::ParameterReferenceKind>]>>,
         member: Box<TypeDesc>,
     },
     FnPtr {
@@ -61,6 +64,13 @@ pub enum TypeDesc {
         /// Ellipsis marks a declared variadic tail with a required fixed prefix.
         params: Vec<TypeDesc>,
     },
+}
+
+pub(crate) fn member_parameter_references_agree(a: &TypeDesc, b: &TypeDesc) -> bool {
+    a.member_parameter_references()
+        .iter()
+        .zip(b.member_parameter_references())
+        .all(|(&a, &b)| a.zip(b).is_none_or(|(a, b)| a == b))
 }
 
 impl TypeDesc {
@@ -132,6 +142,19 @@ impl TypeDesc {
                 inner.member_function_qualifiers()
             }
             _ => None,
+        }
+    }
+
+    pub fn member_parameter_references(&self) -> &[Option<crate::ParameterReferenceKind>] {
+        match self {
+            Self::MemberPointer {
+                parameter_references,
+                ..
+            } => parameter_references.as_deref().unwrap_or_default(),
+            Self::Ptr(inner) | Self::Array { elem: inner, .. } => {
+                inner.member_parameter_references()
+            }
+            _ => &[],
         }
     }
 
@@ -2295,6 +2318,7 @@ pub fn may_name_same_type(a: &TypeDesc, b: &TypeDesc) -> bool {
                 is_function: fx,
                 member: mx,
                 qualifiers: qx,
+                ..
             },
             TypeDesc::MemberPointer {
                 owner_dependent: dy,
@@ -2302,10 +2326,12 @@ pub fn may_name_same_type(a: &TypeDesc, b: &TypeDesc) -> bool {
                 is_function: fy,
                 member: my,
                 qualifiers: qy,
+                ..
             },
         ) => {
             dx == dy
                 && qx.zip(*qy).is_none_or(|(a, b)| a == b)
+                && member_parameter_references_agree(a, b)
                 && same_or_requalified(x, y)
                 && fx == fy
                 && may_name_same_type(mx, my)
@@ -2511,6 +2537,7 @@ fn same_type_shape_inner(a: &TypeDesc, b: &TypeDesc, unresolved_matches: bool) -
                 is_function: fx,
                 member: mx,
                 qualifiers: qx,
+                ..
             },
             TypeDesc::MemberPointer {
                 owner_dependent: dy,
@@ -2518,10 +2545,12 @@ fn same_type_shape_inner(a: &TypeDesc, b: &TypeDesc, unresolved_matches: bool) -
                 is_function: fy,
                 member: my,
                 qualifiers: qy,
+                ..
             },
         ) => {
             dx == dy
                 && (qx == qy || (unresolved_matches && (qx.is_none() || qy.is_none())))
+                && member_parameter_references_agree(a, b)
                 && x.trim_start_matches("::") == y.trim_start_matches("::")
                 && fx == fy
                 && same_type_shape_inner(mx, my, unresolved_matches)
@@ -3736,6 +3765,7 @@ mod member_pointer_tests {
             (true, callable.clone()),
         ] {
             let pointer = TypeDesc::MemberPointer {
+                parameter_references: None,
                 qualifiers: None,
                 owner_dependent: false,
                 owner: "Owner".into(),
@@ -3763,6 +3793,7 @@ mod member_pointer_tests {
     #[test]
     fn member_pointer_identity_keeps_owner_category_and_member_type() {
         let member = |owner: &str, is_function, ty| TypeDesc::MemberPointer {
+            parameter_references: None,
             qualifiers: None,
             owner_dependent: false,
             owner: owner.into(),

@@ -19,6 +19,7 @@ void caller(C *p) { auto pm = &C::hit; (p->*pm)(1); }
     assert!(p.member_pointer_signature_admits(callee, signature, false));
     assert!(p.reinterpreted_member_pointer_signature_admits(callee, signature));
     let member = trace_ir::TypeDesc::MemberPointer {
+        parameter_references: None,
         qualifiers: None,
         owner_dependent: false,
         owner: "Other".into(),
