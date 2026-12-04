@@ -212,10 +212,13 @@ impl FlowConstraint {
             | FlowConstraint::StringConst { dst, .. }
             | FlowConstraint::NullPointer { dst } => (dst, None),
         };
-        std::iter::once(first).chain(second).chain(
-            self.initializer_calls()
-                .flat_map(|(_, args)| args.iter().map(|&(_, var)| var)),
-        ).chain(self.held_vars())
+        std::iter::once(first)
+            .chain(second)
+            .chain(
+                self.initializer_calls()
+                    .flat_map(|(_, args)| args.iter().map(|&(_, var)| var)),
+            )
+            .chain(self.held_vars())
     }
 
     /// Selected initializer declarations and the actuals associated with each.

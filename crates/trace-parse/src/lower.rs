@@ -8249,9 +8249,11 @@ fn register_member_prototype(
             node,
             node,
             &full_name,
-            non_deduced_pack,
-            &shape,
-            &[],
+            AllocatorParameters {
+                shape: &shape,
+                explicit_params: &[],
+                non_deduced_pack,
+            },
         )
     })
     .flatten();
@@ -8649,9 +8651,11 @@ fn lower_function_signature(
             node,
             decl,
             &name,
-            non_deduced_pack,
-            &shape,
-            &params[usize::from(eff_class.is_some())..],
+            AllocatorParameters {
+                shape: &shape,
+                explicit_params: &params[usize::from(eff_class.is_some())..],
+                non_deduced_pack,
+            },
         )
     })
     .flatten();
@@ -17189,9 +17193,11 @@ fn lower_function_decl(
                 node,
                 decl,
                 &name,
-                non_deduced_pack,
-                &shape,
-                &params,
+                AllocatorParameters {
+                    shape: &shape,
+                    explicit_params: &params,
+                    non_deduced_pack,
+                },
             )
         });
     let local_defaults = ctx.current_fn.is_some().then(|| {
@@ -27718,6 +27724,12 @@ fn emit_call_return(
     ctx.call_return_dst.borrow_mut().insert(call_node.id(), dst);
 }
 
+struct AllocatorParameters<'a> {
+    shape: &'a ParamListShape,
+    explicit_params: &'a [VarId],
+    non_deduced_pack: bool,
+}
+
 /// Abbreviated templates are handled by the template flag alone, since the
 /// written parameter list omits their implicit template parameters.
 fn allocator_template_metadata(
@@ -27727,10 +27739,13 @@ fn allocator_template_metadata(
     node: Node,
     decl: Node,
     name: &str,
-    non_deduced_pack: bool,
-    shape: &ParamListShape,
-    explicit_params: &[VarId],
+    params: AllocatorParameters<'_>,
 ) -> Option<Box<trace_ir::AllocatorTemplate>> {
+    let AllocatorParameters {
+        shape,
+        explicit_params,
+        non_deduced_pack,
+    } = params;
     if !ctx.is_cpp {
         return None;
     }

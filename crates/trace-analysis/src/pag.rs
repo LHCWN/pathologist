@@ -6,8 +6,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::sync::Arc;
 use trace_ir::{
-    BindTarget, BoundArg, CallReturnBinding, CallSite, ContainerOwner, FieldId, FlowConstraint, FnId, LocId,
-    PagNodeId, Program, ReturnFlow, StorageClass, TargetId, TypeDesc, TypeId, VarId,
+    BindTarget, BoundArg, CallReturnBinding, CallSite, ContainerOwner, FieldId, FlowConstraint,
+    FnId, LocId, PagNodeId, Program, ReturnFlow, StorageClass, TargetId, TypeDesc, TypeId, VarId,
 };
 
 /// What a `Bound` location binds ([`Pag::bound_callables`]): the callable

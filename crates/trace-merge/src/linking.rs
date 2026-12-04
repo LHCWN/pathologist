@@ -431,7 +431,15 @@ mod tests {
                     target_id: f.target_id,
                 });
             }
-            reconstruct(&facts, &functions, &[(1, 2), (2, 1)], &defs, &[], &mut edges).unwrap();
+            reconstruct(
+                &facts,
+                &functions,
+                &[(1, 2), (2, 1)],
+                &defs,
+                &[],
+                &mut edges,
+            )
+            .unwrap();
             let recovered = edges.iter().filter(|e| e.callee_fn_id == 3).count();
             assert_eq!(recovered, if admitted { 2 } else { 0 }, "{target:?}");
         }

@@ -551,11 +551,7 @@ enum DefinitionMatch {
     SharedSource,
 }
 
-fn equivalent_definitions(
-    a: &DefRecord,
-    b: &DefRecord,
-    primaries: &[FxHashSet<String>],
-) -> bool {
+fn equivalent_definitions(a: &DefRecord, b: &DefRecord, primaries: &[FxHashSet<String>]) -> bool {
     definition_signatures_match(a, b, DefinitionMatch::Linkage, primaries)
 }
 
@@ -585,8 +581,7 @@ fn definition_signatures_match(
             left == right
                 || (linkage_signature(left_sig) == linkage_signature(right_sig)
                     && trace_ir::exported_specialization_parts(left).is_some())
-                || ((mode != DefinitionMatch::Linkage
-                    || padding_alias_evidenced(a, b, primaries))
+                || ((mode != DefinitionMatch::Linkage || padding_alias_evidenced(a, b, primaries))
                     && trace_ir::exported_specialization_padding_compatible(left, right))
         }
         _ => linkage_signature(left_sig).0 == linkage_signature(right_sig).0,
@@ -605,11 +600,7 @@ fn definition_signatures_match(
 /// candidate. When both inputs declare an in-storage primary at the storage,
 /// or neither does, the kindless row belongs to the same primary family as
 /// the recorded kind and the alias stands.
-fn padding_alias_evidenced(
-    a: &DefRecord,
-    b: &DefRecord,
-    primaries: &[FxHashSet<String>],
-) -> bool {
+fn padding_alias_evidenced(a: &DefRecord, b: &DefRecord, primaries: &[FxHashSet<String>]) -> bool {
     let storage = allocator_signature_parts(&a.signature).0;
     let in_storage = |db_idx: usize| {
         primaries
@@ -641,10 +632,7 @@ fn one_linkage_signature(pool: &[&DefRecord], primaries: &[FxHashSet<String>]) -
 /// Inputs that disagree about an in-storage primary at the specialization's
 /// storage keep the legacy group separate: the rows can be distinct symbols,
 /// not spellings of one function.
-fn join_padding_diagnostic_groups(
-    groups: &mut [Vec<&DefRecord>],
-    primaries: &[FxHashSet<String>],
-) {
+fn join_padding_diagnostic_groups(groups: &mut [Vec<&DefRecord>], primaries: &[FxHashSet<String>]) {
     use trace_ir::AllocatorPrimaryKind::Fixed;
     let signatures: Vec<_> = groups
         .iter()
@@ -827,11 +815,7 @@ fn same_source_position(a: &DefRecord, b: &DefRecord) -> bool {
         && (a.line_start > 0 || a.new_fn_id == b.new_fn_id)
 }
 
-fn same_definition_copy(
-    a: &DefRecord,
-    b: &DefRecord,
-    primaries: &[FxHashSet<String>],
-) -> bool {
+fn same_definition_copy(a: &DefRecord, b: &DefRecord, primaries: &[FxHashSet<String>]) -> bool {
     same_source_position(a, b)
         && definition_signatures_match(a, b, DefinitionMatch::SharedSource, primaries)
 }
@@ -1161,8 +1145,7 @@ pub fn merge_databases<P: AsRef<Path>>(
     // the other input declares no such primary, the two databases disagree
     // about the row's family and omitted fixed-arity padding cannot alias
     // the spellings for strength selection.
-    let mut primary_storages: Vec<FxHashSet<String>> =
-        vec![FxHashSet::default(); inputs.len()];
+    let mut primary_storages: Vec<FxHashSet<String>> = vec![FxHashSet::default(); inputs.len()];
     // Cache per-DB functions by old id for call edge lookup
     let mut per_db_functions: Vec<FxHashMap<i64, DbFunction>> =
         vec![FxHashMap::default(); inputs.len()];
