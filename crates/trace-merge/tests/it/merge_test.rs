@@ -6385,6 +6385,26 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
             1,
             "direct",
         ),
+        (
+            "template<class T, class U = int, class... Ts> int* malloc(T);
+             template<> int* malloc<char,long>(char);
+             void run() { malloc<char,long>('x'); }",
+            "template<class T, class U = int, class... Ts> int* malloc(T);
+             template<> int* malloc<>(char) { return nullptr; }",
+            "app::malloc(char) <specialized-pack<char,long>>",
+            0,
+            "external",
+        ),
+        (
+            "template<class T, class U = int, class... Ts> int* malloc(T);
+             template<> int* malloc<char,int>(char);
+             void run() { malloc<char,int>('x'); }",
+            "template<class T, class U = int, class... Ts> int* malloc(T);
+             template<> int* malloc<>(char) { return nullptr; }",
+            "app::malloc(char) <specialized-pack<char,=int>>",
+            1,
+            "direct",
+        ),
     ] {
         let dir = tempdir().unwrap();
         let inputs =
@@ -6399,9 +6419,18 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
 
 #[test]
 fn legacy_short_allocator_signature_keeps_default_candidate_and_unresolved_edge() {
-    for (primary_parameters, kind) in [
-        ("class T, class U = int", "fixed"),
-        ("class T, class U = int, class... Ts", "pack"),
+    for (primary_parameters, kind, legacy_marker) in [
+        ("class T, class U = int", "fixed", "<specialized<char>>"),
+        (
+            "class T, class U = int, class... Ts",
+            "pack",
+            "<specialized<char>>",
+        ),
+        (
+            "class T, class U = int, class... Ts",
+            "pack",
+            "<specialized-pack<char>>",
+        ),
     ] {
         let primary = format!("template<{primary_parameters}> int* malloc(int);");
         let caller = format!(
@@ -6421,12 +6450,12 @@ fn legacy_short_allocator_signature_keeps_default_candidate_and_unresolved_edge(
             rewrite_allocator_marker(
                 &inputs[0],
                 &format!("<specialized-{kind}<char,int>>"),
-                "<specialized<char>>",
+                legacy_marker,
             );
             let output = dir.path().join("merged.db");
             merge_into(&inputs, &output);
             let conn = Connection::open(output).unwrap();
-            let original = "app::malloc(int) <specialized<char>>".into();
+            let original = format!("app::malloc(int) {legacy_marker}");
             let expected = if default_available {
                 vec![
                     (
@@ -6447,6 +6476,48 @@ fn legacy_short_allocator_signature_keeps_default_candidate_and_unresolved_edge(
             );
         }
     }
+}
+
+#[test]
+fn legacy_unknown_allocator_default_keeps_the_unresolved_edge() {
+    let dir = tempdir().unwrap();
+    let inputs = allocator_review_inputs(
+        dir.path(),
+        [
+            (
+                "caller",
+                "template<class T = long> int* malloc(int);
+             template<> int* malloc<long>(int);
+             void run() { malloc<long>(0); }",
+            ),
+            (
+                "provider",
+                "template<class T = int> int* malloc(int);
+             template<> int* malloc<>(int) { return nullptr; }",
+            ),
+        ],
+    );
+    rewrite_allocator_marker(&inputs[0], "<specialized-fixed<long>>", "<specialized>");
+    let output = dir.path().join("merged.db");
+    merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    assert_eq!(
+        allocator_review_targets(&conn),
+        [
+            (
+                "app::malloc(int) <specialized-fixed<=int>>".into(),
+                1,
+                0,
+                "ambiguous".into()
+            ),
+            (
+                "app::malloc(int) <specialized>".into(),
+                0,
+                0,
+                "ambiguous".into()
+            ),
+        ]
+    );
 }
 
 #[test]

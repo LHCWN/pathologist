@@ -28457,30 +28457,33 @@ fn allocator_template_metadata(
                         })));
             if whole_list {
                 complete = *written_arguments_complete || (pack_known && args.len() >= fixed_slots);
-                let complete_pack_prefix = pack_known
-                    && template_defaults
-                        .get(args.len()..fixed_slots)
-                        .is_some_and(|defaults| defaults.iter().all(Option::is_some));
-                if args.len() < fixed_slots && (!trailing_pack || complete_pack_prefix) {
+                if args.len() < fixed_slots && (!trailing_pack || pack_known) {
                     let written = args.len();
-                    let suffix = deduced_allocator_argument_suffix(
+                    let deduced = deduced_allocator_argument_suffix(
                         program, ctx, source, decl, primary, written,
                     )
                     .unwrap_or_default();
-                    if !trailing_pack {
-                        padded_from = Some(written);
+                    let mut filled_defaults = Vec::new();
+                    let suffix: Vec<_> = (written..fixed_slots)
+                        .map(|slot| {
+                            if let Some(arg) = deduced.get(slot - written).cloned().flatten() {
+                                return Some(arg);
+                            }
+                            let default = template_defaults.get(slot).cloned().flatten();
+                            if default.is_some() {
+                                filled_defaults.push(slot);
+                            }
+                            default
+                        })
+                        .collect();
+                    if !trailing_pack || suffix.iter().all(Option::is_some) {
+                        if !trailing_pack {
+                            padded_from = Some(written);
+                        }
+                        args.extend(suffix);
+                        defaulted_slots = filled_defaults;
+                        complete = args.iter().all(Option::is_some);
                     }
-                    args.extend((written..fixed_slots).map(|slot| {
-                        if let Some(arg) = suffix.get(slot - written).cloned().flatten() {
-                            return Some(arg);
-                        }
-                        let default = template_defaults.get(slot).cloned().flatten();
-                        if default.is_some() {
-                            defaulted_slots.push(slot);
-                        }
-                        default
-                    }));
-                    complete = args.iter().all(Option::is_some);
                 }
             }
         }
@@ -28597,11 +28600,7 @@ fn allocator_template_metadata(
         template_defaults,
         deduced_types: deduced_types.into_boxed_slice(),
         type_parameters: type_parameters.into_boxed_slice(),
-        direct_type_formals: if pack {
-            Box::default()
-        } else {
-            direct_allocator_type_formals(source, decl, template)
-        },
+        direct_type_formals: direct_allocator_type_formals(source, decl, template),
         formal_types: find_params(decl).map_or_else(Box::default, |params| {
             use trace_ir::AllocatorFormalType::*;
             let enclosing: Vec<_> = ancestors(ctx, decl).collect();
@@ -28653,7 +28652,8 @@ fn allocator_template_metadata(
 
 /// Normalize a deduction such as `malloc<int>(int, long)` against
 /// `template<class T, class U> malloc(T, U)`. More complex deductions and
-/// packs keep their written arguments.
+/// pack expansions keep their written arguments. A fixed parameter after a
+/// function pack has no stable position in the specialization's signature.
 fn direct_allocator_type_formals(
     source: &str,
     decl: Node,
@@ -28676,6 +28676,7 @@ fn direct_allocator_type_formals(
             params
                 .named_children(&mut params.walk())
                 .filter(|formal| formal.cached_kind() != "comment")
+                .take_while(|formal| formal.cached_kind() != "variadic_parameter_declaration")
                 .enumerate()
                 .find_map(|(slot, formal)| {
                     let (ty, deduction) = direct_allocator_parameter_type(source, formal)?;
