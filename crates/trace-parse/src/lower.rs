@@ -28458,6 +28458,7 @@ fn allocator_template_metadata(
             template_defaults,
             trailing_pack,
             pack_can_deduce,
+            direct_pointer_pack,
             written_arguments_complete,
             ..
         }) = primary.and_then(|primary| primary.allocator_template.as_deref())
@@ -28471,8 +28472,13 @@ fn allocator_template_metadata(
                             p.explicit_arity == Some(0) && p.pack_positions.as_slice() == [0]
                         })));
             if whole_list {
+                let deduced_pack = direct_pointer_pack.and_then(|start| {
+                    deduced_allocator_pointer_pack(program, ctx, source, decl, start)
+                });
                 complete = *written_arguments_complete || (pack_known && args.len() >= fixed_slots);
-                if args.len() < fixed_slots && (!trailing_pack || pack_known) {
+                if args.len() < fixed_slots
+                    && (!trailing_pack || pack_known || deduced_pack.is_some())
+                {
                     let written = args.len();
                     let deduced = deduced_allocator_argument_suffix(
                         program, ctx, source, decl, primary, written,
@@ -28497,6 +28503,18 @@ fn allocator_template_metadata(
                         }
                         args.extend(suffix);
                         defaulted_slots = filled_defaults;
+                        complete = args.iter().all(Option::is_some);
+                    }
+                }
+                if let Some((pack, written)) = deduced_pack.zip(args.get(fixed_slots..)) {
+                    if pack.len() >= written.len()
+                        && written
+                            .iter()
+                            .zip(&pack)
+                            .all(|(a, b)| a.as_ref() == Some(b))
+                    {
+                        let count = written.len();
+                        args.extend(pack.into_iter().skip(count).map(Some));
                         complete = args.iter().all(Option::is_some);
                     }
                 }
@@ -28616,6 +28634,7 @@ fn allocator_template_metadata(
         deduced_types: deduced_types.into_boxed_slice(),
         type_parameters: type_parameters.into_boxed_slice(),
         direct_type_formals: direct_allocator_type_formals(source, decl, template),
+        direct_pointer_pack: direct_allocator_pointer_pack(source, decl, template, shape),
         formal_types: find_params(decl).map_or_else(Box::default, |params| {
             use trace_ir::AllocatorFormalType::*;
             let enclosing: Vec<_> = ancestors(ctx, decl).collect();
@@ -28663,6 +28682,71 @@ fn allocator_template_metadata(
                 Spelling::Source,
             ),
     }))
+}
+
+/// Recognize a single trailing function pack made of pointers to the
+/// trailing type pack. The pinned grammar recovers the written star as an
+/// ERROR node, so read that exact token without treating other recovery as
+/// evidence about the expansion.
+fn direct_allocator_pointer_pack(
+    source: &str,
+    decl: Node,
+    template: Node,
+    shape: &ParamListShape,
+) -> Option<usize> {
+    let [start] = shape.pack_positions.as_slice() else {
+        return None;
+    };
+    if *start != shape.declared() {
+        return None;
+    }
+    let template_pack = template
+        .named_children(&mut template.walk())
+        .filter(|child| child.cached_kind() != "comment")
+        .last()
+        .filter(|child| child.cached_kind() == "variadic_type_parameter_declaration")?;
+    let name = template_parameter_name(template_pack)?;
+    let params = find_params(decl)?;
+    let formal = params
+        .named_children(&mut params.walk())
+        .filter(|child| child.cached_kind() != "comment")
+        .last()
+        .filter(|child| child.cached_kind() == "variadic_parameter_declaration")?;
+    let ty = formal.cached_field("type")?;
+    let pack = formal.cached_field("declarator")?;
+    (node_text(source, &ty) == node_text(source, &name)
+        && pack.cached_kind() == "variadic_declarator"
+        && source[ty.end_byte()..pack.start_byte()].trim() == "*"
+        && formal.named_children(&mut formal.walk()).all(|child| {
+            child == ty
+                || child == pack
+                || child.cached_kind() == "comment"
+                || (child.is_error() && node_text(source, &child) == "*")
+        }))
+    .then_some(*start as usize)
+}
+
+fn deduced_allocator_pointer_pack(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    decl: Node,
+    start: usize,
+) -> Option<Vec<trace_ir::AllocatorTemplateArgument>> {
+    let params = find_params(decl)?;
+    params
+        .named_children(&mut params.walk())
+        .filter(|param| param.cached_kind() != "comment")
+        .skip(start)
+        .map(|formal| {
+            if formal.has_error() || !declares_fixed_parameter(source, formal) {
+                return None;
+            }
+            let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
+            let pointee = spelling.strip_suffix('*')?.trim_end();
+            concrete_allocator_type_argument(program, pointee.to_owned())
+        })
+        .collect()
 }
 
 /// Normalize a deduction such as `malloc<int>(int, long)` against
