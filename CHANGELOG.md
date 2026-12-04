@@ -4,6 +4,35 @@ All notable changes to `trace` are documented in this file.
 
 ## Unreleased
 
+### Cover standard headers behind external headers in the canonical prelude
+
+The canonical preamble scan read only project sources and headers. A standard
+header reached through an external SDK header (for example `<windows.h>`
+through a vendored `<uv.h>`) therefore stayed uncovered; because canonical
+indexing keeps `separate_system_headers` off, its whole compiler-root closure
+was inlined into every project header and translation unit that included the
+SDK header, greatly enlarging their expansion text and line maps. The scan now
+follows project and external includes transitively, including quoted
+spellings that resolve into the compiler roots, with the run's own search
+paths, and admits only the angle spellings whose real resolution names the
+compiler-default copy, so a shadowing SDK copy is followed instead and the
+standard headers behind it become prelude entries covered by the closure. A
+quoted spelling adds no preamble line itself; one written in a header is
+followed for its nested includes, while one written directly in a translation
+unit stays inline. Followed headers read the effective preprocessing text
+cache first, so replacement and virtual headers win over the graph's
+on-disk snapshot. Repeated identical lookup spellings are visited once,
+distinct aliases keep their own lookup context, and a canonical file
+repeating on the current include path ends the cycle. Observed external
+inputs are reported before a text-decoding failure. The C++ standard-library
+tree is not raw-walked,
+`# include` with a separating space is recognized, and transitively reached
+spellings are appended after the project's own angle spellings to preserve
+the baseline include order. Each distinct spelling's search-list result is
+memoized, so the scan walks the include directories once per spelling rather
+than once per occurrence. See
+[Canonical system-header prelude](docs/CANONICAL_SYSTEM_PRELUDE.md).
+
 ### Track nested container elements
 
 Callback and pointer values stored in nested modeled containers now reach

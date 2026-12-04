@@ -30,7 +30,6 @@ hashbrown = { version = "0.17", default-features = false }
 clap = { version = "4", features = ["derive"] }
 indexmap = { version = "2", features = ["serde"] }
 mimalloc = "0.1"
-petgraph = "0.7"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustc-hash = "2"

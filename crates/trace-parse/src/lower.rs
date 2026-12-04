@@ -29,6 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use trace_ir::{
@@ -977,9 +978,14 @@ fn build_program_inner(
             // mock of a standard spelling nor an explicit system tree enters
             // the shared declarations or the macro closure.
             let roots = inline.compiler_system_include_paths.clone();
-            let Some((preamble, scratch)) =
-                canonical_system_preamble(&include_graph, &sources, &roots, language)
-            else {
+            let Some((preamble, scratch)) = canonical_system_preamble(
+                &include_graph,
+                &sources,
+                &roots,
+                language,
+                &inline,
+                &files,
+            ) else {
                 continue;
             };
             inline.include_paths.clear();
@@ -3232,14 +3238,162 @@ fn project_preprocess_opts(
     eff
 }
 
-fn angle_includes(text: &str) -> impl Iterator<Item = &str> {
+/// `#include` spellings in raw text, with whether the spelling was quoted.
+/// This is the preamble scan's over-approximation: it reads lines before
+/// preprocessing, so includes in inactive arms and comments count too.
+fn raw_includes(text: &str) -> impl Iterator<Item = (bool, &str)> {
     text.lines().filter_map(|line| {
         let line = line.trim_start();
-        let rest = line.strip_prefix("#include")?.trim_start();
-        let inner = rest.strip_prefix('<')?;
-        let end = inner.find('>')?;
-        Some(inner[..end].trim())
+        let rest = line.strip_prefix('#')?.trim_start();
+        let rest = rest.strip_prefix("include")?.trim_start();
+        if let Some(inner) = rest.strip_prefix('<') {
+            let end = inner.find('>')?;
+            Some((false, inner[..end].trim()))
+        } else {
+            let inner = rest.strip_prefix('"')?;
+            let end = inner.find('"')?;
+            Some((true, &inner[..end]))
+        }
     })
+}
+
+/// Whether the preamble scan's include search finds `path`, on disk or among
+/// the caller's virtual headers.
+fn scan_include_exists(search: &PreprocessOptions, path: &Path) -> bool {
+    trace_ir::is_file_cached(path)
+        || search
+            .source_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_virtual(path))
+}
+
+fn scan_include_exists_in(search: &PreprocessOptions, dir: &Path, spelling: &str) -> bool {
+    trace_ir::is_file_in(dir, Path::new(spelling))
+        || search
+            .source_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_virtual(&dir.join(spelling)))
+}
+
+/// A header reached by the preamble scan: `lookup` is the path include
+/// resolution produced, so quoted includes keep searching the directory the
+/// preprocessor would (a symlinked SDK header still resolves beside its
+/// symlink, not beside its target); `canonical` identifies the content.
+#[derive(Clone)]
+struct ScannedFile {
+    canonical: PathBuf,
+    lookup: PathBuf,
+}
+
+impl ScannedFile {
+    fn new(lookup: PathBuf) -> Self {
+        let canonical = trace_ir::canonicalize(&lookup);
+        Self { canonical, lookup }
+    }
+}
+
+/// Canonical files on the current traversal path. A repeated canonical file
+/// is an include cycle; its lookup spelling does not matter.
+struct ScannedAncestor {
+    canonical: PathBuf,
+    parent: Option<Rc<ScannedAncestor>>,
+}
+
+fn on_include_path(ancestors: &Option<Rc<ScannedAncestor>>, canonical: &Path) -> bool {
+    let mut current = ancestors;
+    while let Some(ancestor) = current {
+        if ancestor.canonical == canonical {
+            return true;
+        }
+        current = &ancestor.parent;
+    }
+    false
+}
+
+/// Whether an include written in `from` is a test-context include, as the
+/// preprocessor decides it when resolving the same file.
+fn scanned_from_is_test(search: &PreprocessOptions, from: &Path) -> bool {
+    search
+        .inference_root
+        .as_ref()
+        .is_none_or(|root| trace_ir::is_test_path(root, from, &search.test_partition))
+}
+
+/// Search-list results shared by every include occurrence of one spelling in
+/// one language/configuration, like the preprocessor's own include-search
+/// memo. The including file's directory is still probed first per occurrence.
+type ScannedIncludeMemo = HashMap<(String, bool, bool), Option<PathBuf>>;
+
+/// Resolve a raw include spelling the way the preprocessor will, so the
+/// preamble scan can follow project and external headers to the standard
+/// headers they include. Only the result feeds the scan: the preamble itself
+/// still admits compiler-default spellings alone. The order mirrors
+/// `Preprocessor::resolve_include` / `search_include_dirs` in
+/// `trace-preproc/src/preprocessor.rs`, the authority for include resolution.
+fn resolve_scanned_include(
+    search: &PreprocessOptions,
+    from: &Path,
+    spelling: &str,
+    quoted: bool,
+    memo: &mut ScannedIncludeMemo,
+) -> Option<ScannedFile> {
+    let spelling_path = Path::new(spelling);
+    let absolute = spelling_path.is_absolute();
+    let local = if absolute {
+        Some(spelling_path.to_path_buf())
+    } else {
+        from.parent().map(|parent| parent.join(spelling_path))
+    };
+    if (quoted || !search.strict_include_search || absolute)
+        && local
+            .as_deref()
+            .is_some_and(|candidate| scan_include_exists(search, candidate))
+    {
+        return local.map(ScannedFile::new);
+    }
+    let from_is_test = scanned_from_is_test(search, from);
+    let key = (spelling.to_string(), quoted, from_is_test);
+    if let Some(found) = memo.get(&key) {
+        return found.clone().map(ScannedFile::new);
+    }
+    let admits = |path: &Path| {
+        from_is_test
+            || search
+                .inference_root
+                .as_ref()
+                .is_none_or(|root| !trace_ir::is_test_path(root, path, &search.test_partition))
+    };
+    let mut search_dirs = search
+        .quote_include_paths
+        .iter()
+        .filter(|_| quoted)
+        .chain(&search.include_paths)
+        .chain(&search.system_include_paths)
+        .chain(&search.compiler_system_include_paths)
+        .chain(&search.after_include_paths);
+    let mut found = search_dirs
+        .find(|dir| scan_include_exists_in(search, dir, spelling))
+        .map(|dir| dir.join(spelling));
+    if found.is_none() {
+        found = search.inferred_include_paths.iter().find_map(|dir| {
+            let candidate = dir.join(spelling_path);
+            (scan_include_exists(search, &candidate) && admits(&candidate)).then_some(candidate)
+        });
+    }
+    if found.is_none() && !search.strict_include_search {
+        if let Some(index) = &search.basename_index {
+            if let Some(name) = spelling_path.file_name().and_then(|name| name.to_str()) {
+                if let Some(matches) = index.get(name) {
+                    let mut admitted = matches.iter().filter(|path| admits(path));
+                    if let (Some(only), None) = (admitted.next(), admitted.next()) {
+                        found = Some(only.clone());
+                    }
+                }
+            }
+        }
+    }
+    memo.insert(key, found.clone());
+    found.map(ScannedFile::new)
 }
 
 /// The translation units and headers of each language present, as the
@@ -3319,12 +3473,109 @@ fn canonical_prelude_identity(roots: &[PathBuf], language: Language) -> PathBuf 
         .join(name)
 }
 
+/// The compiler-default header a `#include <...>` spelling names in the
+/// prelude, if the strict prelude run can find it. Only a plain relative
+/// spelling whose first matching root stays inside that root qualifies:
+/// `<../project/own.h>` or an absolute spelling can reach a project file,
+/// whose bodies a symbols-only prelude drops. C's standard and platform
+/// headers are all `.h`; an extensionless or other spelling under a shared
+/// root is a C++ library header that a C prelude must not read (a raw scan
+/// also sees `#ifdef __cplusplus` arms).
+fn prelude_spelling_path(roots: &[PathBuf], language: Language, spelling: &str) -> Option<PathBuf> {
+    let path = Path::new(spelling);
+    if language == Language::C
+        && !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("h"))
+    {
+        return None;
+    }
+    if !path
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let root = roots.iter().find(|root| trace_ir::is_file_in(root, path))?;
+    let canonical = trace_ir::canonicalize(&root.join(path));
+    canonical.starts_with(root).then_some(canonical)
+}
+
+/// Whether a path component is the C++ standard library's `c++` directory.
+fn is_cxx_component(component: std::path::Component<'_>) -> bool {
+    component
+        .as_os_str()
+        .to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("c++"))
+}
+
+/// Whether `path` itself has the standard-library `include[/<arch>]/c++`
+/// layout. This accepts `/usr/include/c++/12/...` and multiarch spellings
+/// such as `/usr/include/x86_64-linux-gnu/c++/12/...`, but not an unrelated
+/// directory named `c++-sdk` next to an `include` directory.
+fn has_cxx_include_layout(path: &Path) -> bool {
+    let mut saw_include = false;
+    for component in path.components() {
+        if saw_include && is_cxx_component(component) {
+            return true;
+        }
+        if component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("include"))
+        {
+            saw_include = true;
+        }
+    }
+    false
+}
+
+/// Whether `path` is inside a C++ standard-library tree (`include/c++/...`,
+/// including multiarch spellings such as `x86_64-linux-gnu/c++/`). Its
+/// headers select many configuration branches, so the raw scan does not walk
+/// them; project angle spellings still enter the preamble normally. Only
+/// paths under a compiler root are classified, and the root's own prefix is
+/// ignored: an ancestor or sibling directory named `c++...` is not a
+/// standard-library tree.
+fn is_cxx_library_path(path: &Path, roots: &[PathBuf]) -> bool {
+    roots
+        .iter()
+        .find_map(|root| path.strip_prefix(root).ok())
+        .is_some_and(|relative| {
+            relative.components().any(is_cxx_component) || has_cxx_include_layout(path)
+        })
+}
+
+/// Text of a followed header: the effective preprocessing cache first, under
+/// the canonical key preprocessing uses (it may replace on-disk text or hold a
+/// virtual-only header), then the graph's project/dependency snapshot, then
+/// the file through the lookup path.
+fn scanned_text(
+    graph: &IncludeGraph,
+    search: &PreprocessOptions,
+    file: &ScannedFile,
+) -> Option<Arc<str>> {
+    if let Some(cache) = &search.source_cache {
+        if let Some(text) = cache.text(&file.canonical) {
+            return Some(Arc::clone(text));
+        }
+    }
+    if let Some(text) = graph.source_cache.get(&file.canonical) {
+        return Some(Arc::clone(text));
+    }
+    std::fs::read_to_string(&file.lookup).ok().map(Arc::from)
+}
+
 fn canonical_system_preamble(
     graph: &IncludeGraph,
     sources: &[PathBuf],
     roots: &[PathBuf],
     language: Language,
+    search: &PreprocessOptions,
+    files: &[PathBuf],
 ) -> Option<(PathBuf, tempfile::NamedTempFile)> {
+    let translation_units: HashSet<PathBuf> =
+        files.iter().map(|file| graph.intern_path(file)).collect();
     let roots: Vec<PathBuf> = roots
         .iter()
         .map(|path| trace_ir::canonicalize(path))
@@ -3333,52 +3584,135 @@ fn canonical_system_preamble(
         return None;
     }
     let mut spellings: BTreeSet<String> = BTreeSet::new();
-    for file in sources {
-        let canonical = graph.intern_path(file);
-        let text = match graph.source_cache.get(&canonical) {
-            Some(text) => Arc::clone(text),
-            None => match std::fs::read_to_string(file) {
-                Ok(text) => Arc::from(text),
-                Err(_) => continue,
-            },
+    // Spellings discovered only through a followed include are appended after
+    // the project's own angle spellings. That keeps the baseline include order
+    // (and therefore the macro state the baseline standard headers see) while
+    // still covering the newly reached headers.
+    let mut deferred: BTreeSet<String> = BTreeSet::new();
+    // Raw-scan the project files and, transitively, every external header
+    // they reach. An SDK header is not itself a standard header, but it can
+    // include compiler-default ones (`<windows.h>` under a vendored `uv.h`);
+    // without this walk those were neither prelude spellings nor covered, so
+    // canonical indexing inlined their whole closure into every consumer.
+    let mut initial_sources: Vec<PathBuf> =
+        sources.iter().map(|file| graph.intern_path(file)).collect();
+    initial_sources.sort();
+    initial_sources.dedup();
+    let initial: HashSet<PathBuf> = initial_sources.iter().cloned().collect();
+    let mut scanned_lookups: HashSet<PathBuf> = HashSet::default();
+    let mut pending: Vec<(ScannedFile, Option<Rc<ScannedAncestor>>)> = initial_sources
+        .into_iter()
+        .rev()
+        .map(|file| (ScannedFile::new(file), None))
+        .collect();
+    let mut prelude_paths: HashMap<String, Option<PathBuf>> = HashMap::default();
+    let mut resolve_memo: ScannedIncludeMemo = HashMap::default();
+    while let Some((file, ancestors)) = pending.pop() {
+        // The same lookup spelling is the same scan context; repeated
+        // references must not re-read and re-scan the whole header. Distinct
+        // aliases remain distinct and are bounded by the canonical include
+        // path below.
+        if !scanned_lookups.insert(file.lookup.clone()) {
+            continue;
+        }
+        if on_include_path(&ancestors, &file.canonical) {
+            continue;
+        }
+        // The scan reads this file only as metadata; report it before the
+        // fallible read, so an external header rejected as invalid UTF-8 is
+        // still observed under `--require-local-inputs`.
+        if let Some(boundary) = &search.input_boundary {
+            boundary.record(&file.canonical);
+        }
+        let Some(text) = scanned_text(graph, search, &file) else {
+            continue;
         };
-        for spelling in angle_includes(&text) {
-            if !spelling.is_empty() {
-                spellings.insert(spelling.to_string());
+        let deferred_file = !initial.contains(&file.canonical);
+        let child_ancestors = Rc::new(ScannedAncestor {
+            canonical: file.canonical.clone(),
+            parent: ancestors,
+        });
+        let mut children = Vec::new();
+        for (quoted, spelling) in raw_includes(&text) {
+            if spelling.is_empty() {
+                continue;
             }
+            let resolved =
+                resolve_scanned_include(search, &file.lookup, spelling, quoted, &mut resolve_memo);
+            if !quoted {
+                let prelude_path = match prelude_paths.get(spelling) {
+                    Some(path) => path.clone(),
+                    None => {
+                        let path = prelude_spelling_path(&roots, language, spelling);
+                        prelude_paths.insert(spelling.to_string(), path.clone());
+                        path
+                    }
+                };
+                // Admit an angle spelling only when its real resolution names
+                // the same header the strict prelude run would read. An SDK
+                // copy shadowing the compiler one must be followed instead of
+                // seeding the unused compiler copy's macros.
+                if let (Some(path), Some(resolved)) = (&prelude_path, &resolved) {
+                    if *path == resolved.canonical {
+                        if deferred_file {
+                            deferred.insert(spelling.to_string());
+                        } else {
+                            spellings.insert(spelling.to_string());
+                        }
+                        continue;
+                    }
+                }
+                // An angle spelling rejected by the preamble (C's `.h` gate,
+                // a traversal or absolute spelling) stays inline; its private
+                // closure must not be seeded into every unit.
+                if resolved.as_ref().is_some_and(|resolved| {
+                    roots
+                        .iter()
+                        .any(|root| resolved.canonical.starts_with(root))
+                }) {
+                    continue;
+                }
+            }
+            let Some(resolved) = resolved else {
+                continue;
+            };
+            // The C++ standard-library tree is skipped because a raw scan
+            // would over-approximate its configuration branches wholesale; a
+            // project angle spelling still reaches it through the prelude.
+            if is_cxx_library_path(&resolved.canonical, &roots) {
+                continue;
+            }
+            // A quoted include that resolves into a compiler root is still
+            // followed from a header: the file itself stays inline, but the
+            // standard headers it includes must become preamble entries. A
+            // translation unit's own quoted compiler header is expanded once
+            // for that unit rather than shared through project-header cache
+            // entries, and a fallback spelling there can be accidental (a
+            // Linux-target file reaching the host's `"p2p.h"`); globalizing
+            // its platform closure would change every unit.
+            if quoted
+                && roots
+                    .iter()
+                    .any(|root| resolved.canonical.starts_with(root))
+                && translation_units.contains(&file.canonical)
+            {
+                continue;
+            }
+            children.push(resolved);
+        }
+        for child in children.into_iter().rev() {
+            pending.push((child, Some(Rc::clone(&child_ancestors))));
         }
     }
-    // Probe each distinct spelling once, including misses. Large trees repeat
-    // the same standard includes in thousands of files; probing while scanning
-    // made this serial phase scale with occurrences times search roots. Only
-    // a plain relative spelling whose first match stays inside its root
-    // names a compiler header: `<../project/own.h>` or an absolute spelling
-    // can reach a project file, whose bodies a symbols-only prelude drops.
-    spellings.retain(|spelling| {
-        let path = Path::new(spelling);
-        // C's standard and platform headers are all `.h`; an extensionless
-        // or other spelling under a shared root is a C++ library header that
-        // a C prelude must not read (a raw scan also sees `#ifdef
-        // __cplusplus` arms).
-        if language == Language::C
-            && !path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("h"))
-        {
-            return false;
-        }
-        path.components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)))
-            && roots
-                .iter()
-                .find(|root| trace_ir::is_file_in(root, path))
-                .is_some_and(|root| trace_ir::canonicalize(&root.join(path)).starts_with(root))
-    });
-    if spellings.is_empty() {
+    if spellings.is_empty() && deferred.is_empty() {
         return None;
     }
     let mut text = String::new();
-    for spelling in &spellings {
+    for spelling in spellings.iter().chain(
+        deferred
+            .iter()
+            .filter(|spelling| !spellings.contains(*spelling)),
+    ) {
         text.push_str("#include <");
         text.push_str(spelling);
         text.push_str(">\n");
@@ -36523,6 +36857,12 @@ mod spelled_cv_tests {
 mod canonical_system_tests {
     use super::*;
 
+    fn search_with_roots(roots: &[PathBuf]) -> PreprocessOptions {
+        let mut search = PreprocessOptions::new();
+        search.compiler_system_include_paths = roots.to_vec();
+        search
+    }
+
     #[test]
     fn canonical_preamble_files_are_exclusive_and_owned_by_each_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -36540,10 +36880,24 @@ mod canonical_system_tests {
         let files = vec![source];
         let graph = IncludeGraph::build(&root, &files, &[]);
         let roots = vec![system];
-        let (first, first_guard) =
-            canonical_system_preamble(&graph, &files, &roots, Language::Cpp).unwrap();
-        let (second, second_guard) =
-            canonical_system_preamble(&graph, &files, &roots, Language::Cpp).unwrap();
+        let (first, first_guard) = canonical_system_preamble(
+            &graph,
+            &files,
+            &roots,
+            Language::Cpp,
+            &search_with_roots(&roots),
+            &files,
+        )
+        .unwrap();
+        let (second, second_guard) = canonical_system_preamble(
+            &graph,
+            &files,
+            &roots,
+            Language::Cpp,
+            &search_with_roots(&roots),
+            &files,
+        )
+        .unwrap();
         assert_ne!(first, second);
         assert!(!first.starts_with(trace_ir::canonicalize(&root)));
         assert!(!second.starts_with(trace_ir::canonicalize(&root)));
@@ -36584,6 +36938,948 @@ mod canonical_system_tests {
         assert_eq!(entries, [".trace-canonical-std.tmp", "main.cpp"]);
     }
 
+    /// An external SDK header is not a standard header, but the standard
+    /// headers it includes must still enter the prelude. Otherwise canonical
+    /// indexing inlines their whole closure at every consumer, which is how
+    /// a vendored `uv.h` pulled `windows.h` into project cache entries.
+    #[test]
+    fn canonical_preamble_covers_standard_headers_reached_through_external_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let sys = dir.path().join("sys");
+        for path in [&root, &sdk.join("native/nested"), &sdk.join("other"), &sys] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            sys.join("winapi.h"),
+            "#pragma once\n#define WINAPI_MARKER 1\nint WinApi(void);\n",
+        )
+        .unwrap();
+        std::fs::write(sys.join("winapi2.h"), "#pragma once\nint WinApi2(void);\n").unwrap();
+        std::fs::write(
+            sdk.join("native/api.h"),
+            "#pragma once\n#include \"nested/leaf.h\"\nint SdkApi(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sdk.join("native/nested/leaf.h"),
+            "#pragma once\n# include <winapi.h>\nint LeafApi(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sdk.join("other/extra.h"),
+            "#pragma once\n#include <winapi2.h>\nint ExtraApi(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("own.h"),
+            "#pragma once\n#include <native/api.h>\n#include \"other/extra.h\"\n\
+             int UseApi(void) { return WinApi() + WinApi2(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots).with_include(sdk);
+        let sources = canonical_prelude_sources(&graph, &files, &headers, None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <winapi.h>\n#include <winapi2.h>\n"
+        );
+
+        search.compiler_system_include_paths = roots;
+        search.canonical_system_headers = true;
+        let program = build_program_with_jobs(&root, &search, 1).unwrap();
+        let calls: Vec<_> = program
+            .symbols
+            .call_sites
+            .iter()
+            .filter(|site| program.symbols.function(site.caller).name == "UseApi")
+            .map(|site| site.callee_name.to_string())
+            .collect();
+        for callee in ["WinApi", "WinApi2"] {
+            assert!(calls.contains(&callee.to_string()), "{calls:?}");
+        }
+    }
+
+    /// Spellings found only through a followed include are appended after the
+    /// project's own angle spellings, so adding coverage does not reorder the
+    /// baseline prelude and change the macros an earlier standard header sees.
+    #[test]
+    fn canonical_preamble_appends_transitively_reached_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let sys = dir.path().join("sys");
+        for path in [&root, &sdk, &sys] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(sys.join("zeta.h"), "#pragma once\nint Zeta(void);\n").unwrap();
+        std::fs::write(sys.join("alpha.h"), "#pragma once\nint Alpha(void);\n").unwrap();
+        std::fs::write(
+            sdk.join("sdk.h"),
+            "#pragma once\n#include <alpha.h>\nint Sdk(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("own.h"),
+            "#pragma once\n#include <zeta.h>\n#include <sdk.h>\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let roots = vec![sys];
+        let search = search_with_roots(&roots).with_include(sdk);
+        let sources = canonical_prelude_sources(&graph, &files, &headers, None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <zeta.h>\n#include <alpha.h>\n"
+        );
+    }
+
+    /// A quoted project spelling can resolve into the compiler roots by
+    /// accident (a platform `"p2p.h"`). The file itself stays an ordinary
+    /// inline include, but the standard headers it includes still enter the
+    /// preamble when the quoting file is a header, where the expansion is
+    /// shared. The `# include` spelling with a separating space counts.
+    #[test]
+    fn canonical_preamble_follows_quoted_compiler_headers_to_their_standard_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(
+            sys.join("platform.h"),
+            "#pragma once\n# include <nested.h>\nint Platform(void);\n",
+        )
+        .unwrap();
+        std::fs::write(sys.join("nested.h"), "#pragma once\nint Nested(void);\n").unwrap();
+        std::fs::write(
+            root.join("own.h"),
+            "#pragma once\n#include \"platform.h\"\nint PlatformUser(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include \"own.h\"\nint Run(void) { return Platform(); }\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let search = PreprocessOptions::new().with_compiler_system_include(&sys);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &files,
+            std::slice::from_ref(&sys),
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <nested.h>\n"
+        );
+    }
+
+    /// The C++ standard-library tree is not raw-walked even when a quoted
+    /// include resolves into it; its configuration branches would flood the
+    /// preamble.
+    #[test]
+    fn canonical_preamble_skips_quoted_libstdcxx_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sys = dir.path().join("sys");
+        let lib = sys.join("include/c++/15");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            lib.join("vector"),
+            "#pragma once\n#include <leaked.h>\nint Vector(void);\n",
+        )
+        .unwrap();
+        std::fs::write(sys.join("leaked.h"), "#pragma once\nint Leaked(void);\n").unwrap();
+        std::fs::write(
+            root.join("own.h"),
+            "#pragma once\n#include \"vector\"\nint VectorUser(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include \"own.h\"\nint Run(void) { return Vector(); }\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let search = PreprocessOptions::new()
+            .with_compiler_system_include(&lib)
+            .with_compiler_system_include(&sys);
+        assert!(canonical_system_preamble(
+            &graph,
+            &files,
+            &[lib, sys],
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .is_none());
+    }
+
+    /// A directory named `c++...` outside the compiler roots is an ordinary
+    /// external tree: headers reached through it must still contribute their
+    /// standard includes.
+    #[test]
+    fn canonical_preamble_follows_external_headers_in_cxx_named_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("c++-sdk/include");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(sys.join("winapi.h"), "#pragma once\nint WinApi(void);\n").unwrap();
+        std::fs::write(
+            sdk.join("api.h"),
+            "#pragma once\n#include <winapi.h>\nint SdkApi(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("own.h"),
+            "#pragma once\n#include <api.h>\nint UseApi(void);\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let roots = vec![sys];
+        let search = search_with_roots(&roots).with_include(sdk);
+        let sources = canonical_prelude_sources(&graph, &files, &headers, None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <winapi.h>\n"
+        );
+    }
+
+    /// A compiler root installed below an ancestor named `c++...` is still an
+    /// ordinary root; only components below the root or an `include/.../c++`
+    /// layout name the C++ standard library.
+    #[test]
+    fn canonical_preamble_follows_roots_under_cxx_named_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let toolchain = dir.path().join("c++-toolchain/include");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&toolchain).unwrap();
+        std::fs::write(
+            toolchain.join("platform.h"),
+            "#pragma once\n#include <nested.h>\nint Platform(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            toolchain.join("nested.h"),
+            "#pragma once\nint Nested(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("own.h"),
+            "#pragma once\n#include \"platform.h\"\nint PlatformUser(void);\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let search = PreprocessOptions::new().with_compiler_system_include(&toolchain);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &files,
+            std::slice::from_ref(&toolchain),
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <nested.h>\n"
+        );
+    }
+
+    /// `files` may spell translation units non-canonically; the unit set must
+    /// still match the canonical scan paths so a unit's quoted compiler-root
+    /// fallback stays unshared.
+    #[test]
+    fn canonical_preamble_normalizes_translation_unit_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(
+            sys.join("platform.h"),
+            "#pragma once\n#include <nested.h>\nint Platform(void);\n",
+        )
+        .unwrap();
+        std::fs::write(sys.join("nested.h"), "#pragma once\nint Nested(void);\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include \"platform.h\"\nint Run(void) { return Platform(); }\n",
+        )
+        .unwrap();
+        let files = vec![root.join(".").join("main.cpp")];
+        let graph = IncludeGraph::build(&root, &files, &[]);
+        let search = PreprocessOptions::new().with_compiler_system_include(&sys);
+        assert!(canonical_system_preamble(
+            &graph,
+            &files,
+            std::slice::from_ref(&sys),
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .is_none());
+    }
+
+    /// An angle include shadowed by an SDK copy is not admitted from the
+    /// compiler root: the SDK copy is followed instead, so its nested standard
+    /// headers, not the unused compiler copy's macros, reach the prelude.
+    #[test]
+    fn canonical_preamble_follows_shadowed_angle_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let sys = dir.path().join("sys");
+        for path in [&root, &sdk, &sys] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            sys.join("config.h"),
+            "#pragma once\n#define COMPILER_CONFIG 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("sdk_nested.h"),
+            "#pragma once\nint SdkNested(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sdk.join("config.h"),
+            "#pragma once\n#include <sdk_nested.h>\n",
+        )
+        .unwrap();
+        std::fs::write(sdk.join("wrapper.h"), "#pragma once\n#include <config.h>\n").unwrap();
+        std::fs::write(root.join("own.h"), "#pragma once\n#include <wrapper.h>\n").unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let roots = vec![sys];
+        let search = search_with_roots(&roots).with_include(sdk);
+        let sources = canonical_prelude_sources(&graph, &files, &headers, None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <sdk_nested.h>\n"
+        );
+    }
+
+    /// A symlinked SDK header keeps resolving its quoted includes beside the
+    /// symlink, not beside the link target.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_preamble_keeps_a_symlinked_headers_lookup_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let origin = dir.path().join("origin");
+        let sys = dir.path().join("sys");
+        for path in [&root, &sdk, &origin, &sys] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            sys.join("sdk_detail.h"),
+            "#pragma once\nint SdkDetail(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("origin_detail.h"),
+            "#pragma once\nint OriginDetail(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sdk.join("detail.h"),
+            "#pragma once\n#include <sdk_detail.h>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            origin.join("detail.h"),
+            "#pragma once\n#include <origin_detail.h>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            origin.join("api.h"),
+            "#pragma once\n#include \"detail.h\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(origin.join("api.h"), sdk.join("api.h")).unwrap();
+        std::fs::write(root.join("own.h"), "#pragma once\n#include <api.h>\n").unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let roots = vec![sys];
+        let search = search_with_roots(&roots).with_include(sdk);
+        let sources = canonical_prelude_sources(&graph, &files, &headers, None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <sdk_detail.h>\n"
+        );
+    }
+
+    /// Followed headers read the effective preprocessing cache: replacement
+    /// text wins over the disk copy, and a virtual-only header is not skipped.
+    #[test]
+    fn canonical_preamble_reads_followed_headers_from_the_effective_source_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let sys = dir.path().join("sys");
+        for path in [&root, &sdk, &sys] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let root = trace_ir::canonicalize(&root);
+        let sdk = trace_ir::canonicalize(&sdk);
+        let sys = trace_ir::canonicalize(&sys);
+        std::fs::write(
+            sys.join("disk_nested.h"),
+            "#pragma once\nint DiskNested(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("virtual_nested.h"),
+            "#pragma once\nint VirtualNested(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("virtual2_nested.h"),
+            "#pragma once\nint Virtual2Nested(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sdk.join("wrapper.h"),
+            "#pragma once\n#include <disk_nested.h>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("own.h"),
+            "#pragma once\n#include <wrapper.h>\n#include <virtual.h>\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots).with_include(sdk.clone());
+        let mut texts: HashMap<PathBuf, Arc<str>> = HashMap::default();
+        texts.insert(
+            sdk.join("wrapper.h"),
+            Arc::from("#pragma once\n#include <virtual_nested.h>\n"),
+        );
+        texts.insert(
+            sdk.join("virtual.h"),
+            Arc::from("#pragma once\n#include <virtual2_nested.h>\n"),
+        );
+        search.source_cache = Some(Arc::new(trace_preproc::SourceCache::new(texts)));
+        let sources = canonical_prelude_sources(&graph, &files, &headers, None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <virtual2_nested.h>\n#include <virtual_nested.h>\n"
+        );
+    }
+
+    /// Replacement text wins even for a project/dependency header the graph
+    /// already cached from disk; preprocessing reads the replacement, so the
+    /// scan must too.
+    #[test]
+    fn canonical_preamble_prefers_replacement_text_over_graph_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let dep = dir.path().join("dep");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&dep).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(
+            dep.join("wrapper.h"),
+            "#pragma once\n#include <disk_nested.h>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("disk_nested.h"),
+            "#pragma once\nint DiskNested(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("virtual_nested.h"),
+            "#pragma once\nint VirtualNested(void);\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.cpp"), "#include \"wrapper.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let dep_root = trace_ir::canonicalize(&dep);
+        let dep_header = trace_ir::canonicalize(&dep.join("wrapper.h"));
+        let graph = IncludeGraph::build_with_deps(
+            &root,
+            &files,
+            &[],
+            std::slice::from_ref(&dep_root),
+            std::slice::from_ref(&dep_header),
+        );
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots);
+        search.inferred_include_paths = graph.include_dirs.clone();
+        let mut texts: HashMap<PathBuf, Arc<str>> = HashMap::default();
+        texts.insert(
+            dep_header,
+            Arc::from("#pragma once\n#include <virtual_nested.h>\n"),
+        );
+        search.source_cache = Some(Arc::new(trace_preproc::SourceCache::new(texts)));
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <virtual_nested.h>\n"
+        );
+    }
+
+    /// The same physical header seen through a test alias and a production
+    /// alias keeps both contexts: only the test alias may resolve a mock.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_scan_keeps_test_and_production_lookup_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("mocks")).unwrap();
+        std::fs::create_dir(&sdk).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        let root = trace_ir::canonicalize(&root);
+        let sdk = trace_ir::canonicalize(&sdk);
+        let sys = trace_ir::canonicalize(&sys);
+        std::os::unix::fs::symlink(&sdk, root.join("tests")).unwrap();
+        std::fs::write(
+            sdk.join("wrapper.h"),
+            "#pragma once\n#include \"mock_header.h\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("mocks/mock_header.h"),
+            "#pragma once\n#include <nested.h>\n",
+        )
+        .unwrap();
+        std::fs::write(sys.join("nested.h"), "#pragma once\nint Nested(void);\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include <wrapper.h>\n#include \"tests/wrapper.h\"\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let graph = IncludeGraph::build(&root, &files, &[]);
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots).with_include(sdk);
+        search.inference_root = Some(trace_ir::canonicalize(&root));
+        search.inferred_include_paths = vec![trace_ir::canonicalize(&root.join("mocks"))];
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <nested.h>\n"
+        );
+    }
+
+    /// Equivalent directories with different virtual local candidates are
+    /// distinct scan contexts; the literally spelled one must be visited.
+    #[test]
+    fn canonical_scan_keeps_virtual_lookup_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = root.join("sdk");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(sdk.join("sub")).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        let root = trace_ir::canonicalize(&root);
+        let sdk = trace_ir::canonicalize(&sdk);
+        let sys = trace_ir::canonicalize(&sys);
+        std::fs::write(sdk.join("api.h"), "#pragma once\n#include \"wrapper.h\"\n").unwrap();
+        std::fs::write(sys.join("nested.h"), "#pragma once\nint Nested(void);\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include <api.h>\n#include \"sdk/sub/../api.h\"\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let graph = IncludeGraph::build(&root, &files, &[]);
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots).with_include(sdk.clone());
+        let mut texts: HashMap<PathBuf, Arc<str>> = HashMap::default();
+        texts.insert(
+            sdk.join("sub/../wrapper.h"),
+            Arc::from("#pragma once\n#include <nested.h>\n"),
+        );
+        search.source_cache = Some(Arc::new(trace_preproc::SourceCache::new(texts)));
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <nested.h>\n"
+        );
+    }
+
+    /// An on-disk intermediate header keeps the alias spelling that can reach
+    /// a virtual header keyed by its exact path.
+    #[test]
+    fn canonical_scan_keeps_virtual_context_through_an_intermediate_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = root.join("sdk");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(sdk.join("sub")).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        let root = trace_ir::canonicalize(&root);
+        let sdk = trace_ir::canonicalize(&sdk);
+        let sys = trace_ir::canonicalize(&sys);
+        std::fs::write(sdk.join("api.h"), "#pragma once\n#include \"inner.h\"\n").unwrap();
+        std::fs::write(
+            sdk.join("inner.h"),
+            "#pragma once\n#include \"wrapper.h\"\n",
+        )
+        .unwrap();
+        std::fs::write(sys.join("nested.h"), "#pragma once\nint Nested(void);\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include <api.h>\n#include \"sdk/sub/../api.h\"\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let graph = IncludeGraph::build(&root, &files, &[]);
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots).with_include(sdk.clone());
+        let mut texts: HashMap<PathBuf, Arc<str>> = HashMap::default();
+        texts.insert(
+            sdk.join("sub/../wrapper.h"),
+            Arc::from("#pragma once\n#include <nested.h>\n"),
+        );
+        search.source_cache = Some(Arc::new(trace_preproc::SourceCache::new(texts)));
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <nested.h>\n"
+        );
+    }
+
+    /// A guard-only cycle may be re-entered through different `..` spellings;
+    /// the raw scan must still terminate.
+    #[test]
+    fn canonical_scan_terminates_on_relative_include_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(sdk.join("sub")).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(
+            sdk.join("api.h"),
+            "#pragma once\n#include \"../sdk/api.h\"\n#include \"sub/../api.h\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.cpp"), "#include <api.h>\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let graph = IncludeGraph::build(&root, &files, &[]);
+        let roots = vec![sys];
+        let search = search_with_roots(&roots).with_include(sdk);
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        assert!(canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .is_none());
+    }
+
+    /// C rejects an extensionless angle spelling, so the scan must not walk
+    /// the compiler-root file it names just because the root lacks `c++`.
+    #[test]
+    fn canonical_preamble_does_not_walk_rejected_compiler_angle_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(
+            sys.join("vector"),
+            "#pragma once\n#include <leaked.h>\nint Vector(void);\n",
+        )
+        .unwrap();
+        std::fs::write(sys.join("leaked.h"), "#pragma once\nint Leaked(void);\n").unwrap();
+        std::fs::write(root.join("own.h"), "#pragma once\n#include <vector>\n").unwrap();
+        std::fs::write(root.join("main.c"), "#include \"own.h\"\n").unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.c"))];
+        let headers = vec![trace_ir::canonicalize(&root.join("own.h"))];
+        let graph = IncludeGraph::build(&root, &files, &headers);
+        let roots = vec![sys];
+        let search = search_with_roots(&roots);
+        let sources = canonical_prelude_sources(&graph, &files, &headers, None);
+        assert!(canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::C,
+            &search,
+            &files,
+        )
+        .is_none());
+    }
+
+    /// The scan records an external dependency header it reads from the graph
+    /// cache, even when ordinary preprocessing never opened it.
+    #[test]
+    fn canonical_scan_records_cached_dependency_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let dep = dir.path().join("dep");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&dep).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(dep.join("dep.h"), "#pragma once\n#include <nested.h>\n").unwrap();
+        std::fs::write(sys.join("nested.h"), "#pragma once\nint Nested(void);\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#if 0\n#include \"dep.h\"\n#endif\nint Run(void);\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let dep_root = trace_ir::canonicalize(&dep);
+        let dep_header = trace_ir::canonicalize(&dep.join("dep.h"));
+        let graph = IncludeGraph::build_with_deps(
+            &root,
+            &files,
+            &[],
+            std::slice::from_ref(&dep_root),
+            std::slice::from_ref(&dep_header),
+        );
+        let boundary = Arc::new(trace_preproc::InputBoundary::new(trace_ir::canonicalize(
+            &root,
+        )));
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots);
+        search.input_boundary = Some(Arc::clone(&boundary));
+        search.inferred_include_paths = graph.include_dirs.clone();
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        );
+        assert!(boundary.external_paths().contains(&dep_header));
+    }
+
+    /// An external header rejected as invalid UTF-8 is still recorded before
+    /// the fallible read.
+    #[test]
+    fn canonical_scan_records_external_input_even_when_text_decoding_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sdk = dir.path().join("sdk");
+        let sys = dir.path().join("sys");
+        for path in [&root, &sdk, &sys] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let root = trace_ir::canonicalize(&root);
+        let sdk = trace_ir::canonicalize(&sdk);
+        let sys = trace_ir::canonicalize(&sys);
+        std::fs::write(sdk.join("bad.h"), [0xFF_u8, 0xFE, 0x00, 0x80]).unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#if 0\n#include <bad.h>\n#endif\nint Run(void);\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let graph = IncludeGraph::build(&root, &files, &[]);
+        let boundary = Arc::new(trace_preproc::InputBoundary::new(root.clone()));
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots).with_include(sdk.clone());
+        search.input_boundary = Some(Arc::clone(&boundary));
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        assert!(canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .is_none());
+        assert!(boundary
+            .external_paths()
+            .contains(&trace_ir::canonicalize(&sdk.join("bad.h"))));
+    }
+
+    /// A missing absolute include still falls back to the unique basename, as
+    /// the preprocessor does in non-strict mode.
+    #[test]
+    fn canonical_preamble_recovers_a_missing_absolute_include_by_basename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let dep = dir.path().join("dep");
+        let sys = dir.path().join("sys");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&dep).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(dep.join("wrapper.h"), "#pragma once\n#include <nested.h>\n").unwrap();
+        std::fs::write(sys.join("nested.h"), "#pragma once\nint Nested(void);\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include \"/stale/build/include/wrapper.h\"\n",
+        )
+        .unwrap();
+        let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
+        let dep_root = trace_ir::canonicalize(&dep);
+        let dep_header = trace_ir::canonicalize(&dep.join("wrapper.h"));
+        let graph = IncludeGraph::build_with_deps(
+            &root,
+            &files,
+            &[],
+            std::slice::from_ref(&dep_root),
+            std::slice::from_ref(&dep_header),
+        );
+        let roots = vec![sys];
+        let mut search = search_with_roots(&roots);
+        search.inferred_include_paths = graph.include_dirs.clone();
+        search.basename_index = Some(Arc::new(graph.basename_index.clone()));
+        let sources = canonical_prelude_sources(&graph, &files, &[], None);
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &sources[0].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(preamble).unwrap(),
+            "#include <nested.h>\n"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn canonical_preamble_does_not_follow_legacy_symlinks() {
@@ -36598,9 +37894,16 @@ mod canonical_system_tests {
         std::os::unix::fs::symlink(&victim, &legacy).unwrap();
         let files = vec![source];
         let graph = IncludeGraph::build(dir.path(), &files, &[]);
-        let (_, guard) =
-            canonical_system_preamble(&graph, &files, &[dir.path().to_path_buf()], Language::Cpp)
-                .unwrap();
+        let roots = vec![dir.path().to_path_buf()];
+        let (_, guard) = canonical_system_preamble(
+            &graph,
+            &files,
+            &roots,
+            Language::Cpp,
+            &search_with_roots(&roots),
+            &files,
+        )
+        .unwrap();
         drop(guard);
         assert!(legacy.is_symlink());
         assert_eq!(
@@ -36745,9 +38048,16 @@ mod canonical_system_tests {
         .unwrap();
         let files = vec![trace_ir::canonicalize(&root.join("main.cpp"))];
         let graph = IncludeGraph::build(&root, &files, &[]);
-        let (preamble, _guard) =
-            canonical_system_preamble(&graph, &files, std::slice::from_ref(&sys), Language::Cpp)
-                .unwrap();
+        let roots = vec![sys.clone()];
+        let (preamble, _guard) = canonical_system_preamble(
+            &graph,
+            &files,
+            &roots,
+            Language::Cpp,
+            &search_with_roots(&roots),
+            &files,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(preamble).unwrap(),
             "#include <api>\n"
@@ -36992,10 +38302,19 @@ mod canonical_system_tests {
             ]
         );
         let roots = vec![sys.clone()];
+        let search = search_with_roots(&roots);
         let (c_preamble, _c) =
-            canonical_system_preamble(&graph, &sources[0].1, &roots, Language::C).unwrap();
-        let (cpp_preamble, _cpp) =
-            canonical_system_preamble(&graph, &sources[1].1, &roots, Language::Cpp).unwrap();
+            canonical_system_preamble(&graph, &sources[0].1, &roots, Language::C, &search, &files)
+                .unwrap();
+        let (cpp_preamble, _cpp) = canonical_system_preamble(
+            &graph,
+            &sources[1].1,
+            &roots,
+            Language::Cpp,
+            &search,
+            &files,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(c_preamble).unwrap(),
             "#include <api.h>\n"

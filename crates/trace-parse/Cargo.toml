@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 trace-ir = { workspace = true }
 trace-preproc = { workspace = true }
-anyhow.workspace = true
 indexmap.workspace = true
 hashbrown.workspace = true
 thiserror.workspace = true

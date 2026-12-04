@@ -834,12 +834,32 @@ one shared prelude per language:
    in the system temporary directory (never into the analyzed tree) holding
    each `#include <...>` spelling of that language's units and the headers
    they reach that exists under its compiler-default roots, and preprocesses
-   it inline once. That run searches only those roots: no project, explicit
-   system, inferred or basename paths and no forced includes, so neither a
-   project mock of a standard spelling nor an explicit system tree can enter
-   the shared state. The lowered prelude is identified as
-   `.trace-canonical-std-c.prelude` or `.trace-canonical-std-cpp.prelude` under
-   the language's first compiler-default root.
+   it inline once. Those units and headers are raw-scanned transitively
+   through their includes outside the compiler-default roots and through
+   quoted spellings that resolve inside them, so standard headers reached
+   only through an SDK header enter the preamble too. An angle spelling is
+   admitted only when its real resolution names the compiler-default copy;
+   a shadowing SDK or project copy is followed instead. A quoted spelling
+   written in a header is followed for its nested includes, while one
+   written directly in a translation unit stays inline and is not followed.
+   A quoted spelling adds no preamble line itself, the C++ standard-library
+   tree is not raw-walked, and `# include` with a separating space counts.
+   Followed headers read the effective preprocessing text cache first, so
+   replacement and virtual headers win over the graph's on-disk snapshot;
+   identical lookup spellings are visited once, distinct aliases keep their
+   own lookup context, and a canonical file repeating on the current include
+   path ends the cycle. Spellings found only
+   through a followed include are appended after the project's own angle
+   spellings, preserving the baseline order for the headers the project names
+   directly. A spelling's search-list result is memoized, so the scan walks
+   the include directories once per spelling, not once per occurrence. That
+   run searches
+   only those roots: no project, explicit system, inferred or basename paths
+   and no forced includes, so neither a project mock of a standard spelling
+   nor an explicit system tree can enter the shared state. The lowered
+   prelude is identified as `.trace-canonical-std-c.prelude` or
+   `.trace-canonical-std-cpp.prelude` under the language's first
+   compiler-default root.
 2. The run records its executed directives
    (`PreprocessOptions::record_macro_ops`). Compacted to each name's last
    directive, they are the *closure*; the files it read are the *covered*
