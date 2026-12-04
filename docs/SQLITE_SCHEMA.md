@@ -497,11 +497,12 @@ list can reach a same-storage definition when its known arguments and
 any recorded primary kind agree, and its missing suffix consists of
 recorded defaults. A fixed primary can also include omitted padding in
 that suffix. An unresolved legacy slot, including equal-length padding,
-can match a recorded default as a possible value. The unknown
-` <specialized>` marker can reach a same-storage definition with any
-recorded default. The merge retains the original target and marks those
-edges ambiguous when the legacy signature leaves a recorded default
-unresolved.
+can match a recorded default as a possible value. A call whose signature
+uses the unknown ` <specialized>` marker can reach same-storage definitions
+with recorded argument lists. The merge keeps the original target and
+marks those edges ambiguous when the call has an unknown list, leaves a
+recorded default unresolved, or could fill a padded slot with a concrete
+argument.
 This fallback does not establish identity for strength selection or merge
 diagnostics. An empty recorded list uses the corresponding
 marker with empty inner brackets, for example ` <specialized-pack<>>`.

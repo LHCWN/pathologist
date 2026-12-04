@@ -321,6 +321,32 @@ pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> boo
     }) && missing_default
 }
 
+/// Whether compatible specializations disagree on the presence of a
+/// concrete argument for one of their padded slots.
+pub fn exported_specialization_fills_padding(a: &str, b: &str) -> bool {
+    if !a.contains(OMITTED_SPECIALIZATION_ARGUMENT) && !b.contains(OMITTED_SPECIALIZATION_ARGUMENT)
+    {
+        return false;
+    }
+    let (Some((a_slots, a_kind)), Some((b_slots, b_kind))) = (
+        exported_specialization_parts(a),
+        exported_specialization_parts(b),
+    ) else {
+        return false;
+    };
+    let fills = |slot, candidate| {
+        slot == OMITTED_SPECIALIZATION_ARGUMENT
+            && !matches!(candidate, "?" | OMITTED_SPECIALIZATION_ARGUMENT)
+    };
+    specialization_slots(a_slots)
+        .zip(specialization_slots(b_slots))
+        .any(|(a, b)| {
+            (a_kind == Some(AllocatorPrimaryKind::Fixed) && fills(a, b))
+                || (b_kind == Some(AllocatorPrimaryKind::Fixed) && fills(b, a))
+        })
+        && exported_specialization_arguments_compatible(a, b)
+}
+
 /// Compare recorded slots, allowing omitted trailing padding in legacy
 /// signatures. A match with different list lengths leaves identity uncertain.
 pub fn exported_specialization_padding_compatible(a: &str, b: &str) -> bool {

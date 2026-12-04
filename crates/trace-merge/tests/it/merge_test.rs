@@ -6499,91 +6499,99 @@ fn legacy_short_allocator_signature_keeps_default_candidate_and_unresolved_edge(
 }
 
 #[test]
-fn legacy_unknown_allocator_default_keeps_the_unresolved_edge() {
-    let dir = tempdir().unwrap();
-    let inputs = allocator_review_inputs(
-        dir.path(),
-        [
-            (
-                "caller",
-                "template<class T = long> int* malloc(int);
+fn legacy_unknown_allocator_list_keeps_candidates_and_the_unresolved_edge() {
+    for (provider_args, provider_marker) in [("", "=int"), ("int", "int")] {
+        let dir = tempdir().unwrap();
+        let caller = "template<class T = long> int* malloc(int);
              template<> int* malloc<long>(int);
-             void run() { malloc<long>(0); }",
-            ),
-            (
-                "provider",
-                "template<class T = int> int* malloc(int);
-             template<> int* malloc<>(int) { return nullptr; }",
-            ),
-        ],
-    );
-    rewrite_allocator_marker(&inputs[0], "<specialized-fixed<long>>", "<specialized>");
-    let output = dir.path().join("merged.db");
-    merge_into(&inputs, &output);
-    let conn = Connection::open(output).unwrap();
-    assert_eq!(
-        allocator_review_targets(&conn),
-        [
-            (
-                "app::malloc(int) <specialized-fixed<=int>>".into(),
-                1,
-                0,
-                "ambiguous".into()
-            ),
-            (
-                "app::malloc(int) <specialized>".into(),
-                0,
-                0,
-                "ambiguous".into()
-            ),
-        ]
-    );
+             void run() { malloc<long>(0); }";
+        let provider = format!(
+            "template<class T = int> int* malloc(int);
+             template<> int* malloc<{provider_args}>(int) {{ return nullptr; }}"
+        );
+        let inputs =
+            allocator_review_inputs(dir.path(), [("caller", caller), ("provider", &provider)]);
+        rewrite_allocator_marker(&inputs[0], "<specialized-fixed<long>>", "<specialized>");
+        let output = dir.path().join("merged.db");
+        merge_into(&inputs, &output);
+        let conn = Connection::open(output).unwrap();
+        assert_eq!(
+            allocator_review_targets(&conn),
+            [
+                (
+                    format!("app::malloc(int) <specialized-fixed<{provider_marker}>>"),
+                    1,
+                    0,
+                    "ambiguous".into()
+                ),
+                (
+                    "app::malloc(int) <specialized>".into(),
+                    0,
+                    0,
+                    "ambiguous".into()
+                ),
+            ],
+            "{provider_args}"
+        );
+    }
 }
 
 #[test]
 fn legacy_allocator_padding_does_not_prove_a_concrete_default() {
-    let dir = tempdir().unwrap();
-    let inputs = allocator_review_inputs(
-        dir.path(),
-        [
-            (
-                "caller",
-                "template<class T, class U = long> int* malloc(int);
+    for (provider_primary, provider_args, provider_type, marker) in [
+        (
+            "class T, class U = int",
+            "char",
+            "int",
+            Some("fixed<char,=int>"),
+        ),
+        (
+            "class T, class U = int",
+            "char,int",
+            "int",
+            Some("fixed<char,int>"),
+        ),
+        ("class T, class U = int", "char,int", "long", None),
+        ("class... Ts", "char,int", "int", None),
+    ] {
+        let dir = tempdir().unwrap();
+        let caller = "template<class T, class U = long> int* malloc(int);
              template<> int* malloc<char,long>(int);
-             void run() { malloc<char,long>(0); }",
-            ),
-            (
-                "provider",
-                "template<class T, class U = int> int* malloc(int);
-             template<> int* malloc<char>(int) { return nullptr; }",
-            ),
-        ],
-    );
-    rewrite_allocator_marker(
-        &inputs[0],
-        "<specialized-fixed<char,long>>",
-        "<specialized-fixed<char,~>>",
-    );
-    let output = dir.path().join("merged.db");
-    merge_into(&inputs, &output);
-    let conn = Connection::open(output).unwrap();
-    assert_eq!(
-        allocator_review_targets(&conn),
-        [
-            (
-                "app::malloc(int) <specialized-fixed<char,=int>>".into(),
-                1,
-                0,
-                "ambiguous".into()
-            ),
-            (
-                "app::malloc(int) <specialized-fixed<char,~>>".into(),
-                0,
-                0,
-                "ambiguous".into()
-            ),
-        ]
-    );
+             void run() { malloc<char,long>(0); }";
+        let provider = format!(
+            "template<{provider_primary}> int* malloc({provider_type});
+             template<> int* malloc<{provider_args}>({provider_type}) {{ return nullptr; }}"
+        );
+        let inputs =
+            allocator_review_inputs(dir.path(), [("caller", caller), ("provider", &provider)]);
+        rewrite_allocator_marker(
+            &inputs[0],
+            "<specialized-fixed<char,long>>",
+            "<specialized-fixed<char,~>>",
+        );
+        let output = dir.path().join("merged.db");
+        merge_into(&inputs, &output);
+        let conn = Connection::open(output).unwrap();
+        let original = "app::malloc(int) <specialized-fixed<char,~>>".into();
+        let expected = if let Some(marker) = marker {
+            vec![
+                (
+                    format!("app::malloc(int) <specialized-{marker}>"),
+                    1,
+                    0,
+                    "ambiguous".into(),
+                ),
+                (original, 0, 0, "ambiguous".into()),
+            ]
+        } else {
+            vec![(original, 0, 0, "external".into())]
+        };
+        assert_eq!(
+            allocator_review_targets(&conn),
+            expected,
+            "{provider_primary}, {provider_args}, {provider_type}"
+        );
+    }
 }
 
 #[test]

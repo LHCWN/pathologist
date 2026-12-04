@@ -702,10 +702,7 @@ fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> boo
         | (Some(a), Some(b @ UNKNOWN_SPECIALIZATION)) => {
             a_storage == b_storage && trace_ir::exported_specialization_arguments_compatible(a, b)
         }
-        (Some(a), Some(b))
-            if trace_ir::legacy_specialization_missing_default(a, b)
-                || trace_ir::legacy_specialization_missing_default(b, a) =>
-        {
+        (Some(a), Some(b)) if specialization_completion_needs_evidence(a, b) => {
             a_storage == b_storage
         }
         (Some(a), Some(b)) => {
@@ -716,13 +713,20 @@ fn allocator_template_signatures_compatible(name: &str, a: &str, b: &str) -> boo
     }
 }
 
-fn default_completion_candidate(a: &str, b: &str) -> bool {
-    allocator_signature_parts(a)
-        .1
-        .zip(allocator_signature_parts(b).1)
-        .is_some_and(|(a, b)| {
-            trace_ir::legacy_specialization_missing_default(a, b)
-                || trace_ir::legacy_specialization_missing_default(b, a)
+fn specialization_completion_needs_evidence(a: &str, b: &str) -> bool {
+    trace_ir::legacy_specialization_missing_default(a, b)
+        || trace_ir::legacy_specialization_missing_default(b, a)
+        || trace_ir::exported_specialization_fills_padding(a, b)
+}
+
+fn incomplete_specialization_candidate(a: &str, b: &str) -> bool {
+    let (a_storage, a) = allocator_signature_parts(a);
+    let (b_storage, b) = allocator_signature_parts(b);
+    a_storage == b_storage
+        && a.zip(b).is_some_and(|(caller, definition)| {
+            (caller == UNKNOWN_SPECIALIZATION
+                && trace_ir::exported_specialization_parts(definition).is_some())
+                || specialization_completion_needs_evidence(caller, definition)
         })
 }
 
@@ -784,7 +788,7 @@ fn matching_definitions<'a>(
                 // A legacy unmarked call may already have selected a template.
                 // Its ordinary candidates still compete on strength below.
                 marker.is_none()
-                    || default_completion_candidate(signature, &candidate.signature)
+                    || incomplete_specialization_candidate(signature, &candidate.signature)
                     || same_type.iter().all(|def| {
                         definition_signatures_match(
                             def,
@@ -1617,15 +1621,15 @@ pub fn merge_databases<P: AsRef<Path>>(
                     if let Some(defs) = definitions_by_name.get(&orig_callee.name) {
                         let (candidates, is_fallback) =
                             matching_definitions(defs, &orig_callee.signature, &primary_storages);
-                        let default_fallback = candidates.iter().any(|candidate| {
-                            default_completion_candidate(&orig_callee.signature, &candidate.signature)
+                        let incomplete_fallback = candidates.iter().any(|candidate| {
+                            incomplete_specialization_candidate(&orig_callee.signature, &candidate.signature)
                         });
                         let candidates = prefer_definitions(candidates,
                             unified_functions[(new_caller_id - 1) as usize].target_id,
-                            is_fallback || default_fallback, &primary_storages);
-                        if default_fallback {
-                            // The older row has no value for the omitted slot.
-                            // Keep the original edge alongside possible definitions.
+                            is_fallback || incomplete_fallback, &primary_storages);
+                        if incomplete_fallback {
+                            // Keep the original edge alongside definitions whose
+                            // identity needs argument values missing from the call.
                             let mut ids: Vec<_> = candidates.iter().map(|def| def.new_fn_id).collect();
                             ids.push(fn_remap[db_idx][&edge.callee_fn_id]);
                             ids.sort_unstable();
