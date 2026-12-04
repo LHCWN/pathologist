@@ -1,6 +1,6 @@
 # Static checker framework
 
-**Status** — Design proposal.
+**Status** — C++ declaration signature work has started. See [milestone 1](IMPLEMENTATION.md#1-correct-c-signature-identity-and-overload-resolution).
 
 Pathologist can use its C and C++ lowering, call graph, and function models to check properties that depend on execution order across function calls. The first release infers effects from resolved in-tree bodies for null dereference and double free. Use-after-free tests whether a third rule can reuse the same operations, object identities, and lifetime state.
 

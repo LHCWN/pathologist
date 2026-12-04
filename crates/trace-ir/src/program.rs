@@ -1416,7 +1416,7 @@ impl Program {
                 && target.is_const_member == f.is_const_member
                 && target.ref_qualifier == f.ref_qualifier
                 && target.variadic == f.variadic
-                && crate::SymbolTable::references_alike(target, f)
+                && crate::SymbolTable::parameter_bindings_alike(target, f)
                 && MethodKind::of_function(&target.name)
                     .is_some_and(|(owner, _)| owner == cls || self.derives_from(&owner, &cls))
                 && expected_arity
