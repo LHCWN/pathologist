@@ -486,20 +486,22 @@ primary. The list includes arguments that lowering can deduce directly
 from the formal parameters and concrete type or integral-literal defaults
 for slots the function declaration cannot deduce. A prefix before a pack
 can combine deduced and defaulted slots when all omitted prefix slots and
-the pack length are known.
+the pack length are known. A single trailing `Ts*...` expansion can supply
+concrete pack arguments from the specialization's pointer formals.
 Lowering uses the written template arguments and compatible function
 parameters to identify the primary
 when overloads are visible. A concrete slot filled from a template default
 has an `=` prefix, as in ` <specialized-fixed<char,=int>>`. Complete argument
 lists compare by value regardless of default provenance. A short legacy
-list can reach a same-storage definition when its recorded arguments and
-any recorded primary kind agree, and the missing suffix consists of
+list can reach a same-storage definition when its known arguments and
+any recorded primary kind agree, and its missing suffix consists of
 recorded defaults. A fixed primary can also include omitted padding in
-that suffix. At least one recorded default is needed for this fallback.
-The unknown ` <specialized>` marker can reach a same-storage
-definition with any recorded default. The merge retains the original
-target and marks those edges ambiguous because the legacy signature supplies
-no concrete value for the omitted argument.
+that suffix. An unresolved legacy slot, including equal-length padding,
+can match a recorded default as a possible value. The unknown
+` <specialized>` marker can reach a same-storage definition with any
+recorded default. The merge retains the original target and marks those
+edges ambiguous when the legacy signature leaves a recorded default
+unresolved.
 This fallback does not establish identity for strength selection or merge
 diagnostics. An empty recorded list uses the corresponding
 marker with empty inner brackets, for example ` <specialized-pack<>>`.

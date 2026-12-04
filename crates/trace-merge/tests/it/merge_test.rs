@@ -6405,6 +6405,26 @@ fn allocator_relinking_retains_default_arguments_and_integral_type_evidence() {
             1,
             "direct",
         ),
+        (
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<char,long>(long*);
+             void run(long* p) { malloc<char,long>(p); }",
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<>(long*) { return nullptr; }",
+            "app::malloc(long*) <specialized-pack<char,long>> [refs=value]",
+            0,
+            "external",
+        ),
+        (
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<int,long,short>(long*, short*);
+             void run(long* p, short* q) { malloc<int,long,short>(p,q); }",
+            "template<class T = int, class... Ts> int* malloc(Ts*...);
+             template<> int* malloc<>(long*, short*) { return nullptr; }",
+            "app::malloc(long*, short*) <specialized-pack<=int,long,short>> [refs=value,value]",
+            1,
+            "direct",
+        ),
     ] {
         let dir = tempdir().unwrap();
         let inputs =
@@ -6518,6 +6538,87 @@ fn legacy_unknown_allocator_default_keeps_the_unresolved_edge() {
             ),
         ]
     );
+}
+
+#[test]
+fn legacy_allocator_padding_does_not_prove_a_concrete_default() {
+    let dir = tempdir().unwrap();
+    let inputs = allocator_review_inputs(
+        dir.path(),
+        [
+            (
+                "caller",
+                "template<class T, class U = long> int* malloc(int);
+             template<> int* malloc<char,long>(int);
+             void run() { malloc<char,long>(0); }",
+            ),
+            (
+                "provider",
+                "template<class T, class U = int> int* malloc(int);
+             template<> int* malloc<char>(int) { return nullptr; }",
+            ),
+        ],
+    );
+    rewrite_allocator_marker(
+        &inputs[0],
+        "<specialized-fixed<char,long>>",
+        "<specialized-fixed<char,~>>",
+    );
+    let output = dir.path().join("merged.db");
+    merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    assert_eq!(
+        allocator_review_targets(&conn),
+        [
+            (
+                "app::malloc(int) <specialized-fixed<char,=int>>".into(),
+                1,
+                0,
+                "ambiguous".into()
+            ),
+            (
+                "app::malloc(int) <specialized-fixed<char,~>>".into(),
+                0,
+                0,
+                "ambiguous".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn legacy_short_allocator_unresolved_prefix_keeps_only_default_candidates() {
+    for (provider_args, default_available) in [("2", true), ("2,int", false)] {
+        let dir = tempdir().unwrap();
+        let caller = "template<int N, class T = int> int* malloc(int);
+             template<> int* malloc<2,int>(int);
+             void run() { malloc<2,int>(0); }";
+        let provider = format!(
+            "template<int N, class T = int> int* malloc(int);
+             template<> int* malloc<{provider_args}>(int) {{ return nullptr; }}"
+        );
+        let inputs =
+            allocator_review_inputs(dir.path(), [("caller", caller), ("provider", &provider)]);
+        rewrite_allocator_marker(&inputs[0], "<specialized-fixed<2,int>>", "<specialized<?>>");
+        let output = dir.path().join("merged.db");
+        merge_into(&inputs, &output);
+        let conn = Connection::open(output).unwrap();
+        let original = "app::malloc(int) <specialized<?>>".into();
+        let expected = if default_available {
+            vec![
+                (
+                    "app::malloc(int) <specialized-fixed<2,=int>>".into(),
+                    1,
+                    0,
+                    "ambiguous".into(),
+                ),
+                (original, 0, 0, "ambiguous".into()),
+            ]
+        } else {
+            vec![(original, 0, 0, "external".into())]
+        };
+        assert_eq!(allocator_review_targets(&conn), expected, "{provider_args}");
+    }
 }
 
 #[test]

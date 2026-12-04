@@ -265,8 +265,8 @@ pub fn specialization_argument_values(list: &str) -> Cow<'_, str> {
     )
 }
 
-/// An older signature may omit defaults even when it records the primary
-/// kind. The omitted values supply fallback evidence, not linkage identity.
+/// An older signature may omit or leave defaulted slots unresolved. These
+/// slots supply fallback evidence, not linkage identity.
 pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> bool {
     let Some((longer, Some(kind))) = exported_specialization_parts(longer) else {
         return false;
@@ -284,19 +284,23 @@ pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> boo
         return false;
     }
     let mut longer = specialization_slots(longer);
-    if !specialization_slots(shorter).all(|a| {
-        longer
-            .next()
-            .is_some_and(|b| a == b.strip_prefix('=').unwrap_or(b))
-    }) {
-        return false;
+    let mut missing_default = false;
+    for slot in specialization_slots(shorter) {
+        let Some(current) = longer.next() else {
+            return false;
+        };
+        let default = current.starts_with('=');
+        if matches!(slot, "?" | OMITTED_SPECIALIZATION_ARGUMENT) {
+            missing_default |= default;
+        } else if slot != current.strip_prefix('=').unwrap_or(current) {
+            return false;
+        }
     }
-    let mut has_default = false;
     longer.all(|slot| {
         let default = slot.starts_with('=');
-        has_default |= default;
+        missing_default |= default;
         default || (kind == AllocatorPrimaryKind::Fixed && slot == OMITTED_SPECIALIZATION_ARGUMENT)
-    }) && has_default
+    }) && missing_default
 }
 
 /// Compare recorded slots, allowing omitted trailing padding in legacy
@@ -361,6 +365,8 @@ pub enum AllocatorTemplate {
         /// parameter, paired with the type modifiers added by the formal.
         /// Indexed by template argument.
         direct_type_formals: Box<[Option<(usize, AllocatorTypeDeduction)>]>,
+        /// The first formal expanded by a trailing, direct `Types*...` pack.
+        direct_pointer_pack: Option<usize>,
         /// Concrete template defaults for slots the function declaration cannot deduce.
         template_defaults: Box<[Option<AllocatorTemplateArgument>]>,
         /// Type information available before instantiating each explicit formal.

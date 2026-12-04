@@ -86,6 +86,12 @@ The incomplete-signature and deduced-prefix follow-up reproduced the same
 Both solvers reached fixpoint and the same 18 Windows-reference checks
 differed. Reports are under `target/review/dec03-round5/canonical/`.
 
+The December 4 follow-up for unresolved defaults and deduced pointer packs
+matched the same 137 analysis relations per corpus in the pinned debug
+canonical runs. Both solvers reached fixpoint and the same 18
+Windows-reference checks differed. Reports are under
+`target/review/dec04-followup/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from
