@@ -488,6 +488,8 @@ for slots the function declaration cannot deduce. A prefix before a pack
 can combine deduced and defaulted slots when all omitted prefix slots and
 the pack length are known. A single trailing `Ts*...` expansion can supply
 concrete pack arguments from the specialization's pointer formals.
+A one-dimensional array parameter supplies its element type after parameter
+adjustment.
 Lowering uses the written template arguments and compatible function
 parameters to identify the primary
 when overloads are visible. A concrete slot filled from a template default
@@ -502,7 +504,9 @@ uses the unknown ` <specialized>` marker can reach same-storage definitions
 with recorded argument lists. The merge keeps the original target and
 marks those edges ambiguous when the call has an unknown list, leaves a
 recorded default unresolved, or could fill a padded slot with a concrete
-argument.
+argument. A strong definition with the same complete fixed-arity arguments,
+known primary kind, and matching recorded bindings takes precedence over
+weak incomplete candidates.
 This fallback does not establish identity for strength selection or merge
 diagnostics. An empty recorded list uses the corresponding
 marker with empty inner brackets, for example ` <specialized-pack<>>`.

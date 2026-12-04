@@ -28743,9 +28743,18 @@ fn deduced_allocator_pointer_pack(
                 return None;
             }
             let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
-            // A by-value parameter drops cv from its outer pointer only.
-            let pointee = strip_trailing_cv(&spelling).strip_suffix('*')?.trim_end();
-            concrete_allocator_type_argument(program, pointee.to_owned())
+            let pointee = if let Some(pointee) = strip_trailing_cv(&spelling).strip_suffix('*') {
+                // A by-value parameter drops cv from its outer pointer only.
+                pointee
+            } else if spelling.ends_with(']') {
+                // A single-dimensional array formal adjusts to an element
+                // pointer. Remaining array bounds and parenthesized
+                // bindings cannot supply a concrete element type here.
+                container_elements::split_top_level(&spelling, '[')?.0
+            } else {
+                return None;
+            };
+            concrete_allocator_type_argument(program, pointee.trim_end().to_owned())
         })
         .collect()
 }

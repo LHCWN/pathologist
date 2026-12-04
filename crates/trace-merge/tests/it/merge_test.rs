@@ -6595,6 +6595,77 @@ fn legacy_allocator_padding_does_not_prove_a_concrete_default() {
 }
 
 #[test]
+fn exact_strong_allocator_precedes_an_incomplete_weak_candidate() {
+    let dir = tempdir().unwrap();
+    let primary = "template<class T, class U> int* malloc(T, U*);";
+    let caller = format!(
+        "{primary} template<> int* malloc<char,int>(char,int*);
+         void run(int* p) {{ malloc<char,int>('x',p); }}"
+    );
+    let weak = format!(
+        "{primary} template<> __attribute__((weak)) int* malloc<char,int>(char,int*) {{ return nullptr; }}"
+    );
+    let strong =
+        format!("{primary} template<> int* malloc<char,int>(char,int*) {{ return nullptr; }}");
+    let inputs = allocator_review_inputs(
+        dir.path(),
+        [("caller", &caller), ("weak", &weak), ("strong", &strong)],
+    );
+    rewrite_allocator_marker(
+        &inputs[1],
+        "<specialized-fixed<char,int>>",
+        "<specialized-fixed<char,~>>",
+    );
+
+    let exact = "app::malloc(char, int*) <specialized-fixed<char,int>> [refs=-,value]";
+    let padded = "app::malloc(char, int*) <specialized-fixed<char,~>> [refs=-,value]";
+    let output = dir.path().join("merged.db");
+    merge_into(&inputs[..2], &output);
+    let conn = Connection::open(&output).unwrap();
+    assert_eq!(
+        allocator_review_targets(&conn),
+        [
+            (exact.into(), 0, 0, "ambiguous".into()),
+            (padded.into(), 1, 1, "ambiguous".into()),
+        ]
+    );
+    drop(conn);
+
+    merge_into(&inputs, &output);
+    let conn = Connection::open(&output).unwrap();
+    assert_eq!(
+        allocator_review_targets(&conn),
+        [(exact.into(), 1, 0, "direct".into())]
+    );
+    drop(conn);
+
+    let input = Connection::open(&inputs[1]).unwrap();
+    assert_eq!(
+        input
+            .execute(
+                "UPDATE functions SET is_weak = 0 WHERE signature = ?1 AND is_weak = 1",
+                [padded],
+            )
+            .unwrap(),
+        1
+    );
+    trace_db::record_database_identity(&input).unwrap();
+    drop(input);
+    merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    let mut targets = allocator_review_targets(&conn);
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            (exact.into(), 0, 0, "ambiguous".into()),
+            (exact.into(), 1, 0, "ambiguous".into()),
+            (padded.into(), 1, 0, "ambiguous".into()),
+        ]
+    );
+}
+
+#[test]
 fn legacy_short_allocator_unresolved_prefix_keeps_only_default_candidates() {
     for (provider_args, default_available) in [("2", true), ("2,int", false)] {
         let dir = tempdir().unwrap();
@@ -6662,9 +6733,9 @@ fn zero_parameter_allocator_pack_prefers_the_strong_definition() {
     );
 }
 
-fn allocator_review_inputs(
+fn allocator_review_inputs<const N: usize>(
     dir: &std::path::Path,
-    sources: [(&str, &str); 2],
+    sources: [(&str, &str); N],
 ) -> Vec<std::path::PathBuf> {
     sources
         .into_iter()
