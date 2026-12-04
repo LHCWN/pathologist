@@ -4,11 +4,13 @@ How lowering records values, returns, conditions, casts and smart-pointer unwrap
 
 ## Type storage
 
-Member-function pointers carry optional const/ref signature metadata. Parsed
-declarations record it explicitly; missing metadata in coarse or legacy types
-remains conservative. `FnPtr` parameter lists use a trailing `Ellipsis` for a
-declared variadic signature and `Unknown` for unresolved types or coarse open
-signatures. A dependent `Unknown` parameter does not hide later known parameters.
+Member-function pointers carry optional receiver const/ref qualifiers and
+known reference kinds for explicit parameters. Cast target selection and
+indirect invocation use the same signature comparison. Coarse and legacy
+descriptors without reference kinds retain the existing type comparison.
+`FnPtr` parameter lists use a trailing `Ellipsis` for a declared variadic
+signature and `Unknown` for unresolved types or coarse open signatures. A
+dependent `Unknown` parameter does not hide later known parameters.
 
 Type tables share immutable `Arc<TypeDesc>` descriptors and typedef alias
 payloads across simultaneously live headers and translation units. Interning
@@ -16,9 +18,23 @@ order, IDs, layouts, and tag-completion state remain local to each table;
 aggregate union replaces a shared descriptor rather than modifying it.
 Sharing requires full structural equality, including collision checks, and
 weak pool entries do not retain unused descriptor payloads. The public Rust
-`TypeInfo.desc` field is an `Arc`; match through `.as_ref()`. Serialized type
-values and exported data are unchanged. See [memory measurements](MEMORY_PROFILE.md)
+`TypeInfo.desc` field is an `Arc`; match through `.as_ref()`. Pooling preserves
+serialized type values and exported data. See [memory measurements](MEMORY_PROFILE.md)
 and [evaluation report](EVAL_REPORT.md#struct-compaction-expansion-sharing-and-lifecycle-reclamation--2026-10-01).
+
+### C++ parameter binding in declaration identity
+
+`Function` records known lvalue and rvalue reference kinds for in-tree
+declarations at explicit parameter positions, including packs and excluding
+`this`. Lowering resolves visible reference aliases and applies reference
+collapsing before recording the kind. It also records references to known
+class objects and which non-const lvalue references reject rvalues. Overload
+selection uses these facts alongside the flow type. Positions without a known
+reference kind use the existing signature matching rules. `ExplicitParams`
+exposes the kind alongside the fixed parameter's flow type. The flow type and
+`reference_params` control address and value flow. Declaration-only dependency
+headers use the existing signature representation until call ranking can use
+the new distinctions.
 
 ### Call-record storage and merge lifetime
 

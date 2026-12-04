@@ -890,10 +890,13 @@ Member-pointer descriptors retained in linking facts carry an optional
 class with the same spelling. Absent values in earlier exports default to false;
 false values are omitted when writing descriptors. Display names retain the
 original owner spelling.
-Function-member descriptors also retain optional `qualifiers` metadata
-(`is_const`, `ref_qualifier`); absence in older linking facts leaves selection
-conservative. Callable parameter lists distinguish a declared `Ellipsis` tail
-from `Unknown` parameters and coarse signatures. A standalone interned tail
+Function-member descriptors retain optional `qualifiers` metadata
+(`is_const`, `ref_qualifier`) and a `parameter_references` array. The array
+records `Lvalue` or `Rvalue` at known explicit parameter positions and excludes
+the implicit owner slot. Null and omitted positions carry no reference-kind
+constraint. Older linking facts can omit either field. Callable parameter
+lists distinguish a declared `Ellipsis` tail from `Unknown` parameters and
+coarse signatures. A standalone interned tail
 marker exports as type kind `ellipsis` and display name `...`.
 
 ### locations

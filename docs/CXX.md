@@ -58,6 +58,17 @@ C++-aware only where it must be — everything else reuses the C machinery.
   its parameters, before any body is lowered, so a body also sees a member
   function *defined* further down the class (#96). `using namespace`
   directives are not searched (see the arrow section below).
+- **Parameter reference kinds**: In-tree declaration matching and signature-based
+  redirects distinguish `T &` from `T &&` even when they have the same flow
+  type. This includes unnamed parameters and aliases such as `using Ref = T &`,
+  where `Ref &&` collapses to `T &`. Template parameters hide aliases with the
+  same name. Default arguments are shared only between declarations whose
+  known reference kinds agree. For the same class, overload selection rules
+  out `T &&` for a known lvalue and non-const `T &` for a known rvalue.
+  Named and unnamed alias parameters use the alias referent's const
+  qualification. A const qualifier applied to a reference alias has no effect.
+  A different referent may accept a temporary produced by conversion.
+  [IR representation](IR.md#c-parameter-binding-in-declaration-identity)
 - **Type aliases**: `using Alias = T;` (#91) registers like
   `typedef T Alias;`, pointer, array and function shapes included. An alias
   template (`template<class T> using V = ...`) is not lowered. A typedef

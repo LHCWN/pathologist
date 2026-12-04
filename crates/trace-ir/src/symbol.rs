@@ -150,6 +150,22 @@ impl Variable {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ParameterReferenceKind {
+    Lvalue,
+    Rvalue,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ParameterReference {
+    pub kind: ParameterReferenceKind,
+    /// A reference with a known class-object referent. A reference to
+    /// a pointer to that class can have the same lowered flow type.
+    pub binds_class: bool,
+    /// A non-const lvalue reference to a known class object.
+    pub rejects_rvalues: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Function {
     pub id: FnId,
@@ -246,6 +262,10 @@ pub struct Function {
     /// reference parameter from a value one before any body is seen
     /// (docs/IR.md, "Dereferenced operands").
     pub reference_params: Vec<bool>,
+    /// Known C++ reference kinds at explicit source positions, including
+    /// packs. Positions with no known reference kind can be omitted at the
+    /// end. Separate from the flow encoding in `reference_params`.
+    pub parameter_reference_kinds: Box<[Option<ParameterReference>]>,
     /// Declared `virtual` (C++ methods). Virtual dispatch expansion treats a
     /// method as virtual if *any* entry with its qualified name carries this
     /// flag, so out-of-class definitions without the token still participate.
@@ -270,6 +290,14 @@ pub struct Function {
 }
 
 impl Function {
+    /// Whether the known reference kinds agree wherever both were read.
+    pub fn parameter_reference_kinds_agree(&self, other: &Self) -> bool {
+        self.parameter_reference_kinds
+            .iter()
+            .zip(&other.parameter_reference_kinds)
+            .all(|(&a, &b)| a.zip(b).is_none_or(|(a, b)| a.kind == b.kind))
+    }
+
     /// Check the declaration-order pack slots shared by type lookup and wiring.
     pub fn debug_assert_pack_positions(&self, implicit_params: usize) {
         debug_assert!(
@@ -648,6 +676,42 @@ fn absorb_redeclaration(
             .map(<[TypeId]>::to_vec)
             .unwrap_or_else(|| func.param_type_ids.clone());
     }
+    if func
+        .parameter_reference_kinds
+        .iter()
+        .enumerate()
+        .any(|(i, kind)| {
+            kind.is_some_and(|kind| {
+                existing
+                    .parameter_reference_kinds
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|known| {
+                        known.kind == kind.kind
+                            && ((known.binds_class && !kind.binds_class)
+                                || (known.rejects_rvalues && !kind.rejects_rvalues))
+                    })
+            })
+        })
+    {
+        let mut kinds = func.parameter_reference_kinds.to_vec();
+        kinds.resize(
+            kinds.len().max(existing.parameter_reference_kinds.len()),
+            None,
+        );
+        for (kind, &known) in kinds.iter_mut().zip(&existing.parameter_reference_kinds) {
+            *kind = match (known, *kind) {
+                (Some(mut known), Some(incoming)) if known.kind == incoming.kind => {
+                    known.binds_class &= incoming.binds_class;
+                    known.rejects_rvalues &= incoming.rejects_rvalues;
+                    Some(known)
+                }
+                _ => known.or(*kind),
+            };
+        }
+        existing.parameter_reference_kinds = kinds.into_boxed_slice();
+    }
     // A reference list is one declaration's, whole: the first one read, or,
     // while it has no tail entry, a variadic one's, whose list ends with the
     // tail entry `variadic` needs.
@@ -708,23 +772,45 @@ impl ExplicitParams<'_> {
         if i >= self.len {
             return None;
         }
-        let mut at = self.skip + i;
         if self.f.params.is_empty() {
-            return self.supplied?.get(at).copied();
+            return self.supplied?.get(self.skip + i).copied();
         }
         // Definitions retain every pack variable at its declared position;
         // prototypes' type lists already omit them.
-        for &pack in &self.f.pack_positions {
-            if at < self.skip + pack as usize {
-                break;
-            }
-            at += 1;
-        }
+        let at = self.skip + self.declaration_position(i);
         self.supplied
             .and_then(|ts| ts.get(at))
             .or_else(|| self.f.param_type_ids.get(at))
             .copied()
             .or_else(|| self.table.param_type(self.f.params[at]))
+    }
+
+    /// Binding of fixed explicit parameter `i` when it is a known reference.
+    pub fn reference_kind(&self, i: usize) -> Option<ParameterReferenceKind> {
+        self.reference(i).map(|reference| reference.kind)
+    }
+
+    /// The declaration's reference binding, including known referent shape.
+    pub fn reference(&self, i: usize) -> Option<ParameterReference> {
+        if i >= self.len {
+            return None;
+        }
+        self.f
+            .parameter_reference_kinds
+            .get(self.declaration_position(i))
+            .copied()
+            .flatten()
+    }
+
+    fn declaration_position(&self, fixed: usize) -> usize {
+        let mut position = fixed;
+        for &pack in &self.f.pack_positions {
+            if position < pack as usize {
+                break;
+            }
+            position += 1;
+        }
+        position
     }
 
     /// The type at actual position `i`, when the declaration fixes it.
@@ -1382,10 +1468,15 @@ impl SymbolTable {
     /// is still unit-local and has to be remapped.
     pub fn register_function(
         &mut self,
-        func: Function,
+        mut func: Function,
         param_types: Option<&[TypeId]>,
         types: Option<&crate::TypeTable>,
     ) -> FnRegistration {
+        // Dependency headers contribute declarations only. Defer splitting
+        // their overloads until calls can rank the resulting candidates.
+        if !func.parameter_reference_kinds.is_empty() && self.file_is_dep(func.span.file) {
+            func.parameter_reference_kinds = Box::default();
+        }
         let incoming = func.id;
         if func.is_cpp && func.declared_in_class {
             self.member_declarations
@@ -2024,7 +2115,8 @@ impl SymbolTable {
                     // them apart at a call. A member function template and a
                     // non-template of the same parameter list are distinct
                     // declarations too.
-                    if existing.is_const_member != func.is_const_member
+                    if !existing.parameter_reference_kinds_agree(func)
+                        || existing.is_const_member != func.is_const_member
                         || existing.ref_qualifier != func.ref_qualifier
                         || existing.is_member_template != func.is_member_template
                     {
@@ -2219,8 +2311,11 @@ impl SymbolTable {
         types: &crate::TypeTable,
         tolerance: SpellingTolerance,
     ) -> Option<bool> {
-        let (a, b) = (self.explicit_params(a)?, self.explicit_params(b)?);
-        self.explicit_params_alike_with(&a, &b, types, tolerance)
+        match (self.explicit_params(a), self.explicit_params(b)) {
+            (Some(a), Some(b)) => self.explicit_params_alike_with(&a, &b, types, tolerance),
+            _ if !a.parameter_reference_kinds_agree(b) => Some(false),
+            _ => None,
+        }
     }
 
     /// [`explicit_params_alike`](Self::explicit_params_alike) with both sides'
@@ -2233,14 +2328,17 @@ impl SymbolTable {
         types: &crate::TypeTable,
         tolerance: SpellingTolerance,
     ) -> Option<bool> {
-        Some(a.matches(b, |x, y| {
-            spelled_alike(
-                types,
-                types.get(x).desc.as_ref(),
-                types.get(y).desc.as_ref(),
-                tolerance,
-            )
-        }))
+        Some(
+            a.f.parameter_reference_kinds_agree(b.f)
+                && a.matches(b, |x, y| {
+                    spelled_alike(
+                        types,
+                        types.get(x).desc.as_ref(),
+                        types.get(y).desc.as_ref(),
+                        tolerance,
+                    )
+                }),
+        )
     }
 
     /// Whether a member-pointer signature can designate `callee`. Its first
@@ -2359,22 +2457,25 @@ impl SymbolTable {
                     (
                         TypeDesc::MemberPointer {
                             owner_dependent: ad,
-                            owner: a,
+                            owner: ao,
                             member: am,
                             is_function: af,
                             qualifiers: aq,
+                            ..
                         },
                         TypeDesc::MemberPointer {
                             owner_dependent: bd,
-                            owner: b,
+                            owner: bo,
                             member: bm,
                             is_function: bf,
                             qualifiers: bq,
+                            ..
                         },
                     ) => {
                         af == bf
                             && aq.zip(*bq).is_none_or(|(a, b)| a == b)
-                            && (*ad || *bd || member_template_names_alike(types, a, b))
+                            && crate::types::member_parameter_references_agree(a, b)
+                            && (*ad || *bd || member_template_names_alike(types, ao, bo))
                             && alike(types, am, bm)
                     }
                     _ => false,
@@ -2403,6 +2504,7 @@ impl SymbolTable {
         } else {
             alike(types, ret, result)
         };
+        let reference_kinds = signature.member_parameter_references();
         result_admitted
             && self.explicit_params(f).is_none_or(|formals| {
                 (if explicit.last() == Some(&TypeDesc::Ellipsis) {
@@ -2415,8 +2517,17 @@ impl SymbolTable {
                             formals.len() == explicit.len()
                         }
                 }) && explicit.iter().enumerate().all(|(i, actual)| {
-                    matches!(actual, TypeDesc::Unknown | TypeDesc::Ellipsis)
-                        || formals.argument_type(i).is_none_or(|ty| {
+                    formals.argument_type(i).is_none_or(|ty| {
+                        if reference_kinds
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .zip(formals.reference_kind(i))
+                            .is_some_and(|(actual, formal)| actual != formal)
+                        {
+                            return false;
+                        }
+                        matches!(actual, TypeDesc::Unknown | TypeDesc::Ellipsis) || {
                             // Function parameters undergo pointer adjustment.
                             // A named array reference retains its Array,
                             // while an abstract reference adds an address
@@ -2442,7 +2553,8 @@ impl SymbolTable {
                                 adjust(actual, reference),
                                 adjust(types.get(ty).desc.as_ref(), reference),
                             )
-                        })
+                        }
+                    })
                 })
             })
     }
@@ -2454,12 +2566,13 @@ impl SymbolTable {
     /// which an override binds. A side that recorded none, having read no
     /// declaration, agrees with any.
     pub fn references_alike(a: &Function, b: &Function) -> bool {
-        a.reference_params.is_empty()
-            || b.reference_params.is_empty()
-            || a.reference_params
-                .iter()
-                .zip(&b.reference_params)
-                .all(|(x, y)| x == y)
+        a.parameter_reference_kinds_agree(b)
+            && (a.reference_params.is_empty()
+                || b.reference_params.is_empty()
+                || a.reference_params
+                    .iter()
+                    .zip(&b.reference_params)
+                    .all(|(x, y)| x == y))
     }
 
     /// Type of a parameter variable, for overload signature comparison.
@@ -3250,7 +3363,8 @@ impl SymbolTable {
                     let cand_explicit_len = cand.params.len().saturating_sub(cand_skip);
                     let both_cpp = f.is_cpp && cand.is_cpp;
                     if both_cpp
-                        && (f.is_const_member != cand.is_const_member
+                        && (!f.parameter_reference_kinds_agree(cand)
+                            || f.is_const_member != cand.is_const_member
                             || f.ref_qualifier != cand.ref_qualifier
                             || f.is_member_template != cand.is_member_template)
                     {
@@ -3998,6 +4112,7 @@ mod tests {
             },
         ] {
             let member = |owner: &str| TypeDesc::MemberPointer {
+                parameter_references: None,
                 qualifiers: None,
                 owner_dependent: false,
                 owner: owner.into(),
@@ -4726,6 +4841,7 @@ mod tests {
         types.declare_struct("Box");
         let void = types.intern(T::Void);
         let member = |owner: &str, function| T::MemberPointer {
+            parameter_references: None,
             qualifiers: None,
             owner_dependent: false,
             owner: owner.into(),
@@ -4780,6 +4896,7 @@ mod tests {
                 vec![member("T", false)],
                 false,
                 vec![T::MemberPointer {
+                    parameter_references: None,
                     qualifiers: None,
                     owner_dependent: false,
                     owner: "C".into(),
@@ -4826,6 +4943,7 @@ mod tests {
             params,
         };
         let member = |owner: &str, dependent, function| T::MemberPointer {
+            parameter_references: None,
             qualifiers: None,
             owner: owner.into(),
             owner_dependent: dependent,
@@ -4946,6 +5064,7 @@ mod tests {
             explicit_arity: None,
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_reference_kinds: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),

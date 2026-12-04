@@ -694,7 +694,8 @@ fn merge_unit(
                 if !(func.is_cpp && base.is_cpp) {
                     return true;
                 }
-                base.params.len() == func.params.len()
+                base.parameter_reference_kinds_agree(func)
+                    && base.params.len() == func.params.len()
                     && func.params.iter().enumerate().all(|(i, old)| {
                         let incoming = unit_param_types.get(old).copied();
                         let existing = base.param_type_ids.get(i).copied().or_else(|| {
@@ -1927,6 +1928,7 @@ fn respelled_declarations(
                 .filter(|f| {
                     f.is_defined
                         && f.linkage == trace_ir::Linkage::Internal
+                        && f.parameter_reference_kinds_agree(declaration)
                         && f.variadic == declaration.variadic
                         && f.is_const_member == declaration.is_const_member
                         && f.ref_qualifier == declaration.ref_qualifier
@@ -2800,6 +2802,7 @@ mod tests {
                 explicit_arity: Some(1),
                 default_args: 0,
                 reference_params: Vec::new(),
+                parameter_reference_kinds: Box::default(),
                 owner_unresolved: false,
                 variadic: false,
                 pack_positions: Vec::new(),
@@ -2887,6 +2890,7 @@ mod tests {
             explicit_arity: Some(1),
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_reference_kinds: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3021,6 +3025,7 @@ mod tests {
             explicit_arity: Some(0),
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_reference_kinds: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3135,6 +3140,7 @@ mod tests {
                 explicit_arity: Some(0),
                 default_args: 0,
                 reference_params: Vec::new(),
+                parameter_reference_kinds: Box::default(),
                 owner_unresolved: false,
                 variadic: false,
                 pack_positions: Vec::new(),
@@ -3212,6 +3218,7 @@ mod tests {
             explicit_arity: Some(arity),
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_reference_kinds: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3456,6 +3463,7 @@ mod tests {
             explicit_arity: Some(0),
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_reference_kinds: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3710,6 +3718,7 @@ mod tests {
                 explicit_arity: Some(0),
                 default_args: 0,
                 reference_params: Vec::new(),
+                parameter_reference_kinds: Box::default(),
                 owner_unresolved: false,
                 variadic: false,
                 pack_positions: Vec::new(),

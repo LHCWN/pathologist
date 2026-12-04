@@ -4426,6 +4426,7 @@ mod tests {
             Some(SlotGuard::FnParams(2))
         ));
         let member = TD::MemberPointer {
+            parameter_references: None,
             qualifiers: None,
             owner_dependent: false,
             owner: "Ctx".into(),
@@ -4843,6 +4844,7 @@ mod tests {
                 explicit_arity: None,
                 default_args: 0,
                 reference_params: Vec::new(),
+                parameter_reference_kinds: Box::default(),
                 owner_unresolved: false,
                 variadic: false,
                 pack_positions: Vec::new(),
