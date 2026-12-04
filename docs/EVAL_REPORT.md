@@ -99,6 +99,11 @@ saved macOS analysis relations and reached solver fixpoint. The same 18
 Windows-reference checks differed. Reports are under
 `target/review/dec04-restart/canonical/`.
 
+The array-parameter and weak-padding follow-up matched all 137 saved macOS
+analysis relations for each pinned debug canonical corpus. Both solvers
+reached fixpoint, with the same 18 Windows-reference differences. Reports
+are under `target/review/dec04-array/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

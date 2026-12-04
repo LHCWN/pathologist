@@ -2386,7 +2386,7 @@ fn type_spelling_at(
 
 /// Split at the last `target` outside template arguments, parenthesized
 /// declarators, and array bounds.
-fn split_top_level(spelling: &str, target: char) -> Option<(&str, &str)> {
+pub(super) fn split_top_level(spelling: &str, target: char) -> Option<(&str, &str)> {
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;

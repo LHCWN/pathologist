@@ -2833,6 +2833,52 @@ template<> int* malloc<>(long* const, long* const* const, const long* const vola
 }
 
 #[test]
+fn allocator_pointer_pack_deduces_single_array_parameter_elements() {
+    let (program, _) = analyze_source(&[(
+        "pack.cpp",
+        r#"
+namespace arrays {
+template<class T = int, class... Ts> int* malloc(Ts*...);
+constexpr int sizes[] = {4};
+using ConstShorts = const short[2];
+template<> int* malloc<>(long a[sizes[0]], const long b[], long* const c[3], ConstShorts d) {
+    return nullptr;
+}
+}
+namespace multidimensional {
+template<class T = int, class... Ts> int* malloc(Ts*...);
+template<> int* malloc<>(long a[4][3]) {
+    return nullptr;
+}
+}
+namespace array_pointer {
+template<class T = int, class... Ts> int* malloc(Ts*...);
+template<> int* malloc<>(long (*a)[4]) {
+    return nullptr;
+}
+}
+"#,
+    )]);
+    for (name, expected) in [
+        (
+            "arrays::malloc",
+            "<specialized-pack<=int,long,const long,long*const,const short>>",
+        ),
+        ("multidimensional::malloc", "<specialized>"),
+        ("array_pointer::malloc", "<specialized>"),
+    ] {
+        let specializations: Vec<_> = program
+            .symbols
+            .functions
+            .iter()
+            .filter(|fun| fun.name == name)
+            .filter_map(|fun| fun.allocator_template.as_deref()?.specialization_identity())
+            .collect();
+        assert_eq!(specializations, [expected], "{name}");
+    }
+}
+
+#[test]
 fn allocator_specialization_matches_a_fixed_arity_deduced_suffix_across_tus() {
     let (program, result) = analyze_source(&[
         (

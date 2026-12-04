@@ -730,6 +730,34 @@ fn incomplete_specialization_candidate(a: &str, b: &str) -> bool {
         })
 }
 
+/// The exact bucket already agrees on storage and normalized arguments.
+fn has_exact_strong_specialization(
+    marker: Option<&str>,
+    references: &str,
+    storage: &str,
+    exact: &[&DefRecord],
+) -> bool {
+    use trace_ir::AllocatorPrimaryKind::Fixed;
+    let Some((args, Some(Fixed))) = marker.and_then(trace_ir::exported_specialization_parts) else {
+        return false;
+    };
+    if args.contains(['?', '~'])
+        || references.contains('?')
+        || (references.is_empty() && (storage.contains('*') || storage.contains("fn_ptr")))
+    {
+        return false;
+    }
+    exact.iter().filter(|def| !def.is_weak).any(|def| {
+        let (signature, def_references) = trace_ir::split_signature_references(&def.signature);
+        let def_marker = trace_ir::split_signature_template_identity(signature).1;
+        def_references == references
+            && matches!(
+                def_marker.and_then(trace_ir::exported_specialization_parts),
+                Some((_, Some(Fixed)))
+            )
+    })
+}
+
 fn matching_definitions<'a>(
     defs: &'a [DefRecord],
     signature: &str,
@@ -784,11 +812,18 @@ fn matching_definitions<'a>(
         // suffix. Keep it as a candidate without using it for strength
         // selection. Source position can still identify shared copies.
         if allocator {
+            let exact_strong =
+                has_exact_strong_specialization(marker, references, storage, &same_type);
             same_storage.retain(|candidate| {
+                let incomplete =
+                    incomplete_specialization_candidate(signature, &candidate.signature);
+                if candidate.is_weak && incomplete && exact_strong {
+                    return false;
+                }
                 // A legacy unmarked call may already have selected a template.
                 // Its ordinary candidates still compete on strength below.
                 marker.is_none()
-                    || incomplete_specialization_candidate(signature, &candidate.signature)
+                    || incomplete
                     || same_type.iter().all(|def| {
                         definition_signatures_match(
                             def,
@@ -2334,6 +2369,60 @@ fn chrono_lite_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_allocator_candidates_keep_image_precedence_and_shared_copies() {
+        let exact = "app::malloc(char, int*) <specialized-fixed<char,int>> [refs=-,value]";
+        let padded = "app::malloc(char, int*) <specialized-fixed<char,~>> [refs=-,value]";
+        let record = |id, target, signature: &str, is_weak| DefRecord {
+            new_fn_id: id,
+            db_idx: 0,
+            signature: signature.into(),
+            file_id: 1,
+            file_path: "header.h".into(),
+            line_start: 4,
+            is_weak,
+            target_id: Some(target),
+        };
+        let definitions = [
+            record(1, 1, exact, false),
+            record(2, 2, exact, false),
+            record(3, 3, padded, true),
+        ];
+        for (caller_target, expected) in [(Some(2), vec![2]), (None, vec![1, 2])] {
+            let (candidates, fallback) = matching_definitions(&definitions, exact, &[]);
+            assert!(!fallback);
+            let candidates = prefer_definitions(candidates, caller_target, fallback, &[]);
+            let (ids, resolution) = resolve_definition_pool(
+                &candidates,
+                0,
+                "direct".into(),
+                &[],
+                &mut MergeReport::default(),
+            );
+            assert_eq!(ids, expected);
+            assert_eq!(resolution, "direct");
+        }
+
+        for (strong_signature, padded_is_weak) in [
+            (
+                "app::malloc(char, int*) <specialized<char,int>> [refs=-,value]",
+                true,
+            ),
+            (
+                "app::malloc(char, int*) <specialized-fixed<char,int>>",
+                true,
+            ),
+            (exact, false),
+        ] {
+            let definitions = [
+                record(1, 1, strong_signature, false),
+                record(2, 2, padded, padded_is_weak),
+            ];
+            let (candidates, _) = matching_definitions(&definitions, exact, &[]);
+            assert_eq!(candidates.len(), 2, "{strong_signature}, {padded_is_weak}");
+        }
+    }
 
     #[test]
     fn legacy_declaration_matching_counts_distinct_rows() {
