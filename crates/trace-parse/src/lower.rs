@@ -28096,7 +28096,8 @@ fn deduced_allocator_pointer_pack(
                 return None;
             }
             let spelling = container_elements::type_spelling(program, ctx, source, formal)?;
-            let pointee = spelling.strip_suffix('*')?.trim_end();
+            // A by-value parameter drops cv from its outer pointer only.
+            let pointee = strip_trailing_cv(&spelling).strip_suffix('*')?.trim_end();
             concrete_allocator_type_argument(program, pointee.to_owned())
         })
         .collect()

@@ -92,6 +92,13 @@ canonical runs. Both solvers reached fixpoint and the same 18
 Windows-reference checks differed. Reports are under
 `target/review/dec04-followup/canonical/`.
 
+The December 4 independent review reran pinned debug HiView and Camera
+after fixing pointer-pack deduction for top-level parameter cv and
+preserving unresolved allocator relinks. Each corpus matched all 137
+saved macOS analysis relations and reached solver fixpoint. The same 18
+Windows-reference checks differed. Reports are under
+`target/review/dec04-restart/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

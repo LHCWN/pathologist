@@ -2807,6 +2807,32 @@ void run() { auto p = Arena::malloc(1); p(); }
 }
 
 #[test]
+fn allocator_pointer_pack_drops_only_top_level_parameter_cv() {
+    let (program, _) = analyze_source(&[(
+        "pack.cpp",
+        r#"
+namespace app {
+template<class T = int, class... Ts> int* malloc(Ts*...);
+template<> int* malloc<>(long* const, long* const* const, const long* const volatile) {
+    return nullptr;
+}
+}
+"#,
+    )]);
+    let specializations: Vec<_> = program
+        .symbols
+        .functions
+        .iter()
+        .filter(|fun| fun.name == "app::malloc")
+        .filter_map(|fun| fun.allocator_template.as_deref()?.specialization_identity())
+        .collect();
+    assert_eq!(
+        specializations,
+        ["<specialized-pack<=int,long,long*const,const long>>"]
+    );
+}
+
+#[test]
 fn allocator_specialization_matches_a_fixed_arity_deduced_suffix_across_tus() {
     let (program, result) = analyze_source(&[
         (
