@@ -204,6 +204,11 @@ Copies with the same caller, callee text and full spelling path/line/column
 share one leaf, including shared-header sites copied from multiple merge
 inputs. The lowest call-site ID supplies that leaf's query-local ID.
 
+Recognized `std::move` and `std::forward` calls keep ordinary call sites and
+edges, using their canonical names even through aliases and using-declarations.
+The edge can resolve to a declaration or an external function. The associated
+value flow is represented by the operand's flow.
+
 ## Lambda-free call graph views
 
 Version 9 makes the existing public relations the lambda-free consumer
@@ -461,13 +466,91 @@ query them.
 | `line_start` | INTEGER | Start line (always original-file coordinates via LineMap); `0` iff the function was synthesized (never declared in-tree) |
 | `line_end` | INTEGER | End line of the definition body; equals `line_start` for prototypes and synthesized externals (both `0` for a synthesized external) |
 | `linkage` | TEXT | `external`, `internal`, `none` |
-| `signature` | TEXT | Normalized function signature with parameter types (e.g. `name(int, char*)`). Decays top-level array parameters to pointers (`int[]` -> `int*`); drops qualifiers (`const`, `volatile`) and signedness, representing function pointers as `fn_ptr`. Used for best-effort C++ overload disambiguation during cross-repository linking |
+| `signature` | TEXT | Normalized function signature with parameter storage types (e.g. `name(int, char*)`) and reference binding metadata where available. Decays top-level arrays to pointers and drops qualifiers and signedness in storage types. Represents function pointers as `fn_ptr`. Used for C++ overload disambiguation during cross-repository linking |
 | `is_defined` | INTEGER | 1 if a body exists under the analyzed root. 0 rows include prototype-only declarations, synthesized externals (libc/logging backends never declared in-tree), and dependency declarations |
 | `is_dep` | INTEGER | 1 if function originates from a dependency root (`--dep`), 0 otherwise |
 | `is_weak` | INTEGER | 1 for a weak symbol, 0 otherwise; recorded only for external linkage — a `static` has none to weaken. |
 | `target_id` | INTEGER FK → `link_targets` | Owning link target; `NULL` when no target is known. |
 
 **Index:** `functions(name)`
+
+The signature marks C++ member templates and free allocator templates with
+` <template>`. Ordinary allocator declarations and definitions use
+` <ordinary>`. Allocator specializations use ` <specialized-fixed<args>>`
+for a known fixed-arity primary and ` <specialized-pack<args>>` for a known
+primary with a trailing template pack. The fixed-arity marker also applies
+when every argument is written explicitly. ` <specialized<args>>` records
+arguments with unknown primary kind. Each list uses `?` for an unresolved
+argument and `~` for an unresolved slot supplied by a known fixed-arity
+primary. The list includes arguments that lowering can deduce directly
+from the formal parameters and concrete type or integral-literal defaults
+for slots the function declaration cannot deduce. A prefix before a pack
+can combine deduced and defaulted slots when all omitted prefix slots and
+the pack length are known. A single trailing `Ts*...` expansion can supply
+concrete pack arguments from the specialization's pointer formals.
+A one-dimensional array parameter supplies its element type after parameter
+adjustment.
+Lowering uses the written template arguments and compatible function
+parameters to identify the primary
+when overloads are visible. A concrete slot filled from a template default
+has an `=` prefix, as in ` <specialized-fixed<char,=int>>`. Complete argument
+lists compare by value regardless of default provenance. A short legacy
+list can reach a same-storage definition when its known arguments and
+any recorded primary kind agree, and its missing suffix consists of
+recorded defaults. A fixed primary can also include omitted padding in
+that suffix. An unresolved legacy slot, including equal-length padding,
+can match a recorded default as a possible value. A call whose signature
+uses the unknown ` <specialized>` marker can reach same-storage definitions
+with recorded argument lists. The merge keeps the original target and
+marks those edges ambiguous when the call has an unknown list, leaves a
+recorded default unresolved, or could fill a padded slot with a concrete
+argument. A strong definition with the same complete fixed-arity arguments,
+known primary kind, and matching recorded bindings takes precedence over
+weak incomplete candidates.
+This fallback does not establish identity for strength selection or merge
+diagnostics. An empty recorded list uses the corresponding
+marker with empty inner brackets, for example ` <specialized-pack<>>`.
+An unknown list with no recorded slots uses ` <specialized>` and remains
+eligible for specialization fallback. A deduced integral argument includes
+its type, for example `1:Int` or `1:UnsignedInt`. Equal numeric values alone
+cannot match a typed argument to a value-only spelling across exports.
+
+Cross-database fallback requires compatible template identity. Known fixed
+and pack primaries are distinct. Legacy lists with `~` already carry
+fixed-arity evidence. A legacy list with unknown primary kind can match
+known signatures when its recorded arguments agree. An unresolved slot
+matches a concrete argument in the same position for fallback, and a legacy
+list can omit trailing `~` slots. A written `?` still counts as a slot and
+supplies no evidence of omitted padding for strength selection. A kindless
+legacy list whose database declares a primary template with the
+specialization's storage can belong to that in-storage primary — a
+non-deduced pack writes the same parameter list — so when the other input
+declares no such primary, the two databases disagree about the row's family
+and omitted fixed-arity padding cannot alias the spellings; the rows keep
+separate strength and stay ambiguous relink candidates instead. When both
+inputs declare an in-storage primary at the storage, or neither does, the
+alias stands. Equivalent spellings
+participate in strong-over-weak selection. Strong
+definitions at distinct source origins remain candidates and can make a call
+ambiguous. Merge diagnostics group equivalent lists with compatible primary
+provenance and reference bindings. A short legacy list joins a padded group
+when it identifies that group uniquely.
+
+A legacy ` <specialized>` signature can participate in same-storage fallback.
+When it shares the file, source line, and compatible parameter signature of
+a known empty-pack definition, both copies remain reachable. An unknown
+argument list supplies no evidence for replacing a weak specialization.
+Older unmarked allocator signatures retain ordinary and template candidates
+with the same storage and compatible bindings. Ordinary definitions still
+compete on strength across marked and unmarked spellings.
+
+The optional signature suffix ` [refs=...]` lists explicit parameter bindings
+in declaration order. `&` and `&&` record lvalue and rvalue references,
+`const` marks a const referent, `?` marks unknown qualification, `:c` and `:m`
+mark a const or mutable pointee on a pointer reference, and `value`
+distinguishes by-value pointer parameters from references with the same
+storage type. `-` and older signatures without the suffix provide no binding
+fact for matching.
 
 Header-defined functions are deduplicated across TUs within their link target
 at merge time (later copies redirect), so they appear once per origin and target.

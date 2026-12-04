@@ -1,6 +1,7 @@
 use crate::{CallName, CallSiteId, FileId, FnId, Span, TypeId, VarId, SYNTHETIC_CALL_SITE};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -150,6 +151,335 @@ impl Variable {
     }
 }
 
+/// Concrete written arguments used to identify allocator specializations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllocatorTemplateArgument {
+    Type(String),
+    Integer(i128),
+    DeducedInteger(i128, IntegralLiteralType),
+}
+
+/// Integral literal types distinguished by non-type template deduction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegralLiteralType {
+    Int,
+    UnsignedInt,
+    Long,
+    UnsignedLong,
+    LongLong,
+    UnsignedLongLong,
+}
+
+/// Names whose selected call occurrences control allocator return flow.
+pub fn is_allocator_name(name: &str) -> bool {
+    matches!(
+        name.rsplit("::").next(),
+        Some("malloc" | "calloc" | "realloc")
+    )
+}
+
+impl AllocatorTemplateArgument {
+    /// The one spelling of a written template argument in exported
+    /// signatures ([`AllocatorTemplate::specialization_identity`]). A deduced integral
+    /// keeps both its value and deduced type.
+    fn identity_spelling(&self) -> String {
+        match self {
+            AllocatorTemplateArgument::Type(name) => name.clone(),
+            AllocatorTemplateArgument::Integer(value) => value.to_string(),
+            AllocatorTemplateArgument::DeducedInteger(value, kind) => format!("{value}:{kind:?}"),
+        }
+    }
+}
+
+const OMITTED_SPECIALIZATION_ARGUMENT: &str = "~";
+
+/// The primary template family known at a specialization declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AllocatorPrimaryKind {
+    Fixed,
+    Pack,
+}
+
+fn specialization_slots(list: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0i32;
+    list.split(move |ch| match ch {
+        '<' | '(' | '[' | '{' => {
+            depth += 1;
+            false
+        }
+        '>' | ')' | ']' | '}' => {
+            depth -= 1;
+            false
+        }
+        ',' => depth == 0,
+        _ => false,
+    })
+    .filter(|slot| !slot.is_empty())
+}
+
+/// Read recorded arguments and primary provenance from an exported marker.
+pub fn exported_specialization_parts(marker: &str) -> Option<(&str, Option<AllocatorPrimaryKind>)> {
+    use AllocatorPrimaryKind::{Fixed, Pack};
+    let (list, kind) = if let Some(list) = marker.strip_prefix("<specialized-fixed<") {
+        (list, Some(Fixed))
+    } else if let Some(list) = marker.strip_prefix("<specialized-pack<") {
+        (list, Some(Pack))
+    } else {
+        (marker.strip_prefix("<specialized<")?, None)
+    };
+    let list = list.strip_suffix(">>")?;
+    let kind = kind.or_else(|| {
+        (list.contains(OMITTED_SPECIALIZATION_ARGUMENT)
+            && specialization_slots(list).any(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT))
+        .then_some(Fixed)
+    });
+    Some((list, kind))
+}
+
+fn primary_kinds_agree(a: Option<AllocatorPrimaryKind>, b: Option<AllocatorPrimaryKind>) -> bool {
+    a.zip(b).is_none_or(|(a, b)| a == b)
+}
+
+/// Compare exported allocator specialization slots. Nested type arguments
+/// can contain commas of their own. Only evidence of omitted fixed-arity
+/// slots allows a shorter signature to match a longer one. Known pack and
+/// fixed-arity primaries are distinct. The legacy `<specialized>` marker
+/// matches any recorded argument list for fallback.
+pub fn exported_specialization_arguments_compatible(a: &str, b: &str) -> bool {
+    compare_exported_specialization_arguments(a, b, false)
+        || legacy_specialization_missing_default(a, b)
+        || legacy_specialization_missing_default(b, a)
+}
+
+/// Default origin is evidence for fallback, separate from the argument value
+/// used as the linkage and diagnostic key.
+pub fn specialization_argument_values(list: &str) -> Cow<'_, str> {
+    if !list.contains('=') || !specialization_slots(list).any(|s| s.starts_with('=')) {
+        return Cow::Borrowed(list);
+    }
+    Cow::Owned(
+        specialization_slots(list)
+            .map(|s| s.strip_prefix('=').unwrap_or(s))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// An older signature may omit or leave defaulted slots unresolved. These
+/// slots supply fallback evidence, not linkage identity.
+pub fn legacy_specialization_missing_default(shorter: &str, longer: &str) -> bool {
+    let Some((longer, Some(kind))) = exported_specialization_parts(longer) else {
+        return false;
+    };
+    if !longer.contains('=') {
+        return false;
+    }
+    if shorter == "<specialized>" {
+        return specialization_slots(longer).any(|slot| slot.starts_with('='));
+    }
+    let Some((shorter, shorter_kind)) = exported_specialization_parts(shorter) else {
+        return false;
+    };
+    if !primary_kinds_agree(shorter_kind, Some(kind)) {
+        return false;
+    }
+    let mut longer = specialization_slots(longer);
+    let mut missing_default = false;
+    for slot in specialization_slots(shorter) {
+        let Some(current) = longer.next() else {
+            return false;
+        };
+        let default = current.starts_with('=');
+        if matches!(slot, "?" | OMITTED_SPECIALIZATION_ARGUMENT) {
+            missing_default |= default;
+        } else if slot != current.strip_prefix('=').unwrap_or(current) {
+            return false;
+        }
+    }
+    longer.all(|slot| {
+        let default = slot.starts_with('=');
+        missing_default |= default;
+        default || (kind == AllocatorPrimaryKind::Fixed && slot == OMITTED_SPECIALIZATION_ARGUMENT)
+    }) && missing_default
+}
+
+/// Whether compatible specializations disagree on the presence of a
+/// concrete argument for one of their padded slots.
+pub fn exported_specialization_fills_padding(a: &str, b: &str) -> bool {
+    if !a.contains(OMITTED_SPECIALIZATION_ARGUMENT) && !b.contains(OMITTED_SPECIALIZATION_ARGUMENT)
+    {
+        return false;
+    }
+    let (Some((a_slots, a_kind)), Some((b_slots, b_kind))) = (
+        exported_specialization_parts(a),
+        exported_specialization_parts(b),
+    ) else {
+        return false;
+    };
+    let fills = |slot, candidate| {
+        slot == OMITTED_SPECIALIZATION_ARGUMENT
+            && !matches!(candidate, "?" | OMITTED_SPECIALIZATION_ARGUMENT)
+    };
+    specialization_slots(a_slots)
+        .zip(specialization_slots(b_slots))
+        .any(|(a, b)| {
+            (a_kind == Some(AllocatorPrimaryKind::Fixed) && fills(a, b))
+                || (b_kind == Some(AllocatorPrimaryKind::Fixed) && fills(b, a))
+        })
+        && exported_specialization_arguments_compatible(a, b)
+}
+
+/// Compare recorded slots, allowing omitted trailing padding in legacy
+/// signatures. A match with different list lengths leaves identity uncertain.
+pub fn exported_specialization_padding_compatible(a: &str, b: &str) -> bool {
+    compare_exported_specialization_arguments(a, b, true)
+}
+
+fn compare_exported_specialization_arguments(a: &str, b: &str, padding_only: bool) -> bool {
+    fn slots_compatible(a: &str, b: &str, padding_only: bool) -> bool {
+        let a = a.strip_prefix('=').unwrap_or(a);
+        let b = b.strip_prefix('=').unwrap_or(b);
+        a == b
+            || (!padding_only
+                && (a == "?"
+                    || b == "?"
+                    || a == OMITTED_SPECIALIZATION_ARGUMENT
+                    || b == OMITTED_SPECIALIZATION_ARGUMENT))
+    }
+
+    let (left, right) = (
+        exported_specialization_parts(a),
+        exported_specialization_parts(b),
+    );
+    if a == "<specialized>" || b == "<specialized>" {
+        // A legacy unknown list can be any specialization of the same
+        // storage, including another unknown list.
+        return !padding_only && (left.is_some() || right.is_some() || a == b);
+    }
+    let (Some((a, a_kind)), Some((b, b_kind))) = (left, right) else {
+        return false;
+    };
+    if !primary_kinds_agree(a_kind, b_kind) {
+        return false;
+    }
+    let (mut a, mut b) = (specialization_slots(a), specialization_slots(b));
+    loop {
+        let (left, right) = (a.next(), b.next());
+        match (left, right) {
+            (Some(a), Some(b)) if slots_compatible(a, b, padding_only) => {}
+            (Some(OMITTED_SPECIALIZATION_ARGUMENT), None) if b_kind.is_none() => {
+                return a.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
+            }
+            (None, Some(OMITTED_SPECIALIZATION_ARGUMENT)) if a_kind.is_none() => {
+                return b.all(|slot| slot == OMITTED_SPECIALIZATION_ARGUMENT);
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Extra declaration facts for matching allocator template-ids.
+#[derive(Debug, Clone)]
+pub enum AllocatorTemplate {
+    Primary {
+        /// Parameters which deduce the type of a non-type argument.
+        deduced_types: Box<[bool]>,
+        /// True for type parameters, false for non-type parameters.
+        type_parameters: Box<[bool]>,
+        /// Explicit formal slots that directly spell a type template
+        /// parameter, paired with the type modifiers added by the formal.
+        /// Indexed by template argument.
+        direct_type_formals: Box<[Option<(usize, AllocatorTypeDeduction)>]>,
+        /// The first formal expanded by a trailing, direct `Types*...` pack.
+        direct_pointer_pack: Option<usize>,
+        /// Concrete template defaults for slots the function declaration cannot deduce.
+        template_defaults: Box<[Option<AllocatorTemplateArgument>]>,
+        /// Type information available before instantiating each explicit formal.
+        formal_types: Box<[AllocatorFormalType]>,
+        /// The final template parameter is a pack.
+        trailing_pack: bool,
+        /// The trailing pack is mentioned by a function parameter or return type.
+        pack_can_deduce: bool,
+        /// The known layout expands the pack once into each function slot.
+        pack_expands_into_parameters: bool,
+        /// Arguments cannot be deduced or filled by defaults.
+        written_arguments_complete: bool,
+    },
+    /// Written arguments before any unknown-length expansion. A known
+    /// fixed-arity primary supplies missing slots, which may remain unresolved.
+    Specialization {
+        arguments: Box<[Option<AllocatorTemplateArgument>]>,
+        complete: bool,
+        /// First slot added from the arity of a known fixed-arity primary.
+        padded_from: Option<usize>,
+        /// Concrete template arguments filled from a primary’s default.
+        defaulted_slots: Box<[usize]>,
+        /// Primary kind when a sole primary was visible in this unit.
+        primary_kind: Option<AllocatorPrimaryKind>,
+    },
+}
+
+impl AllocatorTemplate {
+    /// Export the specialization marker, retaining pack and padding evidence.
+    pub fn specialization_identity(&self) -> Option<String> {
+        let Self::Specialization {
+            arguments,
+            complete,
+            padded_from,
+            defaulted_slots,
+            primary_kind,
+        } = self
+        else {
+            return None;
+        };
+        if arguments.is_empty() && !complete {
+            return Some("<specialized>".into());
+        }
+        let mut identity = String::from(match primary_kind {
+            Some(AllocatorPrimaryKind::Fixed) => "<specialized-fixed<",
+            Some(AllocatorPrimaryKind::Pack) => "<specialized-pack<",
+            None => "<specialized<",
+        });
+        for (index, argument) in arguments.iter().enumerate() {
+            if index > 0 {
+                identity.push(',');
+            }
+            match argument {
+                Some(argument) => {
+                    if defaulted_slots.binary_search(&index).is_ok() {
+                        identity.push('=');
+                    }
+                    identity.push_str(&argument.identity_spelling());
+                }
+                None if padded_from.is_some_and(|start| index >= start) => {
+                    identity.push_str(OMITTED_SPECIALIZATION_ARGUMENT);
+                }
+                None => identity.push('?'),
+            }
+        }
+        identity.push_str(">>");
+        Some(identity)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AllocatorFormalType {
+    Fixed,
+    DependentPointer,
+    Dependent,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AllocatorTypeDeduction {
+    Value,
+    Reference {
+        rvalue: bool,
+        constant: bool,
+        volatile: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct Function {
     pub id: FnId,
@@ -202,10 +532,17 @@ pub struct Function {
     /// have uncertain actual positions because each pack may be empty
     /// (docs/POINTERS.md, "Variadic parameter packs").
     pub pack_positions: Vec<u32>,
+    /// A single non-terminal pack of a free function template whose fixed
+    /// parameter spellings cannot deduce its length.
+    pub non_deduced_pack: bool,
     /// A constructor declared `= default` or `= delete` in its class body. It
     /// is not user-provided, so the class is still an aggregate (C++17) and
     /// braces initialize its fields rather than call it.
     pub defaulted_in_class: bool,
+    /// An explicitly deleted function (`= delete`).
+    pub is_deleted: bool,
+    /// A constructor with a known true or unconditional explicit specifier.
+    pub is_explicit_constructor: bool,
     /// Declared in its class body: a member, whatever its parameter list
     /// shows. An in-class prototype lowers no parameter variables, so this is
     /// the only record that a parameterless entry is a member rather than a
@@ -216,6 +553,9 @@ pub struct Function {
     /// non-template that is as good a match, so an inherited non-template a
     /// class body imports can win over it.
     pub is_member_template: bool,
+    /// A namespace-scope function template eligible for a template-id call.
+    pub is_free_function_template: bool,
+    pub allocator_template: Option<Box<AllocatorTemplate>>,
     /// Declared `static` in its class body: a member with no receiver. Its
     /// entry still takes a `this` slot ([`SymbolTable::has_this_param`]), as
     /// every member's does; this is what tells a static member's unused one
@@ -246,6 +586,8 @@ pub struct Function {
     /// reference parameter from a value one before any body is seen
     /// (docs/IR.md, "Dereferenced operands").
     pub reference_params: Vec<bool>,
+    /// Written reference category and referent cv at explicit parameter positions.
+    pub parameter_references: Vec<Option<crate::ReferenceParameter>>,
     /// Declared `virtual` (C++ methods). Virtual dispatch expansion treats a
     /// method as virtual if *any* entry with its qualified name carries this
     /// flag, so out-of-class definitions without the token still participate.
@@ -269,7 +611,179 @@ pub struct Function {
     pub tu: Option<crate::FileId>,
 }
 
+fn specialization_arguments_agree(
+    a: &[Option<AllocatorTemplateArgument>],
+    b: &[Option<AllocatorTemplateArgument>],
+) -> bool {
+    a.iter().zip(b).all(|(a, b)| {
+        a.as_ref().zip(b.as_ref()).is_none_or(|(a, b)| {
+            use AllocatorTemplateArgument::{DeducedInteger, Integer};
+            match (a, b) {
+                (Integer(a), DeducedInteger(b, _)) | (DeducedInteger(a, _), Integer(b)) => a == b,
+                _ => a == b,
+            }
+        })
+    })
+}
+
 impl Function {
+    pub fn is_function_template(&self) -> bool {
+        self.is_free_function_template || self.is_member_template
+    }
+
+    /// Whether a written template-id can denote this declaration.
+    pub fn can_bind_template_id(&self) -> bool {
+        self.is_function_template() || self.allocator_specialization_args().is_some()
+    }
+
+    pub fn allocator_specialization_args(&self) -> Option<&[Option<AllocatorTemplateArgument>]> {
+        match self.allocator_template.as_deref()? {
+            AllocatorTemplate::Specialization { arguments, .. } => Some(arguments),
+            AllocatorTemplate::Primary { .. } => None,
+        }
+    }
+
+    pub fn template_argument_deduces_type(&self, slot: usize) -> bool {
+        let Some(AllocatorTemplate::Primary {
+            deduced_types,
+            trailing_pack,
+            ..
+        }) = self.allocator_template.as_deref()
+        else {
+            return false;
+        };
+        deduced_types
+            .get(slot)
+            .or_else(|| deduced_types.last().filter(|_| *trailing_pack))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether a specialization matches a written template-id. Unknown
+    /// arguments and incomplete lists must not displace the primary.
+    pub fn specialization_matches_template_args(
+        &self,
+        written: &[Option<AllocatorTemplateArgument>],
+        written_count_known: bool,
+        primary: Option<&Self>,
+    ) -> Option<bool> {
+        let Some(args) = self.allocator_specialization_args() else {
+            return Some(true);
+        };
+        let complete = matches!(
+            self.allocator_template.as_deref(),
+            Some(AllocatorTemplate::Specialization { complete: true, .. })
+        );
+        let call_count_is_exact = written_count_known
+            && primary.is_some_and(|f| {
+                f.allocator_template.as_deref().is_some_and(|t| {
+                    matches!(
+                        t,
+                        AllocatorTemplate::Primary {
+                            written_arguments_complete: true,
+                            ..
+                        }
+                    )
+                })
+            });
+        let limit = complete.then_some(args.len()).or_else(|| {
+            primary.and_then(|primary| {
+                let AllocatorTemplate::Primary {
+                    deduced_types,
+                    trailing_pack,
+                    pack_expands_into_parameters,
+                    ..
+                } = primary.allocator_template.as_deref()?
+                else {
+                    return None;
+                };
+                let limit = if *trailing_pack {
+                    if !pack_expands_into_parameters {
+                        return None;
+                    }
+                    let elements = self.explicit_arity?.checked_sub(primary.explicit_arity?)?;
+                    deduced_types.len() - 1 + elements as usize
+                } else {
+                    deduced_types.len()
+                };
+                (limit >= args.len()).then_some(limit)
+            })
+        });
+        if (complete && call_count_is_exact && args.len() != written.len())
+            || limit.is_some_and(|limit| written.len() > limit)
+            || !specialization_arguments_agree(args, written)
+        {
+            return Some(false);
+        }
+        (written_count_known
+            && limit == Some(written.len())
+            && args.len() == written.len()
+            && args.iter().zip(written).all(|(a, b)| a.is_some() && a == b))
+        .then_some(true)
+    }
+
+    pub fn same_template_signature(&self, other: &Self) -> bool {
+        self.is_member_template == other.is_member_template
+            && self.is_free_function_template == other.is_free_function_template
+            && self.same_allocator_specialization(other)
+    }
+
+    fn same_allocator_specialization(&self, other: &Self) -> bool {
+        match (
+            self.allocator_template.as_deref(),
+            other.allocator_template.as_deref(),
+        ) {
+            (
+                Some(AllocatorTemplate::Specialization {
+                    arguments: a,
+                    complete: ac,
+                    padded_from: a_padding,
+                    primary_kind: a_kind,
+                    ..
+                }),
+                Some(AllocatorTemplate::Specialization {
+                    arguments: b,
+                    complete: bc,
+                    padded_from: b_padding,
+                    primary_kind: b_kind,
+                    ..
+                }),
+            ) => {
+                let trailing_padding = |longer: &[Option<AllocatorTemplateArgument>],
+                                        padding: Option<usize>,
+                                        shorter: usize| {
+                    padding.is_some_and(|start| start <= shorter)
+                        && longer
+                            .get(shorter..)
+                            .is_some_and(|tail| tail.iter().all(Option::is_none))
+                };
+                primary_kinds_agree(*a_kind, *b_kind)
+                    && (a.len() == b.len()
+                        || (!ac && !bc && (a.is_empty() || b.is_empty()))
+                        || (!bc && b_padding.is_none() && trailing_padding(a, *a_padding, b.len()))
+                        || (!ac && a_padding.is_none() && trailing_padding(b, *b_padding, a.len())))
+                    && specialization_arguments_agree(a, b)
+            }
+            (
+                Some(AllocatorTemplate::Primary {
+                    type_parameters: a,
+                    deduced_types: a_deduced,
+                    trailing_pack: a_pack,
+                    ..
+                }),
+                Some(AllocatorTemplate::Primary {
+                    type_parameters: b,
+                    deduced_types: b_deduced,
+                    trailing_pack: b_pack,
+                    ..
+                }),
+            ) => a == b && a_deduced == b_deduced && a_pack == b_pack,
+            (Some(AllocatorTemplate::Specialization { .. }), _)
+            | (_, Some(AllocatorTemplate::Specialization { .. })) => false,
+            _ => true,
+        }
+    }
+
     /// Check the declaration-order pack slots shared by type lookup and wiring.
     pub fn debug_assert_pack_positions(&self, implicit_params: usize) {
         debug_assert!(
@@ -290,6 +804,46 @@ impl Function {
             "{}: parameter pack position is outside the parameter list",
             self.name
         );
+    }
+
+    /// Each stored formal, its first possible actual slot, and whether it
+    /// is a pack. Slots include the implicit receiver when one is stored.
+    /// A pack or a formal shifted by earlier packs can take later slots too.
+    pub fn parameter_actual_starts(
+        &self,
+        implicit_params: u32,
+    ) -> impl Iterator<Item = (VarId, u32, bool)> + '_ {
+        self.debug_assert_pack_positions(implicit_params as usize);
+        self.params
+            .iter()
+            .copied()
+            .zip(self.actual_starts(self.params.len(), implicit_params))
+            .map(|(formal, (first, is_pack))| (formal, first, is_pack))
+    }
+
+    /// First possible actual slots for explicit parameters, including on
+    /// prototypes whose formal variables have yet to be merged.
+    pub fn explicit_parameter_actual_starts(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.actual_starts(self.reference_params.len(), 0)
+    }
+
+    fn actual_starts(
+        &self,
+        slots: usize,
+        implicit_params: u32,
+    ) -> impl Iterator<Item = (u32, bool)> + '_ {
+        let mut packs = self
+            .pack_positions
+            .iter()
+            .map(move |at| at + implicit_params)
+            .peekable();
+        let mut packs_before = 0;
+        (0..slots as u32).map(move |index| {
+            let is_pack = packs.next_if_eq(&index).is_some();
+            let first = index - packs_before;
+            packs_before += u32::from(is_pack);
+            (first, is_pack)
+        })
     }
 
     /// Whether this declaration accepts the explicit argument count.
@@ -658,6 +1212,31 @@ fn absorb_redeclaration(
     if existing.explicit_arity.is_none() || (variadic_read && !has_tail) {
         existing.reference_params = func.reference_params.clone();
     }
+    if existing.parameter_references.is_empty() {
+        existing
+            .parameter_references
+            .clone_from(&func.parameter_references);
+    } else {
+        if existing.parameter_references.len() < func.parameter_references.len() {
+            existing
+                .parameter_references
+                .resize(func.parameter_references.len(), None);
+        }
+        for (known, new) in existing
+            .parameter_references
+            .iter_mut()
+            .zip(&func.parameter_references)
+        {
+            match (known, new) {
+                (Some(known), Some(new)) => {
+                    known.is_const = known.is_const.or(new.is_const);
+                    known.pointee_const = known.pointee_const.or(new.pointee_const);
+                }
+                (known @ None, new) => *known = *new,
+                _ => {}
+            }
+        }
+    }
     if existing.explicit_arity.is_none() {
         existing.explicit_arity = func.explicit_arity;
     }
@@ -665,8 +1244,11 @@ fn absorb_redeclaration(
     if existing.pack_positions.is_empty() {
         existing.pack_positions.clone_from(&func.pack_positions);
     }
+    existing.non_deduced_pack |= func.non_deduced_pack;
     // User-provided once any declaration of it is.
     existing.defaulted_in_class &= func.defaulted_in_class;
+    existing.is_deleted |= func.is_deleted;
+    existing.is_explicit_constructor |= func.is_explicit_constructor;
     existing.is_static_member |= func.is_static_member;
     existing.is_const_member |= func.is_const_member;
     if existing.ref_qualifier.is_none() {
@@ -677,6 +1259,72 @@ fn absorb_redeclaration(
         existing.return_cv.pointee_const = func.return_cv.pointee_const;
     }
     existing.is_member_template |= func.is_member_template;
+    existing.is_free_function_template |= func.is_free_function_template;
+    match (
+        existing.allocator_template.as_deref_mut(),
+        func.allocator_template.as_deref(),
+    ) {
+        (
+            Some(AllocatorTemplate::Primary {
+                written_arguments_complete: known,
+                template_defaults: known_defaults,
+                ..
+            }),
+            Some(AllocatorTemplate::Primary {
+                written_arguments_complete: new,
+                template_defaults: new_defaults,
+                ..
+            }),
+        ) => {
+            *known &= new;
+            if known_defaults.is_empty() {
+                known_defaults.clone_from(new_defaults);
+            } else {
+                for (known, new) in known_defaults.iter_mut().zip(new_defaults.iter()) {
+                    if known.is_none() {
+                        known.clone_from(new);
+                    }
+                }
+            }
+        }
+        (
+            Some(AllocatorTemplate::Specialization {
+                arguments: known,
+                complete,
+                padded_from,
+                defaulted_slots,
+                primary_kind,
+            }),
+            Some(AllocatorTemplate::Specialization {
+                arguments: new,
+                complete: new_complete,
+                padded_from: new_padding,
+                defaulted_slots: new_defaults,
+                primary_kind: new_kind,
+            }),
+        ) => {
+            let mut combined = known.to_vec();
+            combined.resize(combined.len().max(new.len()), None);
+            for (known, new) in combined.iter_mut().zip(new.iter()) {
+                if known.is_none() {
+                    known.clone_from(new);
+                }
+            }
+            *known = combined.into_boxed_slice();
+            *complete |= new_complete;
+            *padded_from = padded_from.iter().chain(new_padding).min().copied();
+            if !new_defaults.is_empty() && *defaulted_slots != *new_defaults {
+                let mut merged = defaulted_slots.to_vec();
+                merged.extend_from_slice(new_defaults);
+                merged.sort_unstable();
+                merged.dedup();
+                *defaulted_slots = merged.into_boxed_slice();
+            }
+            *primary_kind = primary_kind.or(*new_kind);
+        }
+        (None, Some(new)) => existing.allocator_template = Some(Box::new(new.clone())),
+        _ => {}
+    }
     existing.default_args = existing.default_args.max(func.default_args);
     existing.is_virtual |= func.is_virtual;
     existing.is_final |= func.is_final;
@@ -2026,7 +2674,11 @@ impl SymbolTable {
                     // declarations too.
                     if existing.is_const_member != func.is_const_member
                         || existing.ref_qualifier != func.ref_qualifier
+                        || !Self::reference_forms_alike(existing, func)
                         || existing.is_member_template != func.is_member_template
+                        || (is_allocator_name(&func.name)
+                            && existing.is_free_function_template != func.is_free_function_template)
+                        || !existing.same_allocator_specialization(func)
                     {
                         return false;
                     }
@@ -2039,14 +2691,19 @@ impl SymbolTable {
                 // explicit arity and are still two overloads.
                 let variadic_ok = !both_cpp || existing.variadic == func.variadic;
                 let arity_ok = variadic_ok
-                    && if existing.params.is_empty() || func.params.is_empty() {
+                    && if existing.params.is_empty()
+                        || func.params.is_empty()
+                        || (both_cpp && func.allocator_specialization_args().is_some())
+                    {
                         // A parameterless side matches any list, except
                         // that two C++ declarations of different arity
                         // are overloads: an in-class prototype lowers no
                         // parameter variables, and `Get()` swallowed
                         // `Get(Mode&)` and its definition's callers. The
                         // counts exclude `this`, so a body lowered
-                        // without its class in view still merges.
+                        // without its class in view still merges. This also
+                        // lets an allocator specialization prototype without
+                        // the synthetic receiver meet its member definition.
                         !both_cpp
                             || existing
                                 .explicit_arity
@@ -2219,6 +2876,9 @@ impl SymbolTable {
         types: &crate::TypeTable,
         tolerance: SpellingTolerance,
     ) -> Option<bool> {
+        if !Self::reference_forms_alike(a, b) {
+            return Some(false);
+        }
         let (a, b) = (self.explicit_params(a)?, self.explicit_params(b)?);
         self.explicit_params_alike_with(&a, &b, types, tolerance)
     }
@@ -2454,12 +3114,25 @@ impl SymbolTable {
     /// which an override binds. A side that recorded none, having read no
     /// declaration, agrees with any.
     pub fn references_alike(a: &Function, b: &Function) -> bool {
-        a.reference_params.is_empty()
-            || b.reference_params.is_empty()
-            || a.reference_params
+        Self::reference_forms_alike(a, b)
+            && a.reference_params
                 .iter()
                 .zip(&b.reference_params)
                 .all(|(x, y)| x == y)
+    }
+
+    fn reference_forms_alike(a: &Function, b: &Function) -> bool {
+        let binding = |f: &Function, i| {
+            (
+                f.parameter_references.get(i).copied().flatten(),
+                f.reference_params.get(i).copied(),
+            )
+        };
+        (0..a
+            .parameter_references
+            .len()
+            .max(b.parameter_references.len()))
+            .all(|i| crate::ReferenceParameter::bindings_compatible(binding(a, i), binding(b, i)))
     }
 
     /// Type of a parameter variable, for overload signature comparison.
@@ -3020,6 +3693,7 @@ impl SymbolTable {
             |id| {
                 let candidate = self.function(id);
                 selected.variadic == candidate.variadic
+                    && selected.same_template_signature(candidate)
                     && selected
                         .explicit_arity
                         .zip(candidate.explicit_arity)
@@ -3043,8 +3717,23 @@ impl SymbolTable {
         candidates
     }
 
-    /// Explicit initializer arguments bound to a selected definition's
-    /// parameter variables, past a member's implicit receiver.
+    /// Match selected initializer declarations in the destination's context,
+    /// carrying the actuals lowered for each declaration to its targets.
+    pub fn initializer_call_targets<'a>(
+        &'a self,
+        dst: VarId,
+        calls: impl Iterator<Item = (FnId, &'a [(u32, VarId)])> + 'a,
+        types: &'a crate::TypeTable,
+    ) -> impl Iterator<Item = (FnId, &'a [(u32, VarId)])> + 'a {
+        calls.flat_map(move |(declaration, args)| {
+            self.initializer_declaration_candidates(dst, declaration, types)
+                .into_iter()
+                .map(move |callee| (callee, args))
+        })
+    }
+
+    /// Initializer arguments already aligned to explicit formal slots by
+    /// lowering, mapped to the selected definition's parameter variables.
     pub fn initializer_argument_bindings<'a>(
         &'a self,
         callee: FnId,
@@ -3052,10 +3741,10 @@ impl SymbolTable {
     ) -> impl Iterator<Item = (VarId, VarId)> + 'a {
         let function = self.function(callee);
         let first = usize::from(self.has_this_param(callee));
-        args.iter().filter_map(move |&(index, actual)| {
+        args.iter().filter_map(move |&(slot, actual)| {
             function
                 .params
-                .get(first + index as usize)
+                .get(first + slot as usize)
                 .map(|&formal| (formal, actual))
         })
     }
@@ -3252,7 +3941,9 @@ impl SymbolTable {
                     if both_cpp
                         && (f.is_const_member != cand.is_const_member
                             || f.ref_qualifier != cand.ref_qualifier
-                            || f.is_member_template != cand.is_member_template)
+                            || !Self::reference_forms_alike(f, cand)
+                            || f.is_member_template != cand.is_member_template
+                            || !f.same_allocator_specialization(cand))
                     {
                         return false;
                     }
@@ -3468,6 +4159,7 @@ impl SymbolTable {
                             && a.is_const_member == b.is_const_member
                             && a.ref_qualifier == b.ref_qualifier
                             && a.is_member_template == b.is_member_template
+                            && a.same_allocator_specialization(b)
                             && Self::references_alike(a, b)
                             && self.explicit_params_alike(
                                 a,
@@ -3983,6 +4675,84 @@ fn push_unique(out: &mut Vec<FnId>, ids: impl IntoIterator<Item = FnId>) {
 mod tests {
     use super::*;
     use crate::{Program, TypeDesc};
+
+    #[test]
+    fn exported_specialization_compatibility_allows_only_omitted_extra_slots() {
+        let short = "<specialized<Pair<int,long>>>";
+        for (long, compatible) in [
+            ("<specialized<Pair<int,long>,~,~>>", true),
+            ("<specialized<Pair<int,long>,~,?>>", false),
+            ("<specialized<Pair<int,long>,?>>", false),
+            ("<specialized<Pair<int,long>,~,3>>", false),
+            ("<specialized<Pair<int,long>,3>>", false),
+            ("<specialized<Pair<int,int>,?>>", false),
+        ] {
+            assert_eq!(
+                exported_specialization_arguments_compatible(short, long),
+                compatible
+            );
+            assert_eq!(
+                exported_specialization_arguments_compatible(long, short),
+                compatible
+            );
+        }
+    }
+
+    #[test]
+    fn exported_pack_specializations_reject_fixed_arity_padding() {
+        for (other, compatible) in [
+            // Padding names a different primary template, not a pack slot.
+            ("<specialized<int,~>>", false),
+            ("<specialized<int,~,~>>", false),
+            ("<specialized-fixed<int,long>>", false),
+            ("<specialized<int,long>>", true),
+            // An older spelling of the same written pack arguments matches.
+            ("<specialized<int,?>>", true),
+            ("<specialized<int>>", false),
+            ("<specialized<>>", false),
+            ("<specialized>", true),
+        ] {
+            let marker = "<specialized-pack<int,long>>";
+            assert_eq!(
+                exported_specialization_arguments_compatible(marker, other),
+                compatible,
+                "{other}"
+            );
+            assert_eq!(
+                exported_specialization_arguments_compatible(other, marker),
+                compatible,
+                "{other}"
+            );
+        }
+        assert!(!exported_specialization_arguments_compatible(
+            "<specialized-pack<>>",
+            "<specialized<~>>",
+        ));
+    }
+
+    #[test]
+    fn exported_legacy_unknown_lists_match_any_recorded_marker() {
+        for (other, compatible) in [
+            ("<specialized>", true),
+            ("<specialized<>>", true),
+            ("<specialized-pack<>>", true),
+            ("<specialized<int>>", true),
+            ("<specialized-pack<int,long>>", true),
+            // Not a specialization marker at all.
+            ("<template>", false),
+        ] {
+            assert_eq!(
+                exported_specialization_arguments_compatible("<specialized>", other),
+                compatible,
+                "{other}"
+            );
+            assert_eq!(
+                exported_specialization_arguments_compatible(other, "<specialized>"),
+                compatible,
+                "{other}"
+            );
+        }
+    }
 
     #[test]
     fn member_pointer_owners_survive_every_spelling_tolerance() {
@@ -4946,11 +5716,17 @@ mod tests {
             explicit_arity: None,
             default_args: 0,
             reference_params: Vec::new(),
+            parameter_references: Vec::new(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
+            non_deduced_pack: false,
+            is_explicit_constructor: false,
             defaulted_in_class: false,
+            is_deleted: false,
             declared_in_class: false,
+            is_free_function_template: false,
+            allocator_template: None,
             is_member_template: false,
             is_const_member: false,
             ref_qualifier: None,
@@ -5339,6 +6115,35 @@ mod tests {
                 .add_function_with_param_types(on_control, Some(&[control]), Some(&p.types));
         assert_ne!(control_id, data_id, "distinct tags are distinct overloads");
         assert_eq!(p.symbols.externals_by_name["send"].len(), 2);
+    }
+
+    #[test]
+    fn a_redeclaration_supplies_missing_trailing_reference_forms() {
+        let mut symbols = SymbolTable::default();
+        let file = FileId(1);
+        let lvalue = crate::ReferenceParameter {
+            rvalue: false,
+            is_const: Some(false),
+            pointee_const: None,
+        };
+        let rvalue = crate::ReferenceParameter {
+            rvalue: true,
+            ..lvalue
+        };
+        let mut first = fake_function(symbols.alloc_fn_id(), "f", vec![], false, false, file, 1);
+        first.is_cpp = true;
+        first.explicit_arity = Some(2);
+        first.reference_params = vec![true, true];
+        first.parameter_references = vec![Some(lvalue)];
+        let mut second = first.clone();
+        second.id = symbols.alloc_fn_id();
+        second.parameter_references.push(Some(rvalue));
+        let id = symbols.add_function(first);
+        assert_eq!(symbols.add_function(second), id);
+        assert_eq!(
+            symbols.function(id).parameter_references,
+            [Some(lvalue), Some(rvalue)]
+        );
     }
 
     #[test]
