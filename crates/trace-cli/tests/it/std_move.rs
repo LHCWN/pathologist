@@ -2126,17 +2126,52 @@ void defaulted(H<>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
 void cast(H<>& h) {
     std::forward<decltype(static_cast<H<>&>(h).ref)>(h.ref).pick();
 }
+void deduced(H<int>* h) {
+    auto p = h;
+    std::forward<decltype(p->ref)>(p->ref).pick();
+}
 "#,
     );
     assert_eq!(
         method_qualifiers(&p, &a, "primary", "M::pick"),
         [(false, Some(true))]
     );
-    for caller in ["specialized", "pointer_alias", "defaulted", "cast"] {
+    for caller in [
+        "specialized",
+        "pointer_alias",
+        "defaulted",
+        "cast",
+        "deduced",
+    ] {
         assert_eq!(
             method_qualifiers(&p, &a, caller, "M::pick"),
             [(false, Some(false))],
             "{caller}",
+        );
+    }
+}
+
+#[test]
+fn forwarding_static_member_decltype_completes_integral_class_defaults() {
+    let (p, a) = analyze(
+        r#"
+struct M { void pick() & {} void pick() && {} };
+template<int N = 1> struct H { static M&& ref; };
+template<> struct H<1> { static M& ref; };
+void omitted(H<>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+void explicit_argument(H<1>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+void primary(H<2>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+"#,
+    );
+    for (caller, rvalue) in [
+        ("omitted", false),
+        ("explicit_argument", false),
+        ("primary", true),
+    ] {
+        assert_eq!(
+            method_qualifiers(&p, &a, caller, "M::pick"),
+            [(false, Some(rvalue))],
+            "{caller}"
         );
     }
 }

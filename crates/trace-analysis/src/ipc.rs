@@ -1116,6 +1116,7 @@ mod tests {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),

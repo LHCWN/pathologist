@@ -141,6 +141,7 @@ pub fn link_graph_facts_in_targets(
             reference_params: vec![],
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             is_virtual: f.virtual_member,
             is_final: f.final_member,
             is_cpp: true,

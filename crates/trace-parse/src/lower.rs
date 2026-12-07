@@ -2741,6 +2741,7 @@ fn finalize_extern_callees(program: &mut Program) {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -2889,6 +2890,7 @@ fn finalize_target_extern_callees(program: &mut Program) {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             is_virtual: false,
             is_final: false,
             is_cpp: false,
@@ -5394,7 +5396,9 @@ fn class_specialization_for_type(
     let ty = peel_cpp_type_node(ty.cached_field("type").unwrap_or(ty));
     let written = node_text(source, &ty);
     if written.contains('<') {
-        if !template_tail(written).trim().is_empty() {
+        if !template_tail(written).trim().is_empty()
+            || spelling_is_dependent(ctx, source, ty, written, Spelling::Source)
+        {
             return None;
         }
         let leaf = initializer_callee_template_leaf(ty)?;
@@ -8674,6 +8678,9 @@ fn register_member_prototype(
             reference_params: shape.references,
             parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
             parameter_references: shape.reference_forms,
+            parameter_specializations: written_parameter_specializations(
+                program, ctx, source, node, span.file,
+            ),
             owner_unresolved: false,
             variadic: shape.variadic,
             non_deduced_pack,
@@ -9085,6 +9092,11 @@ fn lower_function_signature(
             reference_params: shape.references,
             parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
             parameter_references: shape.reference_forms,
+            parameter_specializations: parameter_specializations(
+                program,
+                &params[usize::from(eff_class.is_some())..],
+                span.file,
+            ),
             owner_unresolved,
             variadic: shape.variadic,
             pack_positions: shape.pack_positions,
@@ -9931,6 +9943,56 @@ fn record_member_receiver_specialization(
                 .insert(var, Arc::from(owner));
         }
     }
+}
+
+fn parameter_specializations(
+    program: &Program,
+    params: &[VarId],
+    file: trace_ir::FileId,
+) -> Box<[trace_ir::NominalParameterSpecialization]> {
+    if program.is_dep_file(file) {
+        return Box::default();
+    }
+    params
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, var)| {
+            let owner = program.member_receiver_specializations.get(var)?;
+            Some(trace_ir::NominalParameterSpecialization {
+                slot,
+                owner: owner.clone(),
+                explicit: program.types.has_explicit_class_specialization(owner),
+            })
+        })
+        .collect()
+}
+
+fn written_parameter_specializations(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    declarator: Node,
+    file: trace_ir::FileId,
+) -> Box<[trace_ir::NominalParameterSpecialization]> {
+    if program.is_dep_file(file) {
+        return Box::default();
+    }
+    let Some(params) = find_params(declarator) else {
+        return Box::default();
+    };
+    params
+        .named_children(&mut params.walk())
+        .filter(|p| is_parameter_node(p.cached_kind()))
+        .enumerate()
+        .filter_map(|(slot, param)| {
+            let owner = class_specialization_for_type(program, ctx, source, param)?;
+            Some(trace_ir::NominalParameterSpecialization {
+                slot,
+                explicit: program.types.has_explicit_class_specialization(&owner),
+                owner: Arc::from(owner),
+            })
+        })
+        .collect()
 }
 
 fn record_member_return_specialization(
@@ -16332,14 +16394,26 @@ fn lower_one_declarator(
     if ctx.is_cpp {
         if let Some(declaration) = object_declaration(span_node) {
             record_adl_template_type(program, ctx, source, declaration, var_id, type_id);
-            record_member_receiver_specialization(
-                program,
-                ctx,
-                source,
-                declaration,
-                var_id,
-                type_id,
-            );
+            let inferred_owner = declaration
+                .cached_field("type")
+                .filter(|&ty| is_placeholder_type(ctx, ty))
+                .and(init_expr)
+                .and_then(|value| member_receiver_specialization(program, ctx, source, value))
+                .map(|owner| Arc::<str>::from(owner.as_ref()));
+            if let Some(owner) = inferred_owner {
+                program
+                    .member_receiver_specializations
+                    .insert(var_id, owner);
+            } else {
+                record_member_receiver_specialization(
+                    program,
+                    ctx,
+                    source,
+                    declaration,
+                    var_id,
+                    type_id,
+                );
+            }
             let is_ref = ctx.reference_bindings.contains(&var_id);
             if is_ref && ctx.current_fn.is_some() {
                 let ty = declaration.cached_field("type");
@@ -17875,6 +17949,7 @@ fn lower_function_decl(
     let explicit_arity = Some(params.len().saturating_sub(shape.packs) as u32);
     // Shared by the return cv and the return category read after the parameters.
     let return_kind = ReturnTypeKind::default();
+    let nominal_params = parameter_specializations(program, &params, span.file);
     let fn_id = program.symbols.add_function(Function {
         is_weak: !is_static && ctx.has_weak && declaration_is_weak(source, decl),
         target: None,
@@ -17900,6 +17975,7 @@ fn lower_function_decl(
         reference_params: shape.references,
         parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
         parameter_references: shape.reference_forms,
+        parameter_specializations: nominal_params,
         owner_unresolved: false,
         variadic: shape.variadic,
         pack_positions: shape.pack_positions,
@@ -21376,7 +21452,7 @@ fn cpp_callee_candidates(
 ) -> Vec<FnId> {
     let written = func;
     let func = peel_expression(written);
-    if is_bare_callee_node(func, name) {
+    let candidates = if is_bare_callee_node(func, name) {
         if written != func {
             return resolve_cpp_name_candidates(program, ctx, name, &[]);
         }
@@ -21429,7 +21505,84 @@ fn cpp_callee_candidates(
         program
             .symbols
             .resolve_function_candidates(global_lookup_name(name), Some(ctx.current_file))
+    };
+    refine_nominal_class_overloads(program, ctx, source, written, arg_desc, candidates)
+}
+
+/// Written nominal specializations can settle a tie between overloads
+/// whose storage types erase the class arguments.
+fn refine_nominal_class_overloads(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    callee: Node,
+    arg_desc: &[TypeDesc],
+    mut candidates: Vec<FnId>,
+) -> Vec<FnId> {
+    if candidates.len() < 2 || program.member_receiver_specializations.is_empty() {
+        return candidates;
     }
+    let Some(call) = callee
+        .parent()
+        .filter(|n| n.cached_kind() == "call_expression")
+    else {
+        return candidates;
+    };
+    for (index, (arg, desc)) in call_arg_nodes(call).into_iter().zip(arg_desc).enumerate() {
+        let Some(actual) = member_receiver_specialization(program, ctx, source, arg) else {
+            continue;
+        };
+        if !program.types.has_explicit_class_specialization(&actual) {
+            continue;
+        }
+        let primary = receiver_lookup_name(&actual);
+        let matches = |id| {
+            let f = program.symbols.function(id);
+            if f.pack_positions
+                .first()
+                .is_some_and(|&p| index >= p as usize)
+            {
+                return None;
+            }
+            let ty = program.symbols.explicit_params(f)?.argument_type(index)?;
+            if pointer_depth(&program.types.get(ty).desc) != pointer_depth(desc) {
+                return None;
+            }
+            let owner = f.parameter_specialization(index)?.owner.as_ref();
+            (program.types.has_explicit_class_specialization(owner)
+                && receiver_lookup_name(owner) == primary)
+                .then_some(owner == actual.as_ref())
+        };
+        let Some(exact) = candidates
+            .iter()
+            .copied()
+            .find(|&id| matches(id) == Some(true))
+        else {
+            continue;
+        };
+        let exact = program.symbols.function(exact);
+        candidates.retain(|&id| {
+            let other = program.symbols.function(id);
+            matches(id) != Some(false)
+                || exact.is_const_member != other.is_const_member
+                || exact.ref_qualifier != other.ref_qualifier
+                || exact.is_function_template() != other.is_function_template()
+                || program
+                    .symbols
+                    .explicit_params(exact)
+                    .zip(program.symbols.explicit_params(other))
+                    .is_none_or(|(a, b)| {
+                        program.symbols.explicit_params_alike_with(
+                            &a,
+                            &b,
+                            &program.types,
+                            trace_ir::SpellingTolerance::Ranking,
+                        ) != Some(true)
+                    })
+                || !trace_ir::SymbolTable::references_alike(exact, other)
+        });
+    }
+    candidates
 }
 
 /// The members `Cls::m` names when `Cls` declares no `m` itself but inherits
@@ -24640,6 +24793,7 @@ fn lower_lambda_expression(
         reference_params: shape.references,
         parameter_reference_kinds: shape.reference_kinds.into_boxed_slice(),
         parameter_references: shape.reference_forms,
+        parameter_specializations: Box::default(),
         owner_unresolved: false,
         variadic: shape.variadic,
         pack_positions: Vec::new(),
@@ -29160,8 +29314,11 @@ fn allocator_template_arguments(
                     name.cached_kind(),
                     "type_identifier" | "qualified_identifier"
                 )
-                && lookup_var(ctx, program, &normalize_qualified(node_text(source, &name)))
-                    .is_some()
+                && template_argument_names_value(
+                    program,
+                    ctx,
+                    &normalize_qualified(node_text(source, &name)),
+                )
             {
                 return None;
             }
@@ -29172,6 +29329,35 @@ fn allocator_template_arguments(
             concrete_allocator_type_argument(program, spelling)
         })
         .collect()
+}
+
+/// Compare type and value declarations in the same scope walk. A value
+/// hides a tag at its own level, but lookup cannot pass a nearer type.
+fn template_argument_names_value(program: &Program, ctx: &LowerContext, name: &str) -> bool {
+    let Some(value) = lookup_var(ctx, program, name) else {
+        return false;
+    };
+    if program.symbols.variable(value).fn_id.is_some()
+        || variable_imported_by_declaration(ctx, program, name, &[ImportScope::Body]) == Some(value)
+    {
+        return true;
+    }
+    if local_alias(ctx, name).is_some() {
+        return false;
+    }
+    let value_name = program.symbols.variable(value).lookup_name();
+    find_in_scope(program, ctx, name, |candidate, _| {
+        if candidate == value_name {
+            Some(true)
+        } else if program.types.declares_class(candidate)
+            || program.types.resolve_alias(candidate).is_some()
+        {
+            Some(false)
+        } else {
+            None
+        }
+    })
+    .unwrap_or(true)
 }
 
 fn concrete_allocator_type_argument(

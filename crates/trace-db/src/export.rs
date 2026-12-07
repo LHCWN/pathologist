@@ -1070,7 +1070,23 @@ fn function_signature(func: &trace_ir::Function, program: &Program) -> String {
             if let Some(ty_id) = params.get(i) {
                 if (ty_id.0 as usize) < program.types.all().len() {
                     let ty = program.types.get(ty_id);
-                    parts.push(param_type_name(&ty.desc));
+                    let mut slot = i;
+                    for &pack in &func.pack_positions {
+                        if slot < pack as usize {
+                            break;
+                        }
+                        slot += 1;
+                    }
+                    let (base, pointers) = ty.desc.innermost();
+                    let nominal = func.parameter_specialization(slot).map(|param| param.owner.as_ref()).filter(|owner| {
+                        program.types.has_explicit_class_specialization(owner)
+                            && matches!(base, TypeDesc::Struct { name, .. }
+                                if owner.strip_prefix(name).is_some_and(|tail| tail.starts_with('<')))
+                    });
+                    parts.push(nominal.map_or_else(
+                        || param_type_name(&ty.desc),
+                        |owner| format!("{owner}{}", "*".repeat(pointers)),
+                    ));
                 } else {
                     parts.push("unknown".to_string());
                 }
@@ -2150,6 +2166,7 @@ mod tests {
                 reference_params: Vec::new(),
                 parameter_reference_kinds: Box::default(),
                 parameter_references: Vec::new(),
+                parameter_specializations: Box::default(),
                 is_virtual: false,
                 is_final: false,
                 is_cpp: false,

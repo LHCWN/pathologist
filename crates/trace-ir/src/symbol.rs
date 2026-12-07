@@ -499,6 +499,13 @@ pub enum AllocatorTypeDeduction {
 }
 
 #[derive(Debug, Clone)]
+pub struct NominalParameterSpecialization {
+    pub slot: usize,
+    pub owner: Arc<str>,
+    pub explicit: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Function {
     pub id: FnId,
     pub name: String,
@@ -610,6 +617,9 @@ pub struct Function {
     pub parameter_reference_kinds: Box<[Option<ParameterReference>]>,
     /// Written reference category and referent cv at explicit parameter positions.
     pub parameter_references: Vec<Option<crate::ReferenceParameter>>,
+    /// Written nominal class specializations of explicit parameters, by
+    /// declared slot (including pack parameters).
+    pub parameter_specializations: Box<[NominalParameterSpecialization]>,
     /// Declared `virtual` (C++ methods). Virtual dispatch expansion treats a
     /// method as virtual if *any* entry with its qualified name carries this
     /// flag, so out-of-class definitions without the token still participate.
@@ -761,6 +771,25 @@ impl Function {
             && args.len() == written.len()
             && args.iter().zip(written).all(|(a, b)| a.is_some() && a == b))
         .then_some(true)
+    }
+
+    pub fn parameter_specialization(&self, slot: usize) -> Option<&NominalParameterSpecialization> {
+        self.parameter_specializations
+            .iter()
+            .find(|param| param.slot == slot)
+    }
+
+    pub fn parameter_specializations_compatible(&self, other: &Self) -> bool {
+        self.parameter_specializations.iter().all(|param| {
+            other
+                .parameter_specialization(param.slot)
+                .is_none_or(|other| {
+                    param.owner == other.owner
+                        || !(param.explicit || other.explicit)
+                        || param.owner.split_once('<').map(|(head, _)| head)
+                            != other.owner.split_once('<').map(|(head, _)| head)
+                })
+        })
     }
 
     pub fn same_template_signature(&self, other: &Self) -> bool {
@@ -1280,6 +1309,17 @@ fn absorb_redeclaration(
             };
         }
         existing.parameter_reference_kinds = kinds.into_boxed_slice();
+    }
+    if existing.parameter_specializations.is_empty() {
+        existing
+            .parameter_specializations
+            .clone_from(&func.parameter_specializations);
+    } else {
+        for known in &mut existing.parameter_specializations {
+            if let Some(incoming) = func.parameter_specialization(known.slot) {
+                known.explicit |= known.owner == incoming.owner && incoming.explicit;
+            }
+        }
     }
     // A reference list is one declaration's, whole: the first one read, or,
     // while it has no tail entry, a variadic one's, whose list ends with the
@@ -2783,6 +2823,7 @@ impl SymbolTable {
                         || existing.is_const_member != func.is_const_member
                         || existing.ref_qualifier != func.ref_qualifier
                         || !Self::reference_forms_alike(existing, func)
+                        || !existing.parameter_specializations_compatible(func)
                         || existing.is_member_template != func.is_member_template
                         || (is_allocator_name(&func.name)
                             && existing.is_free_function_template != func.is_free_function_template)
@@ -2984,7 +3025,7 @@ impl SymbolTable {
         types: &crate::TypeTable,
         tolerance: SpellingTolerance,
     ) -> Option<bool> {
-        if !Self::reference_forms_alike(a, b) {
+        if !Self::reference_forms_alike(a, b) || !a.parameter_specializations_compatible(b) {
             return Some(false);
         }
         match (self.explicit_params(a), self.explicit_params(b)) {
@@ -5859,6 +5900,7 @@ mod tests {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),

@@ -105,10 +105,12 @@ reached fixpoint, with the same 18 Windows-reference differences. Reports
 are under `target/review/dec04-array/canonical/`.
 
 The December 7 allocator lookup and static-member specialization changes,
-including the shared-header fix, matched all 137 saved macOS analysis
-relations on each pinned debug canonical corpus. Both solvers reached
-fixpoint and the same 18 Windows-reference checks differed. Reports are
-under `target/review/dec07/final/canonical/`.
+including the shared-header fix and the auto-deduced, parameter-identity,
+scope-walk, and integral-default follow-ups, reproduce the December 4 base
+exports (`253bd8b`) on each pinned debug canonical corpus: all 137 analysis
+relations equal, both solvers at fixpoint, the same 18 Windows-reference
+checks differing, and probe lines identical to the base. Reports are under
+`target/review-runs/dec07-verify/`.
 
 ## Deferred std::bind callables
 

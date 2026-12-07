@@ -2905,6 +2905,41 @@ void run() { malloc<Count>(0); malloc<2>(0); malloc<app::Count>(0); }
 }
 
 #[test]
+fn allocator_template_ids_find_a_nearer_class_before_an_outer_value() {
+    let (program, analysis) = analyze_source(&[(
+        "main.cpp",
+        r#"
+constexpr int Count = 2;
+namespace app {
+struct Count {};
+template<class T> int* malloc(int);
+template<> int* malloc<app::Count>(int) { return nullptr; }
+template<> int* malloc<char>(int) { return nullptr; }
+void run() { malloc<Count>(0); }
+}
+"#,
+    )]);
+    let targets: Vec<_> = analysis
+        .call_edges
+        .iter()
+        .filter_map(|edge| {
+            let target = program.symbols.function_by_id(edge.callee)?;
+            (fn_name(&program, edge.caller) == "app::run" && target.name == "app::malloc")
+                .then_some(target)
+        })
+        .collect();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(
+        targets[0]
+            .allocator_template
+            .as_deref()
+            .and_then(trace_ir::AllocatorTemplate::specialization_identity)
+            .as_deref(),
+        Some("<specialized-fixed<app::Count>>")
+    );
+}
+
+#[test]
 fn allocator_specialization_matches_a_fixed_arity_deduced_suffix_across_tus() {
     let (program, result) = analyze_source(&[
         (

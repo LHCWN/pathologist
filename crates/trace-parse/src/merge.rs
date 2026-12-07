@@ -1949,6 +1949,7 @@ fn respelled_declarations(
                         && f.is_const_member == declaration.is_const_member
                         && f.ref_qualifier == declaration.ref_qualifier
                         && f.same_template_signature(declaration)
+                        && f.parameter_specializations_compatible(declaration)
                         && arity(f) == arity(declaration)
                         && SymbolTable::references_alike(f, declaration)
                 })
@@ -2854,6 +2855,7 @@ mod tests {
                 reference_params: Vec::new(),
                 parameter_reference_kinds: Box::default(),
                 parameter_references: Vec::new(),
+                parameter_specializations: Box::default(),
                 owner_unresolved: false,
                 variadic: false,
                 pack_positions: Vec::new(),
@@ -2948,6 +2950,7 @@ mod tests {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3089,6 +3092,7 @@ mod tests {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3210,6 +3214,7 @@ mod tests {
                 reference_params: Vec::new(),
                 parameter_reference_kinds: Box::default(),
                 parameter_references: Vec::new(),
+                parameter_specializations: Box::default(),
                 owner_unresolved: false,
                 variadic: false,
                 pack_positions: Vec::new(),
@@ -3294,6 +3299,7 @@ mod tests {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3545,6 +3551,7 @@ mod tests {
             reference_params: Vec::new(),
             parameter_reference_kinds: Box::default(),
             parameter_references: Vec::new(),
+            parameter_specializations: Box::default(),
             owner_unresolved: false,
             variadic: false,
             pack_positions: Vec::new(),
@@ -3806,6 +3813,7 @@ mod tests {
                 reference_params: Vec::new(),
                 parameter_reference_kinds: Box::default(),
                 parameter_references: Vec::new(),
+                parameter_specializations: Box::default(),
                 owner_unresolved: false,
                 variadic: false,
                 pack_positions: Vec::new(),

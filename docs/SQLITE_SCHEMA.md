@@ -466,7 +466,7 @@ query them.
 | `line_start` | INTEGER | Start line (always original-file coordinates via LineMap); `0` iff the function was synthesized (never declared in-tree) |
 | `line_end` | INTEGER | End line of the definition body; equals `line_start` for prototypes and synthesized externals (both `0` for a synthesized external) |
 | `linkage` | TEXT | `external`, `internal`, `none` |
-| `signature` | TEXT | Normalized function signature with parameter storage types (e.g. `name(int, char*)`) and reference binding metadata where available. Decays top-level arrays to pointers and drops qualifiers and signedness in storage types. Represents function pointers as `fn_ptr`. Used for C++ overload disambiguation during cross-repository linking |
+| `signature` | TEXT | Normalized function signature with parameter storage types (e.g. `name(int, char*)`) and reference binding metadata where available. Decays top-level arrays to pointers and drops qualifiers and signedness in storage types. A parameter whose written type names an explicit class specialization keeps its nominal spelling (e.g. `A<int>*` instead of `A*`), so overloads that differ only in specialization arguments stay distinct. Represents function pointers as `fn_ptr`. Used for C++ overload disambiguation during cross-repository linking |
 | `is_defined` | INTEGER | 1 if a body exists under the analyzed root. 0 rows include prototype-only declarations, synthesized externals (libc/logging backends never declared in-tree), and dependency declarations |
 | `is_dep` | INTEGER | 1 if function originates from a dependency root (`--dep`), 0 otherwise |
 | `is_weak` | INTEGER | 1 for a weak symbol, 0 otherwise; recorded only for external linkage — a `static` has none to weaken. |
@@ -492,8 +492,9 @@ A one-dimensional array parameter supplies its element type after parameter
 adjustment.
 Lowering uses the written template arguments and compatible function
 parameters to identify the primary when overloads are visible. Ordinary
-lookup can establish that a template argument names a value hiding a class
-tag. A concrete slot filled from a template default
+lookup establishes whether a template argument names a value: a value
+hides a class tag at its own scope, and a nearer class or alias hides an
+outer value. A concrete slot filled from a template default
 has an `=` prefix, as in ` <specialized-fixed<char,=int>>`. Complete argument
 lists compare by value regardless of default provenance. A short legacy
 list can reach a same-storage definition when its known arguments and

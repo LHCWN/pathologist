@@ -4913,6 +4913,62 @@ void qualified_pointer(const T*&&) {}
 }
 
 #[test]
+fn nominal_class_specializations_keep_overloads_distinct_across_databases() {
+    let tmp = tempdir().unwrap();
+    let common = "template<class T> struct A {};
+        using IntA = A<int>;
+        template<> struct A<int> { static int& ref; };
+        template<> struct A<long> { static int& ref; };";
+    let inputs: Vec<_> = [
+        (
+            "caller",
+            "void use(IntA*); void use(A<long>*);
+            void run(IntA* p) { ::use(p); }",
+        ),
+        ("provider", "void use(A<long>*) {} void use(A<int>*) {}"),
+    ]
+    .into_iter()
+    .map(|(name, tail)| {
+        let repo = tmp.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("code.cpp"), format!("{common}\n{tail}")).unwrap();
+        let db = tmp.path().join(format!("{name}.db"));
+        analyze_repo(&repo, &db);
+        let conn = Connection::open(&db).unwrap();
+        let signatures: Vec<String> = conn
+            .prepare("SELECT signature FROM functions WHERE name = 'use' ORDER BY signature")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            signatures,
+            ["use(A<int>*) [refs=value]", "use(A<long>*) [refs=value]"],
+            "{name}"
+        );
+        db
+    })
+    .collect();
+    let output = tmp.path().join("merged.db");
+    merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    let targets: Vec<(String, bool, String)> = conn
+        .prepare("SELECT b.signature, b.is_defined, e.resolution FROM call_edges e
+                  JOIN functions a ON a.id = e.caller_fn_id JOIN functions b ON b.id = e.callee_fn_id
+                  WHERE a.name = 'run' AND b.name = 'use'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        targets,
+        [("use(A<int>*) [refs=value]".into(), true, "direct".into())]
+    );
+}
+
+#[test]
 fn member_reference_signatures_use_explicit_parameter_slots() {
     let tmp = tempdir().unwrap();
     let mut inputs = Vec::new();

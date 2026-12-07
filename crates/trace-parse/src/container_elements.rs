@@ -2010,12 +2010,36 @@ pub(super) fn record_template_defaults(
         .filter(|param| param.cached_kind() != "comment")
         .enumerate()
     {
-        let Some(node) = param.cached_field("default_type") else {
-            continue;
-        };
-        if let Some(default) =
+        let default = if let Some(node) = param.cached_field("default_type") {
             template_type_default(program, ctx, source, node, &names[..position], 0)
-        {
+        } else {
+            (|| {
+                let value = param.cached_field("default_value")?;
+                let ty = node_text(source, &param.cached_field("type")?);
+                if !matches!(
+                    primitive_scalar_desc(ty),
+                    Some(TypeDesc::Int | TypeDesc::Short | TypeDesc::Long | TypeDesc::LongLong)
+                ) || param.cached_field("declarator")?.cached_kind() != "identifier"
+                {
+                    return None;
+                }
+                let spelling = node_text(source, &value);
+                let earlier = &names[..position];
+                if let Some(slot) = earlier.iter().position(|name| *name == Some(spelling)) {
+                    return Some(ContainerTemplateDefault::Parameter(slot));
+                }
+                if earlier
+                    .iter()
+                    .flatten()
+                    .any(|name| spelling_mentions(spelling, Spelling::Source, name))
+                {
+                    return None;
+                }
+                integer_constant_expression(program, ctx, source, value, 0)
+                    .map(ContainerTemplateDefault::Integer)
+            })()
+        };
+        if let Some(default) = default {
             program
                 .types
                 .note_container_template_default(class, position, default);

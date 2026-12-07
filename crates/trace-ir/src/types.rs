@@ -743,6 +743,7 @@ type ContainerMembers = BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>;
 #[derive(Debug, Clone)]
 pub enum ContainerTemplateDefault {
     Type(String),
+    Integer(i128),
     Parameter(usize),
     Template {
         head: String,
@@ -754,6 +755,7 @@ impl ContainerTemplateDefault {
     pub fn bind(&self, written: &[String]) -> Option<String> {
         match self {
             Self::Type(spelling) => Some(spelling.clone()),
+            Self::Integer(value) => Some(value.to_string()),
             Self::Parameter(position) => written.get(*position).cloned(),
             Self::Template { head, arguments } => {
                 let args = arguments
