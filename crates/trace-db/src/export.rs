@@ -2089,6 +2089,7 @@ mod tests {
                 is_static_member: false,
                 default_args: 0,
                 reference_params: Vec::new(),
+                parameter_reference_kinds: Box::default(),
                 is_virtual: false,
                 is_final: false,
                 is_cpp: false,

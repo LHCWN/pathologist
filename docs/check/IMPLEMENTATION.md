@@ -16,6 +16,15 @@ The first release delivers opt-in interprocedural checks for null dereference an
 - Carry argument qualification and value category into `viable_overloads` and `rank_overloads` in `lower.rs`. Test the parameter cases below by extending [cpp_overload_diff.py](../../scripts/cpp_overload_diff.py) and checking the resolved edges against Clang. Run the canonical debug corpus checks and review changed declaration identities, call targets, and their downstream effects.
 - Capture the **corrected baseline** with this prerequisite in place before adding the checker pass. Review the prerequisite's output differences against the pre-change baseline and record expected changes and their fixture or corpus evidence. Compare affected relations using semantic identity where overload splitting changes numeric IDs. [Release verification](#release-verification)
 
+The first change records lvalue and rvalue reference kinds and uses them to
+match in-tree declarations across translation units. It covers reference alias
+collapsing and preserves the declared callee when only the other reference
+overload has a body. Selection uses known class lvalues to rule out rvalue
+references to the same class. Parameter qualification, broader argument
+ranking, and linking metadata are the remaining work in this milestone. Apply
+the new identity to declaration-only dependency headers when argument ranking
+is available.
+
 ### 2 Lower operations and merge checker graphs
 
 - Add the graph, typed IDs, operands, and predicates in `trace-ir`. Document the IR in [IR.md](../IR.md) before adding the types. Keep storage proportional to the recorded operations, blocks, and immediate order edges.

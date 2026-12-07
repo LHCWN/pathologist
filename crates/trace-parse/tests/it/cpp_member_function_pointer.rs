@@ -237,6 +237,7 @@ fn member_function_pointer_shape_retains_owner_and_parameters() {
         assert_eq!(
             desc,
             TypeDesc::Ptr(Box::new(TypeDesc::MemberPointer {
+                parameter_references: None,
                 qualifiers: Some(trace_ir::MemberFunctionQualifiers {
                     is_const: alias.contains("Const"),
                     ref_qualifier: None,

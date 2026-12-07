@@ -1,5 +1,60 @@
 # Evaluation Report
 
+## C++ reference overload identity and call resolution
+
+The pre-change baseline uses release revision `55160b2`. It includes full
+exports with sequencing for `direct_call`, `indirect_call`, and
+`cpp_overload_prototypes`, plus the pinned canonical HiView and Camera
+checks. The fixture runs used eight workers and disabled the solver
+wall-clock limit.
+
+The pre-change release measurements use Windows 11, a Ryzen 7 8845HS, and
+MSYS2 MinGW GCC 15.2.0. Each median uses three runs of the pinned canonical
+profile with eight workers and the derived solver pop budget. Elapsed time
+covers launch through SQLite export. Peak working set comes from the Windows
+process counter sampled during each run.
+
+| Corpus | Median elapsed | Median peak working set |
+| --- | ---: | ---: |
+| HiView | 13.426 s | 430.0 MiB |
+| Camera | 31.364 s | 657.4 MiB |
+
+In `cpp_parameter_reference_identity`, the old export resolves
+`refs::call_incomplete` to the definition of `refs::incomplete(Item &&)` in
+`rvalue.cpp`. With reference kind in declaration matching, the call resolves
+to the external declaration of `refs::incomplete(Item &)` in `lvalue.cpp`.
+Clang's AST binds the call to the same lvalue-reference declaration.
+
+An initial HiView run also split overloads from declaration-only dependency
+headers. It added 339 dependency function rows, removed six, and increased
+call edges from 45,689 to 46,601. Argument ranking still uses the flow type,
+so newly distinct library candidates could survive together. The new
+reference identity applies to in-tree declarations. Dependency overloads
+need ranking that can use their signatures.
+
+With that scope, the debug build passes all 51 canonical checks for HiView
+and Camera. HiView and the three existing fixtures match the pre-change
+analysis tables. Camera
+has the same source locations and targets in its call graph after
+normalizing the generated numeric suffixes on `DPS_SendCommand` and
+`DPS_SendUrgentCommand`. It records 27 additional constructor call sites,
+26 for `DpsFd` and one for `ImageInfoSingle`. Both classes declare separate
+lvalue and rvalue reference constructors. The Clang receiver-overload
+matrix reports the same 4,460 exact matches, 87 missed receivers, and 22
+wrong matches on the pre-change and updated binaries.
+
+Release builds of `55160b2` and `372cb3a` match on the existing global, site,
+and probe values for all four pinned corpora in both evaluation profiles.
+HDF adds 11 call-site records in each profile. Camera adds 26 in the default
+profile and 27 in the canonical profile. Call-edge and argument-flow totals
+match across all four corpora in both profiles.
+
+Both evaluation profiles check that the `ImageInfo` base initializer at
+`image_info.h:115` reaches the `ImageInfoSingle(ImageInfoSingle &&)`
+definition at `image_info.cpp:44`. During review, using the peeled flow
+operand to rank reference bindings dropped this direct edge by treating
+`std::move(rhs)` as a named lvalue.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from
