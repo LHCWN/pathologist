@@ -845,6 +845,7 @@ pub struct TypeTable {
     reference_fields: FxHashMap<String, FxHashSet<String>>,
     /// Const/mutable qualification of non-static data members by declaring class.
     field_qualifications: FxHashMap<String, FxHashMap<String, FieldQualification>>,
+    field_class_specializations: FxHashMap<String, FxHashMap<String, Arc<str>>>,
     reference_callable_aliases: FxHashSet<String>,
     reference_callable_fields: FxHashMap<String, FxHashSet<String>>,
     enum_tags: SharedNames<bool>,
@@ -908,6 +909,7 @@ impl TypeTable {
             alias_qualifications: FxHashMap::default(),
             reference_fields: FxHashMap::default(),
             field_qualifications: FxHashMap::default(),
+            field_class_specializations: FxHashMap::default(),
             reference_callable_aliases: FxHashSet::default(),
             reference_callable_fields: FxHashMap::default(),
             enum_tags: SharedNames::default(),
@@ -1440,19 +1442,19 @@ impl TypeTable {
             .copied()
     }
 
-    /// Whether a specialized field needs its owner to distinguish its
-    /// declared reference from the primary's declaration.
-    pub fn has_specialized_reference_field(&self, primary: &str, specialization: &str) -> bool {
-        self.field_qualifications
-            .get(specialization)
-            .is_some_and(|fields| {
-                fields.iter().any(|(name, qualification)| {
-                    qualification.is_reference
-                        || self
-                            .field_qualification(primary, name)
-                            .is_some_and(|primary| primary.is_reference)
-                })
-            })
+    /// A field's written class template-id, used only for static member lookup.
+    pub fn note_field_class_specialization(&mut self, class: &str, field: &str, owner: Arc<str>) {
+        self.field_class_specializations
+            .entry(class.to_owned())
+            .or_default()
+            .insert(field.to_owned(), owner);
+    }
+
+    pub fn field_class_specialization(&self, class: &str, field: &str) -> Option<&str> {
+        self.field_class_specializations
+            .get(class)?
+            .get(field)
+            .map(AsRef::as_ref)
     }
 
     pub fn note_member_initializer(
@@ -1725,6 +1727,7 @@ impl TypeTable {
         self.alias_qualifications.shrink_to_fit();
         self.reference_fields.shrink_to_fit();
         self.field_qualifications.shrink_to_fit();
+        self.field_class_specializations.shrink_to_fit();
         self.reference_callable_aliases.shrink_to_fit();
         self.reference_callable_fields.shrink_to_fit();
         self.enum_tags.shrink_to_fit();
@@ -2180,6 +2183,16 @@ impl TypeTable {
                 .entry(class.clone())
                 .or_default()
                 .extend(fields.iter().map(|(k, &v)| (k.clone(), v)));
+        }
+        for (class, fields) in &other.field_class_specializations {
+            self.field_class_specializations
+                .entry(class.clone())
+                .or_default()
+                .extend(
+                    fields
+                        .iter()
+                        .map(|(name, owner)| (name.clone(), owner.clone())),
+                );
         }
     }
 

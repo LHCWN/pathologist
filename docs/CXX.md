@@ -881,7 +881,11 @@ C++-aware only where it must be — everything else reuses the C machinery.
   its reference category and qualifiers, for both instance and static members.
   Static-member lookup uses the receiver's explicit class specialization when
   known, including through a class or pointer alias declared before that
-  specialization.
+  specialization. It completes omitted class template arguments from their
+  declared defaults. Shared header indexing preserves the receiver's
+  specialization across translation units. This information stays separate
+  from the storage type used to match function declarations with their
+  definitions.
   An explicit pointer declarator on a `decltype` type supplies its own
   forwarding category, including when recovering a pointer-to-reference spelling.
   A member's written `&&` leaves the category unresolved when its dependent

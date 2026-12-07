@@ -104,6 +104,12 @@ analysis relations for each pinned debug canonical corpus. Both solvers
 reached fixpoint, with the same 18 Windows-reference differences. Reports
 are under `target/review/dec04-array/canonical/`.
 
+The December 7 allocator lookup and static-member specialization changes,
+including the shared-header fix, matched all 137 saved macOS analysis
+relations on each pinned debug canonical corpus. Both solvers reached
+fixpoint and the same 18 Windows-reference checks differed. Reports are
+under `target/review/dec07/final/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from

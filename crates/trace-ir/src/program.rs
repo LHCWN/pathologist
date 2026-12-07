@@ -635,6 +635,10 @@ pub struct Program {
     pub address_references: FxHashSet<crate::VarId>,
     /// Indexing-only cv qualifications of variables, preserved through header merges.
     pub var_qualifications: FxHashMap<crate::VarId, crate::CvQualification>,
+    /// Indexing-only class template-ids erased from a receiver's storage or
+    /// return type. They select static member declarations after header merge.
+    pub member_receiver_specializations: FxHashMap<crate::VarId, Arc<str>>,
+    pub member_return_specializations: FxHashMap<FnId, Arc<str>>,
     /// Functions declared to return a reference, for expression lowering and
     /// callable signature checks during analysis. Retained until `release_flow`.
     pub reference_returns: FxHashSet<FnId>,
@@ -777,6 +781,8 @@ impl Program {
         self.reference_vars = FxHashSet::default();
         self.address_references = FxHashSet::default();
         self.var_qualifications = FxHashMap::default();
+        self.member_receiver_specializations = FxHashMap::default();
+        self.member_return_specializations = FxHashMap::default();
         // These facts live through provenance export. Compact the append-only
         // buffers once growth is complete, without changing occurrence order.
         self.flow.shrink_to_fit();

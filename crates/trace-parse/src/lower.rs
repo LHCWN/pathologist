@@ -5173,6 +5173,8 @@ fn program_into_unit(
         reference_vars: program.reference_vars,
         pack_vars: program.pack_vars,
         var_qualifications: program.var_qualifications,
+        member_receiver_specializations: program.member_receiver_specializations,
+        member_return_specializations: program.member_return_specializations,
         address_references: program.address_references,
         reference_returns: program.reference_returns,
         rvalue_reference_returns: program.rvalue_reference_returns,
@@ -5361,48 +5363,11 @@ fn declared_alias(
     .map(Arc::from);
     // Keep an alias's template-id independently of the coarse storage
     // type. Its explicit specialization may be declared later in this unit.
-    let class_specialization = if ctx.is_cpp {
-        if let TypeDesc::Struct { name: primary, .. } = desc.innermost().0 {
-            let ty = peel_cpp_type_node(declaration.cached_field("type").unwrap_or(declaration));
-            let written = node_text(source, &ty);
-            if written.contains('<')
-                && template_tail(written).trim().is_empty()
-                && !primary.contains('<')
-            {
-                initializer_callee_template_leaf(ty)
-                    .and_then(|leaf| {
-                        explicit_class_specialization_key(
-                            program,
-                            ctx,
-                            source,
-                            ty,
-                            leaf,
-                            Some(primary),
-                        )
-                    })
-                    .map(Arc::from)
-            } else if !written.contains('<') {
-                let name = normalize_qualified(written);
-                if let Some(alias) = local_alias_info(ctx, &name) {
-                    alias.class_specialization.clone()
-                } else {
-                    find_alias_in_scope(program, ctx, &name, |candidate, _| {
-                        // A closer alias without a specialization hides a
-                        // farther one just as it does in ordinary lookup.
-                        program.types.resolve_alias(candidate)?;
-                        Some(program.types.alias_class_specialization(candidate).cloned())
-                    })
-                    .flatten()
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let class_specialization = (ctx.is_cpp
+        && matches!(desc.innermost().0, TypeDesc::Struct { .. }))
+    .then(|| class_specialization_for_type(program, ctx, source, declaration))
+    .flatten()
+    .map(Arc::from);
     Some(trace_ir::InitializerAlias {
         name,
         desc,
@@ -5417,6 +5382,45 @@ fn declared_alias(
         type_spelling,
         class_specialization,
     })
+}
+
+/// Preserve a class template-id for member lookup without changing storage types.
+fn class_specialization_for_type(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    ty: Node,
+) -> Option<String> {
+    let ty = peel_cpp_type_node(ty.cached_field("type").unwrap_or(ty));
+    let written = node_text(source, &ty);
+    if written.contains('<') {
+        if !template_tail(written).trim().is_empty() {
+            return None;
+        }
+        let leaf = initializer_callee_template_leaf(ty)?;
+        if leaf.cached_kind() != "template_type" {
+            return None;
+        }
+        return explicit_class_specialization_key(program, ctx, source, ty, leaf, None);
+    }
+    if !matches!(ty.cached_kind(), "type_identifier" | "qualified_identifier") {
+        return None;
+    }
+    let name = normalize_qualified(written);
+    if let Some(alias) = local_alias_info(ctx, &name) {
+        return alias.class_specialization.as_deref().map(str::to_owned);
+    }
+    find_alias_in_scope(program, ctx, &name, |candidate, _| {
+        // A closer alias without a specialization hides a farther alias.
+        program.types.resolve_alias(candidate)?;
+        Some(
+            program
+                .types
+                .alias_class_specialization(candidate)
+                .map(|owner| owner.to_string()),
+        )
+    })
+    .flatten()
 }
 
 /// The name a `typedef` declares and the type it stands for.
@@ -6430,8 +6434,12 @@ fn lower_struct_specifier(
             .last()
             .filter(|p| p.cached_kind() == "template_declaration")
             .and_then(|t| t.cached_field("parameters"));
-        if let Some(params) = params.filter(|_| modeled_template) {
-            container_elements::record_template_defaults(program, ctx, source, &derived, params);
+        if in_template && is_primary_template {
+            if let Some(params) = params.or_else(|| enclosing_template_parameters(node)) {
+                container_elements::record_template_defaults(
+                    program, ctx, source, &derived, params,
+                );
+            }
         }
         let mut own_template = params
             .filter(|_| has_bases || is_forward_declaration)
@@ -6615,6 +6623,17 @@ fn lower_struct_specifier(
                         };
                         if !fname.is_empty() {
                             if ctx.is_cpp {
+                                if matches!(field_type.innermost().0, TypeDesc::Struct { .. }) {
+                                    if let Some(owner) =
+                                        class_specialization_for_type(program, ctx, source, child)
+                                    {
+                                        program.types.note_field_class_specialization(
+                                            &reg_name,
+                                            &fname,
+                                            Arc::from(owner),
+                                        );
+                                    }
+                                }
                                 let is_ref = declares_reference(declarator)
                                     || !declarator_is_pointer(declarator)
                                         && child.cached_field("type").is_some_and(|ty| {
@@ -8682,6 +8701,7 @@ fn register_member_prototype(
         // in another scope (docs/CXX.md, "Templates").
         Some(&program.types),
     );
+    record_member_return_specialization(program, ctx, source, node, fn_id);
     if let Some(parameters) = find_params(node) {
         for (index, parameter) in parameters
             .named_children(&mut parameters.walk())
@@ -8938,6 +8958,13 @@ fn lower_function_signature(
         FactParams::Unavailable
     };
     let ret_type = declared_return_type(program, ctx, source, node, ret_type, &name, param_types);
+    let member_return = (ctx.is_cpp
+        && matches!(
+            program.types.get(ret_type).desc.innermost().0,
+            TypeDesc::Struct { .. }
+        ))
+    .then(|| class_specialization_for_type(program, ctx, source, node))
+    .flatten();
     let provisional_id = program.symbols.alloc_fn_id();
     let provisional_start = (
         program.symbols.variables.len(),
@@ -9099,6 +9126,11 @@ fn lower_function_signature(
         Some(&program.types),
     );
     reassign_fn_id(program, provisional_id, fn_id, provisional_start);
+    if let Some(owner) = member_return {
+        program
+            .member_return_specializations
+            .insert(fn_id, Arc::from(owner));
+    }
     if let Some(is_rval) =
         function_return_reference_kind_with(program, ctx, source, node, &return_kind)
     {
@@ -9881,6 +9913,48 @@ fn record_adl_template_type(
     }
 }
 
+fn record_member_receiver_specialization(
+    program: &mut Program,
+    ctx: &LowerContext,
+    source: &str,
+    declaration: Node,
+    var: VarId,
+    type_id: trace_ir::TypeId,
+) {
+    if matches!(
+        program.types.get(type_id).desc.innermost().0,
+        TypeDesc::Struct { .. }
+    ) {
+        if let Some(owner) = class_specialization_for_type(program, ctx, source, declaration) {
+            program
+                .member_receiver_specializations
+                .insert(var, Arc::from(owner));
+        }
+    }
+}
+
+fn record_member_return_specialization(
+    program: &mut Program,
+    ctx: &LowerContext,
+    source: &str,
+    declaration: Node,
+    fid: FnId,
+) {
+    let ret = program.symbols.function(fid).return_type;
+    if ctx.is_cpp
+        && matches!(
+            program.types.get(ret).desc.innermost().0,
+            TypeDesc::Struct { .. }
+        )
+    {
+        if let Some(owner) = class_specialization_for_type(program, ctx, source, declaration) {
+            program
+                .member_return_specializations
+                .insert(fid, Arc::from(owner));
+        }
+    }
+}
+
 fn lower_parameter(
     program: &mut Program,
     ctx: &mut LowerContext,
@@ -9950,6 +10024,7 @@ fn lower_parameter(
             ctx.forwarding_reference_parameters.insert(var_id);
         }
         record_adl_template_type(program, ctx, source, node, var_id, type_id);
+        record_member_receiver_specialization(program, ctx, source, node, var_id, type_id);
         let is_ref = ctx.reference_bindings.contains(&var_id);
         let cv = declaration_cv_qualification(
             program, ctx, source, node, declarator, None, is_ref, true,
@@ -13644,53 +13719,16 @@ fn call_return_categories(
             .map(|_| false)
     };
     let shape = call_result_shape(program, ctx, source, call);
-    let Some(CallResult::Overload {
-        candidates,
-        receiver_is_const,
-        receiver_is_rvalue,
-        ..
-    }) = shape
+    let known_value = matches!(shape, Some(CallResult::Decided(Some(_))));
+    let Some(selected) =
+        shape.and_then(|shape| selected_call_result_overloads(program, ctx, source, call, shape))
     else {
         return if callable_ref().is_some() {
             (Some(false), Some(false))
         } else {
-            (
-                None,
-                matches!(shape, Some(CallResult::Decided(Some(_)))).then_some(true),
-            )
+            (None, known_value.then_some(true))
         };
     };
-    let nodes = call_arg_nodes(call);
-    let args: Vec<_> = nodes
-        .iter()
-        .map(|&arg| known_arg_type(program, ctx, source, arg))
-        .collect();
-    let candidates = match candidates {
-        Overloads::Declared(found) => found,
-        Overloads::ByName(name) => {
-            let Some(func) = call.cached_field("function") else {
-                return (None, None);
-            };
-            cpp_callee_candidates(program, ctx, source, func, &name, &args)
-        }
-    };
-    let spells_template_args = call
-        .cached_field("function")
-        .is_some_and(callee_spells_template_args);
-    let selected = select_call_overloads(
-        OverloadChoice::Result,
-        program,
-        candidates,
-        &args,
-        &null_constant_args(source, &nodes),
-        &class_argument_categories(program, ctx, source, &nodes, &args),
-        &move_argument_references(program, ctx, source, call),
-        receiver_is_const,
-        receiver_is_rvalue,
-        spells_template_args,
-        (receiver_is_const.is_none() || receiver_is_rvalue.is_none())
-            && call_has_forwarded_receiver(program, ctx, source, call),
-    );
     let reference = selected
         .iter()
         .copied()
@@ -13708,6 +13746,53 @@ fn call_return_categories(
             category
         },
     )
+}
+
+fn selected_call_result_overloads(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    call: Node,
+    shape: CallResult,
+) -> Option<Vec<FnId>> {
+    let CallResult::Overload {
+        candidates,
+        receiver_is_const,
+        receiver_is_rvalue,
+        ..
+    } = shape
+    else {
+        return None;
+    };
+    let nodes = call_arg_nodes(call);
+    let args: Vec<_> = nodes
+        .iter()
+        .map(|&arg| known_arg_type(program, ctx, source, arg))
+        .collect();
+    let candidates = match candidates {
+        Overloads::Declared(found) => found,
+        Overloads::ByName(name) => {
+            let func = call.cached_field("function")?;
+            cpp_callee_candidates(program, ctx, source, func, &name, &args)
+        }
+    };
+    let spells_template_args = call
+        .cached_field("function")
+        .is_some_and(callee_spells_template_args);
+    Some(select_call_overloads(
+        OverloadChoice::Result,
+        program,
+        candidates,
+        &args,
+        &null_constant_args(source, &nodes),
+        &class_argument_categories(program, ctx, source, &nodes, &args),
+        &move_argument_references(program, ctx, source, call),
+        receiver_is_const,
+        receiver_is_rvalue,
+        spells_template_args,
+        (receiver_is_const.is_none() || receiver_is_rvalue.is_none())
+            && call_has_forwarded_receiver(program, ctx, source, call),
+    ))
 }
 
 /// Whether any viable declaration returns a reference, using
@@ -15224,6 +15309,9 @@ fn lower_declaration(
                 }
                 let var_id = program.symbols.alloc_var_id();
                 if ctx.is_cpp {
+                    record_member_receiver_specialization(
+                        program, ctx, source, node, var_id, type_id,
+                    );
                     if type_is_reference_alias(program, ctx, source, type_node) {
                         ctx.reference_vars.insert(var_id);
                         ctx.reference_bindings.insert(var_id);
@@ -16244,6 +16332,14 @@ fn lower_one_declarator(
     if ctx.is_cpp {
         if let Some(declaration) = object_declaration(span_node) {
             record_adl_template_type(program, ctx, source, declaration, var_id, type_id);
+            record_member_receiver_specialization(
+                program,
+                ctx,
+                source,
+                declaration,
+                var_id,
+                type_id,
+            );
             let is_ref = ctx.reference_bindings.contains(&var_id);
             if is_ref && ctx.current_fn.is_some() {
                 let ty = declaration.cached_field("type");
@@ -17837,6 +17933,9 @@ fn lower_function_decl(
         tu: Some(ctx.current_file),
     });
     reassign_fn_id(program, provisional_id, fn_id, provisional_start);
+    if let Some(declaration) = declaration {
+        record_member_return_specialization(program, ctx, source, declaration, fn_id);
+    }
     if let Some(defaults) = local_defaults {
         if let Some(scope) = ctx.default_scopes.last_mut() {
             let current = Arc::make_mut(scope.entry(fn_id).or_default());
@@ -26969,16 +27068,7 @@ fn scoped_type_desc(program: &Program, ctx: &LowerContext, name: &str) -> Option
         if global && !spelled_global && !candidate.contains("::") {
             return None;
         }
-        program.types.resolve_alias(candidate).map(|desc| {
-            class_alias_specialization(
-                program,
-                desc,
-                program
-                    .types
-                    .alias_class_specialization(candidate)
-                    .map(AsRef::as_ref),
-            )
-        })
+        program.types.resolve_alias(candidate).cloned()
     })
 }
 
@@ -28945,11 +29035,16 @@ fn explicit_class_specialization_key(
         } else {
             key.push_str(&normalize_spacing(prefix));
         }
-        key.push('<');
-        key.push_str(
-            &container_elements::template_argument_spellings(program, ctx, source, arguments, 0)
-                .join(","),
+        let mut args =
+            container_elements::template_argument_spellings(program, ctx, source, arguments, 0);
+        container_elements::complete_template_arguments(
+            program,
+            ctx,
+            &strip_template_args(&key),
+            &mut args,
         );
+        key.push('<');
+        key.push_str(&args.join(","));
         key.push('>');
         start = arguments.end_byte();
     }
@@ -29056,6 +29151,19 @@ fn allocator_template_arguments(
                     value,
                     primary.is_some_and(|f| f.template_argument_deduces_type(slot)),
                 );
+            }
+            // The grammar can parse a name as a type even when ordinary
+            // lookup finds a value hiding the class tag.
+            let name = value.cached_field("type").unwrap_or(value);
+            if name.byte_range() == value.byte_range()
+                && matches!(
+                    name.cached_kind(),
+                    "type_identifier" | "qualified_identifier"
+                )
+                && lookup_var(ctx, program, &normalize_qualified(node_text(source, &name)))
+                    .is_some()
+            {
+                return None;
             }
             // Use the alias-aware type spelling for concrete types.
             // The coarse flow type cannot distinguish unsigned, cv,
@@ -33342,6 +33450,65 @@ fn declaration_has_qualifier(source: &str, node: Node, qualifier: &str) -> bool 
     })
 }
 
+/// Read specialization evidence for a static member's receiver separately
+/// from the storage type used for overload declarations and flow.
+fn member_receiver_specialization<'a>(
+    program: &'a Program,
+    ctx: &LowerContext,
+    source: &str,
+    mut base: Node,
+) -> Option<Cow<'a, str>> {
+    loop {
+        base = peel_expression(base);
+        if base.cached_kind() != "pointer_expression" {
+            break;
+        }
+        // Built-in address and indirection preserve the class at the
+        // bottom of the pointer layers. Overloads have their own results.
+        let operand = base.cached_field("argument")?;
+        match pointer_op(source, base).as_deref() {
+            Some("&") => {}
+            Some("*")
+                if matches!(
+                    receiver_desc(program, ctx, source, operand)?,
+                    TypeDesc::Ptr(_)
+                ) => {}
+            _ => return None,
+        }
+        base = operand;
+    }
+    if let Some(ty) = cast_descriptor(source, base) {
+        return class_specialization_for_type(program, ctx, source, ty).map(Cow::Owned);
+    }
+    let owner = match base.cached_kind() {
+        "field_expression" => {
+            let receiver = base.cached_field("argument")?;
+            let class =
+                member_receiver_class(program, ctx, source, receiver, is_arrow_access(base))?;
+            let field = node_text(source, &base.cached_field("field")?);
+            let owner = lookup_field_in_hierarchy(program, Some(ctx), &class, field)?.owner_type_id;
+            let name = class_spelling_of_desc(program.types.get(owner).desc.as_ref())?;
+            return program
+                .types
+                .field_class_specialization(name, field)
+                .map(Cow::Borrowed);
+        }
+        "call_expression" if !program.member_return_specializations.is_empty() => {
+            let shape = call_result_shape(program, ctx, source, base)?;
+            let selected = selected_call_result_overloads(program, ctx, source, base, shape)?;
+            agreed(
+                selected
+                    .iter()
+                    .map(|id| program.member_return_specializations.get(id)),
+            )
+        }
+        _ => program
+            .member_receiver_specializations
+            .get(&lookup_var_node(program, ctx, source, base)?),
+    }?;
+    Some(Cow::Borrowed(owner))
+}
+
 fn member_declared_qualification(
     program: &Program,
     ctx: &LowerContext,
@@ -33351,7 +33518,14 @@ fn member_declared_qualification(
     if let Some(var) = static_member_access(program, ctx, source, field) {
         let member = program.symbols.variable(var);
         let (class, name) = member.qualified_name.as_deref()?.rsplit_once("::")?;
-        let base = field.cached_field("argument")?;
+        let base = peel_expression(field.cached_field("argument")?);
+        let written_owner = member_receiver_specialization(program, ctx, source, base);
+        if let Some(owner) = written_owner.as_deref().filter(|owner| {
+            receiver_lookup_name(owner) == class
+                && program.types.has_explicit_class_specialization(owner)
+        }) {
+            return program.types.field_qualification(owner, name);
+        }
         if let Some(receiver) = receiver_desc(program, ctx, source, base) {
             let arrow_owner;
             let owner = if is_arrow_access(field) {
@@ -36093,11 +36267,7 @@ fn type_desc_from_node(
             return TypeDesc::Unknown;
         }
         if let Some(alias) = local_alias_info(ctx, &raw) {
-            return class_alias_specialization(
-                program,
-                &alias.desc,
-                alias.class_specialization.as_deref(),
-            );
+            return alias.desc.clone();
         }
         if ctx.is_cpp && !text.contains('<') {
             if let Some(desc) = container_elements::aliased_iterator(program, ctx, &raw) {
@@ -36155,25 +36325,6 @@ fn type_desc_from_node(
                 } else {
                     None
                 }
-            });
-            let specialization = specialization.or_else(|| {
-                if !tail.is_empty() {
-                    return None;
-                }
-                let template = initializer_callee_template_leaf(node)?;
-                let owner = explicit_class_specialization_key(
-                    program,
-                    ctx,
-                    source,
-                    node,
-                    template,
-                    Some(&cls),
-                )?;
-                // Keep instance names here only when needed to find a
-                // specialized static member's reference qualification.
-                (program.types.has_explicit_class_specialization(&owner)
-                    && program.types.has_specialized_reference_field(&cls, &owner))
-                .then_some(owner)
             });
             if let (Some(iterator), Some(instance)) = (iterator, &specialization) {
                 return TypeDesc::Struct {
@@ -36310,14 +36461,7 @@ fn type_desc_from_node(
         let alias = text.trim();
         if !alias.contains(char::is_whitespace) && !alias.is_empty() {
             if let Some(desc) = program.types.resolve_alias(alias) {
-                return class_alias_specialization(
-                    program,
-                    desc,
-                    program
-                        .types
-                        .alias_class_specialization(alias)
-                        .map(AsRef::as_ref),
-                );
+                return desc.clone();
             }
         }
         match undeclared_class_guess(program, ctx, source, node) {
@@ -36331,23 +36475,6 @@ fn type_desc_from_node(
             None => TypeDesc::Int,
         }
     }
-}
-
-fn class_alias_specialization(program: &Program, desc: &TypeDesc, owner: Option<&str>) -> TypeDesc {
-    let (base, pointers) = desc.innermost();
-    if let (TypeDesc::Struct { name, fields }, Some(owner)) = (base, owner) {
-        if receiver_lookup_name(owner) == name.as_str()
-            && program.types.has_explicit_class_specialization(owner)
-            && program.types.has_specialized_reference_field(name, owner)
-        {
-            let specialized = TypeDesc::Struct {
-                name: owner.to_owned(),
-                fields: fields.clone(),
-            };
-            return (0..pointers).fold(specialized, |ty, _| TypeDesc::Ptr(Box::new(ty)));
-        }
-    }
-    desc.clone()
 }
 
 /// The qualified class a C++ type name the unit cannot resolve is taken to

@@ -2115,26 +2115,111 @@ fn forwarding_static_member_decltype_uses_receiver_specialization() {
     let (p, a) = analyze(
         r#"
 struct M { void pick() & {} void pick() && {} };
-template<class T> struct H { static M&& ref; };
+template<class T = int> struct H { static M&& ref; };
 using Specialized = H<int>;
-using SpecializedPtr = H<int>*;
+using SpecializedPtr = H<>*;
 template<> struct H<int> { static M& ref; };
 void primary(H<double>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
 void specialized(Specialized* h) { std::forward<decltype(h->ref)>(h->ref).pick(); }
 void pointer_alias(SpecializedPtr h) { std::forward<decltype(h->ref)>(h->ref).pick(); }
+void defaulted(H<>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+void cast(H<>& h) {
+    std::forward<decltype(static_cast<H<>&>(h).ref)>(h.ref).pick();
+}
 "#,
     );
     assert_eq!(
         method_qualifiers(&p, &a, "primary", "M::pick"),
         [(false, Some(true))]
     );
-    for caller in ["specialized", "pointer_alias"] {
+    for caller in ["specialized", "pointer_alias", "defaulted", "cast"] {
         assert_eq!(
             method_qualifiers(&p, &a, caller, "M::pick"),
             [(false, Some(false))],
             "{caller}",
         );
     }
+}
+
+#[test]
+fn forwarding_static_member_decltype_keeps_specializations_from_a_shared_header() {
+    let (p, a) = analyze_source(&[
+        (
+            "classes.h",
+            r#"
+#pragma once
+struct M { void pick() & {} void pick() && {} };
+template<class T> struct H { static M&& ref; };
+template<> struct H<int> { static M& ref; };
+H<int>& get();
+struct Box { H<int>* h; };
+extern H<int> global_h;
+"#,
+        ),
+        (
+            "calls.cpp",
+            r#"
+#include "classes.h"
+void returned() { std::forward<decltype(get().ref)>(get().ref).pick(); }
+void member(Box& box) { std::forward<decltype(box.h->ref)>(box.h->ref).pick(); }
+void dereferenced(H<int>* h) { std::forward<decltype((*h).ref)>((*h).ref).pick(); }
+void global() { std::forward<decltype(global_h.ref)>(global_h.ref).pick(); }
+"#,
+        ),
+        ("other.cpp", "#include \"classes.h\"\n"),
+    ]);
+    for caller in ["returned", "member", "dereferenced", "global"] {
+        assert_eq!(
+            method_qualifiers(&p, &a, caller, "M::pick"),
+            [(false, Some(false))],
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn forwarding_static_member_decltype_uses_specialized_value_cv() {
+    let (p, a) = analyze(
+        r#"
+struct M { void pick() && {} void pick() const && {} };
+template<class T> struct H { static M ref; };
+template<> struct H<int> { static const M ref; };
+void primary(H<float>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+void specialized(H<int>& h) { std::forward<decltype(h.ref)>(h.ref).pick(); }
+"#,
+    );
+    for (caller, constant) in [("primary", false), ("specialized", true)] {
+        assert_eq!(
+            method_qualifiers(&p, &a, caller, "M::pick"),
+            [(constant, Some(true))],
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn late_static_member_specialization_preserves_alias_parameter_identity() {
+    let (p, a) = analyze(
+        r#"namespace app {
+template<class T> struct A {};
+using B = A<int>;
+void use(B&);
+void run(B& b) { app::use(b); }
+template<> struct A<int> { static int& ref; };
+void use(B&) {}
+void use(A<float>&) {}
+}"#,
+    );
+    let definitions: Vec<_> = a
+        .call_edges
+        .iter()
+        .filter_map(|edge| {
+            let target = p.symbols.function_by_id(edge.callee)?;
+            (p.symbols.function(edge.caller).name == "app::run" && target.name == "app::use")
+                .then_some((target.is_defined, target.span.line))
+        })
+        .collect();
+    assert_eq!(definitions, [(true, 7)]);
 }
 
 #[test]

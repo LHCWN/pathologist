@@ -2879,6 +2879,32 @@ template<> int* malloc<>(long (*a)[4]) {
 }
 
 #[test]
+fn allocator_template_ids_respect_a_value_hiding_a_class() {
+    let (program, analysis) = analyze_source(&[(
+        "main.cpp",
+        r#"
+namespace app {
+struct Count {};
+constexpr int Count = 2;
+template<int N> int* malloc(int) { return nullptr; }
+void run() { malloc<Count>(0); malloc<2>(0); malloc<app::Count>(0); }
+}
+"#,
+    )]);
+    let targets: Vec<_> = analysis
+        .call_edges
+        .iter()
+        .filter_map(|edge| {
+            let target = program.symbols.function_by_id(edge.callee)?;
+            (fn_name(&program, edge.caller) == "app::run" && target.name == "app::malloc")
+                .then_some((target.id, edge.resolution))
+        })
+        .collect();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets, [(targets[0].0, ResolutionKind::Direct); 3]);
+}
+
+#[test]
 fn allocator_specialization_matches_a_fixed_arity_deduced_suffix_across_tus() {
     let (program, result) = analyze_source(&[
         (

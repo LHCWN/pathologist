@@ -2118,7 +2118,7 @@ fn class_template_defaults<'a>(
     None
 }
 
-fn complete_template_arguments(
+pub(super) fn complete_template_arguments(
     program: &Program,
     ctx: &LowerContext,
     class: &str,

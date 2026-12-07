@@ -491,8 +491,9 @@ concrete pack arguments from the specialization's pointer formals.
 A one-dimensional array parameter supplies its element type after parameter
 adjustment.
 Lowering uses the written template arguments and compatible function
-parameters to identify the primary
-when overloads are visible. A concrete slot filled from a template default
+parameters to identify the primary when overloads are visible. Ordinary
+lookup can establish that a template argument names a value hiding a class
+tag. A concrete slot filled from a template default
 has an `=` prefix, as in ` <specialized-fixed<char,=int>>`. Complete argument
 lists compare by value regardless of default provenance. A short legacy
 list can reach a same-storage definition when its known arguments and

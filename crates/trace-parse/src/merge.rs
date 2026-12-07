@@ -38,6 +38,8 @@ pub struct UnitIndex {
     pub pack_vars: FxHashSet<VarId>,
     pub address_references: FxHashSet<VarId>,
     pub var_qualifications: FxHashMap<VarId, trace_ir::CvQualification>,
+    pub member_receiver_specializations: FxHashMap<VarId, Arc<str>>,
+    pub member_return_specializations: FxHashMap<FnId, Arc<str>>,
     pub reference_returns: FxHashSet<FnId>,
     pub rvalue_reference_returns: FxHashSet<FnId>,
     pub call_sites: Vec<CallSite>,
@@ -1266,6 +1268,16 @@ fn merge_unit(
             program.var_qualifications.insert(mapped, cv);
         }
     }
+    program.member_receiver_specializations.extend(
+        unit.member_receiver_specializations
+            .iter()
+            .filter_map(|(id, owner)| Some((*var_map.get(id)?, owner.clone()))),
+    );
+    program.member_return_specializations.extend(
+        unit.member_return_specializations
+            .iter()
+            .filter_map(|(id, owner)| Some((*fn_map.get(id)?, owner.clone()))),
+    );
     program.reference_returns.extend(
         unit.reference_returns
             .iter()
