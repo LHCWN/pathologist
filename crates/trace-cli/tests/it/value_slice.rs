@@ -2097,3 +2097,34 @@ fn file_scope_allocator_actual_and_return_share_the_initializer_origin() {
         ]
     );
 }
+
+#[test]
+fn initializer_origins_follow_allocator_declarations_across_translation_units() {
+    let (_dir, _db, conn) = scratch_db(&[
+        ("defs.h", "#pragma once\nnamespace app { struct Tag {}; Tag* malloc(Tag*); Tag*& realloc(Tag*&); }\n"),
+        ("caller.cpp", "#include \"defs.h\"\napp::Tag* input;\napp::Tag* from_value = app::malloc(input);\napp::Tag*& from_reference = app::realloc(input);\n"),
+        ("provider.cpp", "#include \"defs.h\"\nnamespace app { Tag* malloc(Tag* value) { return value; } Tag*& realloc(Tag*& reference) { return reference; } }\n"),
+    ]);
+    let sites: Vec<(i64, String, String)> = conn
+        .prepare(
+            "SELECT o.line, o.operation, v.name FROM flow_origins o
+         JOIN flow_nodes dst ON dst.id = o.dst_node JOIN variables v ON v.id = dst.var_id
+         WHERE o.line IN (3, 4) AND o.operation IN ('argument', 'return value')
+         AND v.name IN ('value', 'reference', 'from_value', 'from_reference')
+         ORDER BY o.line, o.operation",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            (3, "argument".into(), "value".into()),
+            (3, "return value".into(), "from_value".into()),
+            (4, "argument".into(), "reference".into()),
+            (4, "return value".into(), "from_reference".into()),
+        ]
+    );
+}

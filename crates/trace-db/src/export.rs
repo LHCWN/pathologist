@@ -1079,8 +1079,7 @@ fn function_signature(func: &trace_ir::Function, program: &Program) -> String {
                     }
                     let (base, pointers) = ty.desc.innermost();
                     let nominal = func.parameter_specialization(slot).map(|param| param.owner.as_ref()).filter(|owner| {
-                        program.types.has_explicit_class_specialization(owner)
-                            && matches!(base, TypeDesc::Struct { name, .. }
+                        matches!(base, TypeDesc::Struct { name, .. }
                                 if owner.strip_prefix(name).is_some_and(|tail| tail.starts_with('<')))
                     });
                     parts.push(nominal.map_or_else(

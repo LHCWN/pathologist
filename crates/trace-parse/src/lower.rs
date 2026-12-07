@@ -36,8 +36,8 @@ use trace_ir::is_allocator_name;
 use trace_ir::{
     is_anonymous_tag, BoundArg, CallOccurrence, CallReturnBinding, CallSite, CallSiteDetails,
     ContainerModels, Diagnostic, DiagnosticSeverity, FieldId, FlowConstraint, FnId, Function,
-    Linkage, ParameterReference, ParameterReferenceKind, Program, ReturnFlow, ScalarKind, Span, StorageClass, TempKind, TypeDesc, VarId,
-    Variable,
+    Linkage, ParameterReference, ParameterReferenceKind, Program, ReturnFlow, ScalarKind, Span,
+    StorageClass, TempKind, TypeDesc, VarId, Variable,
 };
 use trace_ir::{is_template_literal, split_pointer_suffix, strip_trailing_cv};
 use trace_preproc::{Language, PreprocessOptions};
@@ -6514,6 +6514,23 @@ fn lower_struct_specifier(
                             anonymous_in,
                         );
                         if !is_dependent {
+                            if let Some(owner) = explicit_owner.as_deref() {
+                                if let Some(base_owner) =
+                                    class_specialization_for_type(program, ctx, source, base)
+                                {
+                                    if receiver_lookup_name(owner)
+                                        == receiver_lookup_name(&base_owner)
+                                    {
+                                        program.add_template_base(
+                                            owner,
+                                            &base_owner,
+                                            &declaration_scope,
+                                            false,
+                                            anonymous_in,
+                                        );
+                                    }
+                                }
+                            }
                             concrete_template_bases.push((qualified.clone(), declaration_scope));
                         }
                     }
@@ -9982,7 +9999,10 @@ fn written_parameter_specializations(
     };
     params
         .named_children(&mut params.walk())
-        .filter(|p| is_parameter_node(p.cached_kind()))
+        .filter(|p| {
+            is_parameter_node(p.cached_kind())
+                || p.cached_kind() == "variadic_parameter_declaration"
+        })
         .enumerate()
         .filter_map(|(slot, param)| {
             let owner = class_specialization_for_type(program, ctx, source, param)?;
@@ -10841,7 +10861,10 @@ fn call_result_among(
 ) -> Option<TypeDesc> {
     let func = value.cached_field("function")?;
     let (candidates, by_name) = match candidates {
-        Overloads::Declared(found) => (found, false),
+        Overloads::Declared(found) => (
+            refine_nominal_class_overloads(program, ctx, source, value, args, found),
+            false,
+        ),
         Overloads::ByName(name) => {
             let found = cpp_callee_candidates(program, ctx, source, func, &name, args);
             // Declared construction was handled in call_result_shape. Only
@@ -13832,7 +13855,9 @@ fn selected_call_result_overloads(
         .map(|&arg| known_arg_type(program, ctx, source, arg))
         .collect();
     let candidates = match candidates {
-        Overloads::Declared(found) => found,
+        Overloads::Declared(found) => {
+            refine_nominal_class_overloads(program, ctx, source, call, &args, found)
+        }
         Overloads::ByName(name) => {
             let func = call.cached_field("function")?;
             cpp_callee_candidates(program, ctx, source, func, &name, &args)
@@ -16721,6 +16746,7 @@ fn lower_copy_initialization(
             targets,
             &args.arg_desc,
             &args.null_constants,
+            &args.class_arguments,
             &args.argument_references,
             None,
             None,
@@ -18764,7 +18790,9 @@ fn lower_class_assignment(
     {
         return;
     }
-    let Some(TypeDesc::Struct { name, .. }) = receiver_desc(program, ctx, source, left) else {
+    let Some(TypeDesc::Struct { name, .. } | TypeDesc::Union { name, .. }) =
+        receiver_desc(program, ctx, source, left)
+    else {
         return;
     };
     let cls = receiver_lookup_name(&name);
@@ -19221,6 +19249,14 @@ fn collect_call_at_node_inner(
                                 source,
                                 node.cached_field("arguments"),
                             );
+                            let targets = refine_nominal_class_overloads(
+                                program,
+                                ctx,
+                                source,
+                                node,
+                                &call_args.arg_desc,
+                                targets,
+                            );
                             let targets = select_receiver_overloads(
                                 program,
                                 ctx,
@@ -19332,6 +19368,14 @@ fn collect_call_at_node_inner(
                 if !targets.is_empty() {
                     let mut call_args =
                         collect_call_args(program, ctx, source, node.cached_field("arguments"));
+                    let targets = refine_nominal_class_overloads(
+                        program,
+                        ctx,
+                        source,
+                        node,
+                        &call_args.arg_desc,
+                        targets,
+                    );
                     let targets = if call_args.argument_references.is_empty() {
                         targets
                     } else {
@@ -20894,12 +20938,12 @@ fn narrow_reference_arguments(
                 };
                 if function.reference_params != alternative.reference_params
                     || function.variadic != alternative.variadic
-                    || program.symbols.explicit_params_alike_with(
+                    || !trace_ir::SymbolTable::explicit_param_types_alike(
                         &params,
                         &alternative_params,
                         &program.types,
                         trace_ir::SpellingTolerance::Ranking,
-                    ) != Some(true)
+                    )
                 {
                     return false;
                 }
@@ -21452,10 +21496,9 @@ fn cpp_callee_candidates(
 ) -> Vec<FnId> {
     let written = func;
     let func = peel_expression(written);
-    let candidates = if is_bare_callee_node(func, name) {
-        if written != func {
-            return resolve_cpp_name_candidates(program, ctx, name, &[]);
-        }
+    let candidates = if is_bare_callee_node(func, name) && written != func {
+        resolve_cpp_name_candidates(program, ctx, name, &[])
+    } else if is_bare_callee_node(func, name) {
         let mut augmented = None;
         if !arg_desc.is_empty() && !ctx.adl_template_types.is_empty() {
             if let Some(call) = written
@@ -21506,70 +21549,143 @@ fn cpp_callee_candidates(
             .symbols
             .resolve_function_candidates(global_lookup_name(name), Some(ctx.current_file))
     };
-    refine_nominal_class_overloads(program, ctx, source, written, arg_desc, candidates)
+    if let Some(call) = written
+        .parent()
+        .filter(|n| n.cached_kind() == "call_expression")
+    {
+        refine_nominal_class_overloads(program, ctx, source, call, arg_desc, candidates)
+    } else {
+        candidates
+    }
 }
 
-/// Written nominal specializations can settle a tie between overloads
-/// whose storage types erase the class arguments.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NominalConversion {
+    Exact,
+    Base,
+    Other,
+    Impossible,
+}
+
+fn nominal_base_of(program: &Program, derived: &str, base: &str) -> bool {
+    let mut pending = vec![derived];
+    let mut seen = HashSet::default();
+    while let Some(owner) = pending.pop() {
+        if !seen.insert(owner) {
+            continue;
+        }
+        for fact in program.template_bases_of(owner) {
+            if !fact.is_dependent {
+                if fact.spelling == base {
+                    return true;
+                }
+                pending.push(&fact.spelling);
+            }
+        }
+    }
+    false
+}
+
+/// Compare a whole argument list within otherwise equally shaped overloads.
+/// Unknown nominal slots cannot decide between candidates.
 fn refine_nominal_class_overloads(
     program: &Program,
     ctx: &LowerContext,
     source: &str,
-    callee: Node,
+    call: Node,
     arg_desc: &[TypeDesc],
-    mut candidates: Vec<FnId>,
+    candidates: Vec<FnId>,
 ) -> Vec<FnId> {
-    if candidates.len() < 2 || program.member_receiver_specializations.is_empty() {
+    if candidates.len() < 2
+        || !candidates.iter().any(|&id| {
+            !program
+                .symbols
+                .function(id)
+                .parameter_specializations
+                .is_empty()
+        })
+    {
         return candidates;
     }
-    let Some(call) = callee
-        .parent()
-        .filter(|n| n.cached_kind() == "call_expression")
-    else {
+    let owners: Vec<_> = call_arg_nodes(call)
+        .into_iter()
+        .zip(arg_desc)
+        .map(|(arg, desc)| {
+            let owner = member_receiver_specialization(program, ctx, source, arg)?;
+            let depth = cast_descriptor(source, arg)
+                .map(|ty| {
+                    type_referent_desc(program, ctx, source, ty)
+                        .map(|desc| pointer_depth(&desc))
+                        .unwrap_or_else(|| {
+                            ty.cached_field("declarator")
+                                .map_or(0, declarator_pointer_depth)
+                        })
+                })
+                .or_else(|| {
+                    class_spelling_of_desc(desc)
+                        .filter(|name| receiver_lookup_name(name) == receiver_lookup_name(&owner))
+                        .map(|_| pointer_depth(desc))
+                })
+                .or_else(|| {
+                    let actual = receiver_desc(program, ctx, source, arg)?;
+                    class_spelling_of_desc(&actual)?;
+                    Some(pointer_depth(&actual))
+                });
+            Some((owner, depth))
+        })
+        .collect();
+    if owners.iter().all(Option::is_none) {
         return candidates;
-    };
-    for (index, (arg, desc)) in call_arg_nodes(call).into_iter().zip(arg_desc).enumerate() {
-        let Some(actual) = member_receiver_specialization(program, ctx, source, arg) else {
-            continue;
-        };
-        if !program.types.has_explicit_class_specialization(&actual) {
-            continue;
-        }
-        let primary = receiver_lookup_name(&actual);
-        let matches = |id| {
-            let f = program.symbols.function(id);
-            if f.pack_positions
-                .first()
-                .is_some_and(|&p| index >= p as usize)
-            {
-                return None;
-            }
-            let ty = program.symbols.explicit_params(f)?.argument_type(index)?;
-            if pointer_depth(&program.types.get(ty).desc) != pointer_depth(desc) {
-                return None;
-            }
-            let owner = f.parameter_specialization(index)?.owner.as_ref();
-            (program.types.has_explicit_class_specialization(owner)
-                && receiver_lookup_name(owner) == primary)
-                .then_some(owner == actual.as_ref())
-        };
-        let Some(exact) = candidates
+    }
+    let rank = |id| {
+        let f = program.symbols.function(id);
+        let params = program.symbols.explicit_params(f);
+        owners
             .iter()
-            .copied()
-            .find(|&id| matches(id) == Some(true))
-        else {
-            continue;
-        };
-        let exact = program.symbols.function(exact);
-        candidates.retain(|&id| {
-            let other = program.symbols.function(id);
-            matches(id) != Some(false)
-                || exact.is_const_member != other.is_const_member
-                || exact.ref_qualifier != other.ref_qualifier
-                || exact.is_function_template() != other.is_function_template()
+            .enumerate()
+            .map(|(slot, owner)| {
+                let (actual, actual_depth) = owner.as_ref()?;
+                let actual = actual.as_ref();
+                let ty = params.as_ref()?.argument_type(slot)?;
+                let depth = pointer_depth(&program.types.get(ty).desc);
+                if actual_depth.is_some_and(|actual| {
+                    depth != actual
+                        && !(f.reference_params.get(slot) == Some(&true) && depth == actual + 1)
+                }) {
+                    return None;
+                }
+                let formal = f.parameter_specialization(slot)?.owner.as_ref();
+                if actual == formal {
+                    return Some(NominalConversion::Exact);
+                }
+                if receiver_lookup_name(actual) != receiver_lookup_name(formal) {
+                    return None;
+                }
+                if nominal_base_of(program, actual, formal) {
+                    return Some(NominalConversion::Base);
+                }
+                let pointer = depth > 0 && f.reference_params.get(slot) == Some(&false);
+                Some(if pointer && nominal_base_of(program, formal, actual) {
+                    NominalConversion::Impossible
+                } else {
+                    NominalConversion::Other
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let ranked: Vec<_> = candidates.iter().map(|&id| (id, rank(id))).collect();
+    let dominated = |id, own: &[Option<NominalConversion>]| {
+        let f = program.symbols.function(id);
+        ranked.iter().any(|(other, better)| {
+            let other = program.symbols.function(*other);
+            if f.id == other.id
+                || f.is_const_member != other.is_const_member
+                || f.ref_qualifier != other.ref_qualifier
+                || f.is_function_template() != other.is_function_template()
+                || !trace_ir::SymbolTable::references_alike(f, other)
                 || program
                     .symbols
-                    .explicit_params(exact)
+                    .explicit_params(f)
                     .zip(program.symbols.explicit_params(other))
                     .is_none_or(|(a, b)| {
                         program.symbols.explicit_params_alike_with(
@@ -21579,10 +21695,34 @@ fn refine_nominal_class_overloads(
                             trace_ir::SpellingTolerance::Ranking,
                         ) != Some(true)
                     })
-                || !trace_ir::SymbolTable::references_alike(exact, other)
-        });
-    }
-    candidates
+            {
+                return false;
+            }
+            let viable = better
+                .iter()
+                .all(|rank| !matches!(rank, Some(NominalConversion::Impossible)));
+            let incomparable = own
+                .iter()
+                .zip(better)
+                .enumerate()
+                .any(|(slot, (left, right))| {
+                    left.is_some() != right.is_some()
+                        || (left.is_none()
+                            && f.parameter_specialization(slot).map(|p| &p.owner)
+                                != other.parameter_specialization(slot).map(|p| &p.owner))
+                });
+            if !viable || incomparable {
+                return false;
+            }
+            own.contains(&Some(NominalConversion::Impossible))
+                || (better.iter().zip(own).all(|(a, b)| a <= b)
+                    && better.iter().zip(own).any(|(a, b)| a < b))
+        })
+    };
+    ranked
+        .iter()
+        .filter_map(|(id, ranks)| (!dominated(*id, ranks)).then_some(*id))
+        .collect()
 }
 
 /// The members `Cls::m` names when `Cls` declares no `m` itself but inherits
@@ -29337,27 +29477,35 @@ fn template_argument_names_value(program: &Program, ctx: &LowerContext, name: &s
     let Some(value) = lookup_var(ctx, program, name) else {
         return false;
     };
-    if program.symbols.variable(value).fn_id.is_some()
+    let names_type = |candidate: &str| {
+        program.types.declares_class(candidate) || program.types.resolve_alias(candidate).is_some()
+    };
+    let imported_type = |scope| {
+        imported_by_declaration(ctx, name, &[scope], |candidate| {
+            names_type(candidate).then_some(())
+        })
+        .is_some()
+    };
+    if local_alias(ctx, name).is_some() || imported_type(ImportScope::Body) {
+        return false;
+    }
+    let var = program.symbols.variable(value);
+    if var.fn_id.is_some()
         || variable_imported_by_declaration(ctx, program, name, &[ImportScope::Body]) == Some(value)
     {
         return true;
     }
-    if local_alias(ctx, name).is_some() {
-        return false;
-    }
-    let value_name = program.symbols.variable(value).lookup_name();
-    find_in_scope(program, ctx, name, |candidate, _| {
-        if candidate == value_name {
+    let mut probe = |candidate: &str, _: bool| {
+        if candidate == var.lookup_name() {
             Some(true)
-        } else if program.types.declares_class(candidate)
-            || program.types.resolve_alias(candidate).is_some()
-        {
-            Some(false)
         } else {
-            None
+            names_type(candidate).then_some(false)
         }
-    })
-    .unwrap_or(true)
+    };
+    find_in_enclosing_scopes(program, ctx, name, &mut probe)
+        .or_else(|| imported_type(ImportScope::Namespace).then_some(false))
+        .or_else(|| probe(global_lookup_name(name), true))
+        .unwrap_or(true)
 }
 
 fn concrete_allocator_type_argument(
@@ -33646,6 +33794,13 @@ fn member_receiver_specialization<'a>(
 ) -> Option<Cow<'a, str>> {
     loop {
         base = peel_expression(base);
+        if let Some(cast) = std_move_forward(program, ctx, source, base) {
+            if let Some(ty) = cast.explicit_type {
+                return class_specialization_for_type(program, ctx, source, ty).map(Cow::Owned);
+            }
+            base = cast.operand;
+            continue;
+        }
         if base.cached_kind() != "pointer_expression" {
             break;
         }
@@ -33823,7 +33978,9 @@ fn call_receiver_return_cv(
                 ..
             } => {
                 let found = match candidates {
-                    Overloads::Declared(f) => f,
+                    Overloads::Declared(found) => {
+                        refine_nominal_class_overloads(program, ctx, source, call, &args, found)
+                    }
                     Overloads::ByName(name) => {
                         cpp_callee_candidates(program, ctx, source, func, &name, &args)
                     }

@@ -779,13 +779,29 @@ impl Function {
             .find(|param| param.slot == slot)
     }
 
-    pub fn parameter_specializations_compatible(&self, other: &Self) -> bool {
+    pub fn parameter_specializations_compatible(
+        &self,
+        other: &Self,
+        types: Option<&crate::TypeTable>,
+    ) -> bool {
+        // Declarations from the same source in the same unit can distinguish
+        // overloads of an ordinary class template without a specialization
+        // definition. Across source scopes require explicit evidence before
+        // rejecting a coarse match.
+        let same_source =
+            self.span.file == other.span.file && self.tu.is_some() && self.tu == other.tu;
         self.parameter_specializations.iter().all(|param| {
             other
                 .parameter_specialization(param.slot)
                 .is_none_or(|other| {
                     param.owner == other.owner
-                        || !(param.explicit || other.explicit)
+                        || !(same_source
+                            || param.explicit
+                            || other.explicit
+                            || types.is_some_and(|types| {
+                                types.has_explicit_class_specialization(&param.owner)
+                                    || types.has_explicit_class_specialization(&other.owner)
+                            }))
                         || param.owner.split_once('<').map(|(head, _)| head)
                             != other.owner.split_once('<').map(|(head, _)| head)
                 })
@@ -1310,16 +1326,18 @@ fn absorb_redeclaration(
         }
         existing.parameter_reference_kinds = kinds.into_boxed_slice();
     }
-    if existing.parameter_specializations.is_empty() {
-        existing
-            .parameter_specializations
-            .clone_from(&func.parameter_specializations);
-    } else {
-        for known in &mut existing.parameter_specializations {
-            if let Some(incoming) = func.parameter_specialization(known.slot) {
-                known.explicit |= known.owner == incoming.owner && incoming.explicit;
+    if !func.parameter_specializations.is_empty() {
+        let mut slots = std::mem::take(&mut existing.parameter_specializations).into_vec();
+        for incoming in &func.parameter_specializations {
+            match slots.binary_search_by_key(&incoming.slot, |param| param.slot) {
+                Ok(index) => {
+                    let known = &mut slots[index];
+                    known.explicit |= known.owner == incoming.owner && incoming.explicit;
+                }
+                Err(index) => slots.insert(index, incoming.clone()),
             }
         }
+        existing.parameter_specializations = slots.into_boxed_slice();
     }
     // A reference list is one declaration's, whole: the first one read, or,
     // while it has no tail entry, a variadic one's, whose list ends with the
@@ -2823,7 +2841,7 @@ impl SymbolTable {
                         || existing.is_const_member != func.is_const_member
                         || existing.ref_qualifier != func.ref_qualifier
                         || !Self::reference_forms_alike(existing, func)
-                        || !existing.parameter_specializations_compatible(func)
+                        || !existing.parameter_specializations_compatible(func, types)
                         || existing.is_member_template != func.is_member_template
                         || (is_allocator_name(&func.name)
                             && existing.is_free_function_template != func.is_free_function_template)
@@ -3025,7 +3043,9 @@ impl SymbolTable {
         types: &crate::TypeTable,
         tolerance: SpellingTolerance,
     ) -> Option<bool> {
-        if !Self::reference_forms_alike(a, b) || !a.parameter_specializations_compatible(b) {
+        if !Self::reference_forms_match(a, b, tolerance == SpellingTolerance::Override)
+            || !a.parameter_specializations_compatible(b, Some(types))
+        {
             return Some(false);
         }
         match (self.explicit_params(a), self.explicit_params(b)) {
@@ -3049,15 +3069,25 @@ impl SymbolTable {
     ) -> Option<bool> {
         Some(
             a.f.reference_kinds_match(b.f, tolerance == SpellingTolerance::Override)
-                && a.matches(b, |x, y| {
-                    spelled_alike(
-                        types,
-                        types.get(x).desc.as_ref(),
-                        types.get(y).desc.as_ref(),
-                        tolerance,
-                    )
-                }),
+                && Self::explicit_param_types_alike(a, b, types, tolerance),
         )
+    }
+
+    /// Compare parameter storage types while ranking their bindings separately.
+    pub fn explicit_param_types_alike(
+        a: &ExplicitParams<'_>,
+        b: &ExplicitParams<'_>,
+        types: &crate::TypeTable,
+        tolerance: SpellingTolerance,
+    ) -> bool {
+        a.matches(b, |x, y| {
+            spelled_alike(
+                types,
+                types.get(x).desc.as_ref(),
+                types.get(y).desc.as_ref(),
+                tolerance,
+            )
+        })
     }
 
     /// Whether a member-pointer signature can designate `callee`. Its first
@@ -3299,6 +3329,10 @@ impl SymbolTable {
     }
 
     fn reference_forms_alike(a: &Function, b: &Function) -> bool {
+        Self::reference_forms_match(a, b, false)
+    }
+
+    fn reference_forms_match(a: &Function, b: &Function, allow_collapsing: bool) -> bool {
         let binding = |f: &Function, i| {
             (
                 f.parameter_references.get(i).copied().flatten(),
@@ -3309,7 +3343,22 @@ impl SymbolTable {
             .parameter_references
             .len()
             .max(b.parameter_references.len()))
-            .all(|i| crate::ReferenceParameter::bindings_compatible(binding(a, i), binding(b, i)))
+            .all(|i| {
+                let mut left = binding(a, i);
+                let right = binding(b, i);
+                if allow_collapsing && a.name != b.name {
+                    let kind = |f: &Function| f.parameter_reference_kinds.get(i).copied().flatten();
+                    if kind(a)
+                        .zip(kind(b))
+                        .is_some_and(|(a, b)| a.may_collapse || b.may_collapse)
+                    {
+                        if let (Some(left), Some(right)) = (&mut left.0, right.0) {
+                            left.rvalue = right.rvalue;
+                        }
+                    }
+                }
+                crate::ReferenceParameter::bindings_compatible(left, right)
+            })
     }
 
     /// Type of a parameter variable, for overload signature comparison.
@@ -4853,6 +4902,26 @@ fn push_unique(out: &mut Vec<FnId>, ids: impl IntoIterator<Item = FnId>) {
 mod tests {
     use super::*;
     use crate::{Program, TypeDesc};
+
+    #[test]
+    fn nominal_parameter_evidence_accumulates_when_redeclared() {
+        let mut first = fake_function(FnId(0), "take", Vec::new(), false, true, FileId(0), 1);
+        let mut second = first.clone();
+        let fact = |slot, owner, explicit| NominalParameterSpecialization {
+            slot,
+            owner: Arc::from(owner),
+            explicit,
+        };
+        first.parameter_specializations = Box::new([fact(0, "A<int>", false)]);
+        second.parameter_specializations =
+            Box::new([fact(0, "A<int>", true), fact(1, "A<long>", true)]);
+        absorb_redeclaration(&mut first, &second, None, false);
+        assert!(first.parameter_specialization(0).unwrap().explicit);
+        assert_eq!(
+            first.parameter_specialization(1).unwrap().owner.as_ref(),
+            "A<long>"
+        );
+    }
 
     #[test]
     fn exported_specialization_compatibility_allows_only_omitted_extra_slots() {

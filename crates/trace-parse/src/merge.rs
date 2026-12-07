@@ -1949,7 +1949,7 @@ fn respelled_declarations(
                         && f.is_const_member == declaration.is_const_member
                         && f.ref_qualifier == declaration.ref_qualifier
                         && f.same_template_signature(declaration)
-                        && f.parameter_specializations_compatible(declaration)
+                        && f.parameter_specializations_compatible(declaration, Some(types))
                         && arity(f) == arity(declaration)
                         && SymbolTable::references_alike(f, declaration)
                 })

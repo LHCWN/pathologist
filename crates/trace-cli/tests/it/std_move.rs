@@ -2241,8 +2241,8 @@ using B = A<int>;
 void use(B&);
 void run(B& b) { app::use(b); }
 template<> struct A<int> { static int& ref; };
-void use(B&) {}
 void use(A<float>&) {}
+void use(B&) {}
 }"#,
     );
     let definitions: Vec<_> = a
@@ -2254,7 +2254,7 @@ void use(A<float>&) {}
                 .then_some((target.is_defined, target.span.line))
         })
         .collect();
-    assert_eq!(definitions, [(true, 7)]);
+    assert_eq!(definitions, [(true, 8)]);
 }
 
 #[test]
@@ -2279,4 +2279,145 @@ void recover_rref(S& x, S* p) { sink(std::forward<decltype(x)*&&>(p)); }
     ] {
         assert_reference_target(&p, &a, caller, "sink", true);
     }
+}
+
+#[test]
+fn nominal_overloads_rank_complete_argument_lists() {
+    let source = r#"
+struct Good { void reached() {} };
+struct Other { void wrong() {} };
+template<class T> struct A {};
+template<> struct A<int> { static int& ref; };
+template<> struct A<long> : A<int> { static int& ref; };
+extern A<int>* get();
+struct Box { A<int>* h; };
+Good* take(A<int>* p) { return nullptr; }
+Other* take(A<long>* p) { return nullptr; }
+Good* scalar(A<int>& a, int) { return nullptr; }
+Other* scalar(A<long>& a, double) { return nullptr; }
+Good* scalar(A<int>& a, double) { return nullptr; }
+Good* pair(A<int>*, A<int>*) { return nullptr; }
+Other* pair(A<long>*, A<long>*) { return nullptr; }
+struct S {
+    Good* use(A<int>& a) { return nullptr; }
+    Other* use(A<long>& a) { return nullptr; }
+};
+void from_return() { take(get())->reached(); }
+void from_field(Box& b) { take(b.h)->reached(); }
+void from_cast(void* p) { take(static_cast<A<int>*>(p))->reached(); }
+void parens(A<int>* p) { (take)(p)->reached(); }
+void member(S& s, A<int>& a) { s.use(a)->reached(); }
+void other_argument(A<int>& a) { ::scalar(a, 1.5)->reached(); }
+void conversion(A<long>* a, A<int>* b) { ::pair(a, b)->reached(); }
+template<class T> void unresolved(A<long>* a, T* b) { ::pair(a, b); }
+"#;
+    let (p, a) = analyze(source);
+    for (caller, callee, expected) in [
+        (
+            "from_return",
+            "take",
+            "Good* take(A<int>* p) { return nullptr; }",
+        ),
+        (
+            "from_field",
+            "take",
+            "Good* take(A<int>* p) { return nullptr; }",
+        ),
+        (
+            "from_cast",
+            "take",
+            "Good* take(A<int>* p) { return nullptr; }",
+        ),
+        (
+            "parens",
+            "take",
+            "Good* take(A<int>* p) { return nullptr; }",
+        ),
+        (
+            "member",
+            "S::use",
+            "    Good* use(A<int>& a) { return nullptr; }",
+        ),
+        (
+            "other_argument",
+            "scalar",
+            "Good* scalar(A<int>& a, double) { return nullptr; }",
+        ),
+        (
+            "conversion",
+            "pair",
+            "Good* pair(A<int>*, A<int>*) { return nullptr; }",
+        ),
+    ] {
+        let lines: Vec<_> = a
+            .call_edges
+            .iter()
+            .filter_map(|edge| {
+                let target = p.symbols.function_by_id(edge.callee)?;
+                (p.symbols.function(edge.caller).name == caller && target.name == callee)
+                    .then_some(target.span.line)
+            })
+            .collect();
+        let wanted = source.lines().position(|line| line == expected).unwrap() as u32 + 1;
+        assert_eq!(lines, [wanted], "{caller}");
+        assert_edge(&p, &a, caller, "Good::reached");
+    }
+    let unresolved = a.call_edges.iter().filter(|edge| {
+        p.symbols.function(edge.caller).name == "unresolved"
+            && p.symbols.function(edge.callee).name == "pair"
+    });
+    assert_eq!(unresolved.count(), 2);
+}
+
+#[test]
+fn written_member_nominal_specialization_follows_the_pack() {
+    let (p, _) = analyze(
+        r#"
+template<class T> struct B {};
+template<> struct B<int> {};
+struct S { template<class... Ts> void pack(Ts&&... args, B<int>& x); };
+"#,
+    );
+    let f = p
+        .symbols
+        .functions
+        .iter()
+        .find(|f| f.name == "S::pack")
+        .unwrap();
+    assert!(f.parameter_specialization(0).is_none());
+    assert_eq!(
+        f.parameter_specialization(1).map(|p| p.owner.as_ref()),
+        Some("B<int>")
+    );
+}
+
+#[test]
+fn forwarding_static_member_preserves_move_forward_specialization() {
+    let (p, a) = analyze(
+        r#"
+struct M { void pick() & {} void pick() && {} };
+template<class T> struct H { static M&& ref; };
+template<> struct H<int> { static M& ref; };
+void moved(H<int>& h) { std::forward<decltype(std::move(h).ref)>(h.ref).pick(); }
+void forwarded(H<int>& h) { std::forward<decltype(std::forward<H<int>>(h).ref)>(h.ref).pick(); }
+"#,
+    );
+    for caller in ["moved", "forwarded"] {
+        assert_eq!(
+            method_qualifiers(&p, &a, caller, "M::pick"),
+            [(false, Some(false))],
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn copy_assignment_on_a_union_reaches_its_operator() {
+    let (p, a) = analyze(
+        r#"
+union U { int n; U& operator=(const U& other) { n = other.n; return *this; } };
+void run(U& a, const U& b) { a = b; }
+"#,
+    );
+    assert_edge(&p, &a, "run", "U::operator=");
 }

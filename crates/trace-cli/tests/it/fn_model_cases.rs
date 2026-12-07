@@ -3046,3 +3046,39 @@ void run(Tag* input) { Tag* result = malloc<int>(input); }
         .get(&pag.var_node[&result])
         .is_none_or(|pointees| !pointees.contains(&pag.var_location[&ordinary])));
 }
+
+#[test]
+fn allocator_template_ids_respect_imported_and_local_types() {
+    let (program, analysis) = analyze_source(&[(
+        "test.cpp",
+        r#"
+constexpr int Count = 2;
+namespace types { struct Count {}; }
+namespace app {
+using types::Count;
+template<class T> int* malloc(int) { return nullptr; }
+template<int N> int* malloc(int) { return nullptr; }
+void imported() { malloc<Count>(0); }
+void local() {
+    constexpr int Local = 2;
+    { using Local = types::Count; malloc<Local>(0); }
+}
+}
+"#,
+    )]);
+    for caller in ["app::imported", "app::local"] {
+        let targets: Vec<_> = analysis
+            .call_edges
+            .iter()
+            .filter_map(|edge| {
+                let target = program.symbols.function_by_id(edge.callee)?;
+                (fn_name(&program, edge.caller) == caller && target.name == "app::malloc")
+                    .then_some(target)
+            })
+            .collect();
+        assert_eq!(targets.len(), 1, "{caller}");
+        assert!(targets[0].allocator_template.as_deref().is_some_and(|template| {
+            matches!(template, trace_ir::AllocatorTemplate::Primary { type_parameters, .. } if type_parameters.as_ref() == [true])
+        }), "{caller}");
+    }
+}

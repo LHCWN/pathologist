@@ -474,6 +474,16 @@ query them.
 
 **Index:** `functions(name)`
 
+When lowering records a project declaration's nominal class template
+parameter, its exported signature keeps the written specialization even
+when only the primary template is visible. This lets separately indexed
+declarations and definitions agree without depending on which database saw
+the explicit class specialization.
+
+Legacy rows with missing reference bindings remain possible targets during
+fallback. A strong definition suppresses a weak candidate in that fallback
+pool only when their reference binding metadata agrees.
+
 The signature marks C++ member templates and free allocator templates with
 ` <template>`. Ordinary allocator declarations and definitions use
 ` <ordinary>`. Allocator specializations use ` <specialized-fixed<args>>`

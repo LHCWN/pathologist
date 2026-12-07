@@ -488,7 +488,11 @@ fn prefer_definitions<'a>(
                 let replacements: Vec<_> = strong
                     .iter()
                     .copied()
-                    .filter(|candidate| equivalent_definitions(def, candidate, primaries))
+                    .filter(|candidate| {
+                        trace_ir::split_signature_references(&def.signature).1
+                            == trace_ir::split_signature_references(&candidate.signature).1
+                            && equivalent_definitions(def, candidate, primaries)
+                    })
                     .collect();
                 replacements.is_empty() || !one_linkage_signature(&replacements, primaries)
             })
@@ -1666,7 +1670,9 @@ pub fn merge_databases<P: AsRef<Path>>(
                             // Keep the original edge alongside definitions whose
                             // identity needs argument values missing from the call.
                             let mut ids: Vec<_> = candidates.iter().map(|def| def.new_fn_id).collect();
-                            ids.push(fn_remap[db_idx][&edge.callee_fn_id]);
+                            ids.push(*fn_remap[db_idx]
+                                .get(&edge.callee_fn_id)
+                                .context("missing remapped callee_fn_id")?);
                             ids.sort_unstable();
                             ids.dedup();
                             report.ambiguous_calls += 1;

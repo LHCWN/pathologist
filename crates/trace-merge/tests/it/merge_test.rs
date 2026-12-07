@@ -862,60 +862,66 @@ fn merge_keeps_all_exact_candidates_in_the_callers_target() {
 }
 
 #[test]
-fn fallback_suppresses_a_legacy_weak_copy_of_a_strong_signature() {
-    let tmp = tempdir().unwrap();
-    let mut inputs = Vec::new();
-    for (name, source) in [
-        ("caller", "int take(...); int run() { return take(); }"),
-        (
-            "legacy",
-            "struct Q {}; __attribute__((weak)) int take(Q*) { return 1; }",
-        ),
-        ("current", "struct Q {}; int take(Q*) { return 2; }"),
-    ] {
-        let repo = tmp.path().join(name);
-        fs::create_dir(&repo).unwrap();
-        fs::write(repo.join("code.cpp"), source).unwrap();
-        let db = tmp.path().join(format!("{name}.db"));
-        analyze_repo(&repo, &db);
-        if name == "legacy" {
-            let conn = Connection::open(&db).unwrap();
-            assert_eq!(
-                conn.execute(
-                    "UPDATE functions SET signature = 'take(Q*)'
+fn fallback_strength_selection_requires_matching_bindings() {
+    for missing_bindings in [false, true] {
+        let tmp = tempdir().unwrap();
+        let mut inputs = Vec::new();
+        for (name, source) in [
+            ("caller", "int take(...); int run() { return take(); }"),
+            (
+                "legacy",
+                "struct Q {}; __attribute__((weak)) int take(Q*) { return 1; }",
+            ),
+            ("current", "struct Q {}; int take(Q*) { return 2; }"),
+        ] {
+            let repo = tmp.path().join(name);
+            fs::create_dir(&repo).unwrap();
+            fs::write(repo.join("code.cpp"), source).unwrap();
+            let db = tmp.path().join(format!("{name}.db"));
+            analyze_repo(&repo, &db);
+            if name == "legacy" && missing_bindings {
+                let conn = Connection::open(&db).unwrap();
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE functions SET signature = 'take(Q*)'
                      WHERE signature = 'take(Q*) [refs=value]' AND is_weak = 1",
-                    [],
-                )
-                .unwrap(),
-                1
-            );
-            trace_db::record_database_identity(&conn).unwrap();
+                        [],
+                    )
+                    .unwrap(),
+                    1
+                );
+                trace_db::record_database_identity(&conn).unwrap();
+            }
+            inputs.push(db);
         }
-        inputs.push(db);
-    }
-    let output = tmp.path().join("merged.db");
-    let report = merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(report.ambiguous_calls, 0);
-    let conn = Connection::open(output).unwrap();
-    let targets: Vec<(i64, String)> = conn
+        let output = tmp.path().join("merged.db");
+        let report = merge_databases(
+            &inputs,
+            &MergeOptions {
+                output: output.clone(),
+                verbose: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.ambiguous_calls, usize::from(missing_bindings));
+        let conn = Connection::open(output).unwrap();
+        let targets: Vec<(i64, String)> = conn
         .prepare(
             "SELECT target.is_weak, e.resolution FROM call_edges e
              JOIN functions caller ON caller.id = e.caller_fn_id
-             JOIN functions target ON target.id = e.callee_fn_id WHERE caller.name = 'run'",
+             JOIN functions target ON target.id = e.callee_fn_id WHERE caller.name = 'run' ORDER BY target.is_weak",
         )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(targets, [(0, "direct".to_owned())]);
+        if missing_bindings {
+            assert_eq!(targets, [(0, "ambiguous".into()), (1, "ambiguous".into())]);
+        } else {
+            assert_eq!(targets, [(0, "direct".into())]);
+        }
+    }
 }
 
 #[test]
@@ -4914,46 +4920,52 @@ void qualified_pointer(const T*&&) {}
 
 #[test]
 fn nominal_class_specializations_keep_overloads_distinct_across_databases() {
-    let tmp = tempdir().unwrap();
     let common = "template<class T> struct A {};
         using IntA = A<int>;
         template<> struct A<int> { static int& ref; };
         template<> struct A<long> { static int& ref; };";
-    let inputs: Vec<_> = [
-        (
-            "caller",
-            "void use(IntA*); void use(A<long>*);
+    for explicit_input in ["caller", "provider"] {
+        let tmp = tempdir().unwrap();
+        let inputs: Vec<_> = [
+            (
+                "caller",
+                "void use(IntA*); void use(A<long>*);
             void run(IntA* p) { ::use(p); }",
-        ),
-        ("provider", "void use(A<long>*) {} void use(A<int>*) {}"),
-    ]
-    .into_iter()
-    .map(|(name, tail)| {
-        let repo = tmp.path().join(name);
-        fs::create_dir(&repo).unwrap();
-        fs::write(repo.join("code.cpp"), format!("{common}\n{tail}")).unwrap();
-        let db = tmp.path().join(format!("{name}.db"));
-        analyze_repo(&repo, &db);
-        let conn = Connection::open(&db).unwrap();
-        let signatures: Vec<String> = conn
-            .prepare("SELECT signature FROM functions WHERE name = 'use' ORDER BY signature")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(
-            signatures,
-            ["use(A<int>*) [refs=value]", "use(A<long>*) [refs=value]"],
-            "{name}"
-        );
-        db
-    })
-    .collect();
-    let output = tmp.path().join("merged.db");
-    merge_into(&inputs, &output);
-    let conn = Connection::open(output).unwrap();
-    let targets: Vec<(String, bool, String)> = conn
+            ),
+            ("provider", "void use(A<long>*) {} void use(A<int>*) {}"),
+        ]
+        .into_iter()
+        .map(|(name, tail)| {
+            let repo = tmp.path().join(name);
+            fs::create_dir(&repo).unwrap();
+            let types = if name == explicit_input {
+                common
+            } else {
+                "template<class T> struct A {}; using IntA = A<int>;"
+            };
+            fs::write(repo.join("code.cpp"), format!("{types}\n{tail}")).unwrap();
+            let db = tmp.path().join(format!("{name}.db"));
+            analyze_repo(&repo, &db);
+            let conn = Connection::open(&db).unwrap();
+            let signatures: Vec<String> = conn
+                .prepare("SELECT signature FROM functions WHERE name = 'use' ORDER BY signature")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(
+                signatures,
+                ["use(A<int>*) [refs=value]", "use(A<long>*) [refs=value]"],
+                "{name}"
+            );
+            db
+        })
+        .collect();
+        let output = tmp.path().join("merged.db");
+        merge_into(&inputs, &output);
+        let conn = Connection::open(output).unwrap();
+        let targets: Vec<(String, bool, String)> = conn
         .prepare("SELECT b.signature, b.is_defined, e.resolution FROM call_edges e
                   JOIN functions a ON a.id = e.caller_fn_id JOIN functions b ON b.id = e.callee_fn_id
                   WHERE a.name = 'run' AND b.name = 'use'")
@@ -4962,9 +4974,60 @@ fn nominal_class_specializations_keep_overloads_distinct_across_databases() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
+        assert_eq!(
+            targets,
+            [("use(A<int>*) [refs=value]".into(), true, "direct".into())]
+        );
+    }
+}
+
+#[test]
+fn legacy_missing_reference_forms_do_not_prove_a_weak_override() {
+    let dir = tempdir().unwrap();
+    let cases = [
+        ("caller", "int take(...); int run() { return take(1); }"),
+        (
+            "legacy",
+            "struct Q {}; __attribute__((weak)) int take(Q*) { return 1; }",
+        ),
+        ("current", "struct Q {}; int take(Q*&) { return 2; }"),
+    ];
+    let inputs: Vec<_> = cases
+        .into_iter()
+        .map(|(name, source)| {
+            let repo = dir.path().join(name);
+            fs::create_dir(&repo).unwrap();
+            fs::write(repo.join("main.cpp"), source).unwrap();
+            let db = dir.path().join(format!("{name}.db"));
+            analyze_repo(&repo, &db);
+            if name == "legacy" {
+                let conn = Connection::open(&db).unwrap();
+                assert_eq!(conn.execute(
+                "UPDATE functions SET signature = 'take(Q*)' WHERE name = 'take' AND is_weak = 1",
+                [],
+            ).unwrap(), 1);
+                trace_db::record_database_identity(&conn).unwrap();
+            }
+            db
+        })
+        .collect();
+    let output = dir.path().join("merged.db");
+    merge_into(&inputs, &output);
+    let conn = Connection::open(output).unwrap();
+    let targets: Vec<(bool, String)> = conn
+        .prepare(
+            "SELECT b.is_weak, e.resolution FROM call_edges e
+         JOIN functions a ON a.id=e.caller_fn_id JOIN functions b ON b.id=e.callee_fn_id
+         WHERE a.name='run' AND b.name='take' AND b.is_defined=1 ORDER BY b.is_weak",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
     assert_eq!(
         targets,
-        [("use(A<int>*) [refs=value]".into(), true, "direct".into())]
+        [(false, "ambiguous".into()), (true, "ambiguous".into())]
     );
 }
 
