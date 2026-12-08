@@ -10196,7 +10196,7 @@ fn pointer_get_evaluates_receiver_values_once() {
     }
     assert_eq!(
         flows_in(p, "returned_wrapper")
-            .filter(|f| matches!(f, F::CallReturn { callee_name, .. } if callee_name == "wrapper"))
+            .filter(|f| matches!(f, F::CallReturn { callee_name, .. } if callee_name.as_ref() == "wrapper"))
             .count(),
         1
     );
@@ -12772,7 +12772,7 @@ void ViaHolder(Shared<M> *p, Shared<M> &r, Layer<Deep> *l) {
         .find_map(|flow| match flow {
             trace_ir::FlowConstraint::CallReturn {
                 dst, callee_name, ..
-            } if callee_name == "GetM" => Some(*dst),
+            } if callee_name.as_ref() == "GetM" => Some(*dst),
             _ => None,
         })
         .expect("GetM()'s result is received");
@@ -14696,7 +14696,7 @@ fn smart_pointer_promotion_of_a_call_result_reads_the_returned_value() {
         flows_in(program, "promote_call_result").any(|flow| matches!(
             flow,
             trace_ir::FlowConstraint::CallReturn { dst, callee_name, .. }
-                if *dst == src && callee_name == "get_weak"
+                if *dst == src && callee_name.as_ref() == "get_weak"
         )),
         "the receiver value is get_weak()'s result"
     );
@@ -14735,7 +14735,7 @@ fn smart_pointer_promotion_of_a_dereferenced_call_reads_the_returned_pointer() {
         .filter_map(|flow| match flow {
             CallReturn {
                 dst, callee_name, ..
-            } if callee_name == "get_weak_ptr" => Some(*dst),
+            } if callee_name.as_ref() == "get_weak_ptr" => Some(*dst),
             _ => None,
         })
         .collect();
@@ -14874,7 +14874,7 @@ fn smart_pointer_flow_path_rooted_at_a_call_result() {
             flows_in(program, "ReadReturned").any(|flow| matches!(
                 flow,
                 trace_ir::FlowConstraint::CallReturn { dst, callee_name, .. }
-                    if dst == wrapper_value && callee_name == "GetSp"
+                    if dst == wrapper_value && callee_name.as_ref() == "GetSp"
             )),
             "each unwrap reads GetSp()'s result"
         );
@@ -15484,7 +15484,9 @@ void run(FactoryFn fn) {
 
     // Check that CallReturn constraints exist for make_target
     let has_call_return = program.flow.iter().any(|f| match f {
-        trace_ir::FlowConstraint::CallReturn { callee_name, .. } => callee_name == "make_target",
+        trace_ir::FlowConstraint::CallReturn { callee_name, .. } => {
+            callee_name.as_ref() == "make_target"
+        }
         _ => false,
     });
     assert!(

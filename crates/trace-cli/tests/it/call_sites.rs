@@ -250,7 +250,7 @@ fn conditional_arm_calls_keep_sites_and_return_destinations() {
                 .iter()
                 .filter(|(flow, _)| {
                     matches!(flow, trace_ir::FlowConstraint::CallReturn { dst, callee_name, .. }
-                    if Some(*dst) == arm.return_dst && callee_name == &arm.callee_name)
+                    if Some(*dst) == arm.return_dst && callee_name.as_ref() == arm.callee_name)
                 })
                 .flat_map(|(_, origins)| origins)
                 .collect();
@@ -558,7 +558,9 @@ fn conditional_compound_arms_keep_one_return_destination_per_call() {
                         callee_name,
                         caller: owner,
                         ..
-                    } if *owner == Some(calls[0].caller) && callee_name == name => Some(*dst),
+                    } if *owner == Some(calls[0].caller) && callee_name.as_ref() == name => {
+                        Some(*dst)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -706,7 +708,7 @@ fn conditional_and_standalone_comma_values_keep_operand_provenance() {
                     callee_name,
                     caller,
                     ..
-                } if *caller == Some(owner) && callee_name == name => Some(*dst),
+                } if *caller == Some(owner) && callee_name.as_ref() == name => Some(*dst),
                 _ => None,
             })
             .collect();

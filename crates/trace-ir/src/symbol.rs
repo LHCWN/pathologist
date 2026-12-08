@@ -2076,7 +2076,12 @@ impl SymbolTable {
             return false;
         }
         let canon = crate::canonicalize(path);
-        self.dep_roots.iter().any(|root| canon.starts_with(root))
+        self.canonical_path_is_dep(&canon)
+    }
+
+    /// Dependency classification for a path already canonicalized by discovery.
+    pub fn canonical_path_is_dep(&self, path: &Path) -> bool {
+        self.dep_roots.iter().any(|root| path.starts_with(root))
     }
 
     /// Whether an interned file lies under a dependency root. O(1).
@@ -2098,7 +2103,7 @@ impl SymbolTable {
         {
             self.inferred_test_files.insert(id);
         }
-        let is_dep = self.path_is_dep(&path);
+        let is_dep = self.canonical_path_is_dep(&path);
         self.files.push(FileInfo { id, path, is_dep });
         id
     }
@@ -2123,8 +2128,7 @@ impl SymbolTable {
     /// Register that `header` contributes entities lowered while indexing
     /// `tu` (directly or transitively).
     pub fn register_included_header(&mut self, tu: crate::FileId, header: crate::FileId) {
-        if tu != header {
-            self.headers_of.entry(tu).or_default().insert(header);
+        if tu != header && self.headers_of.entry(tu).or_default().insert(header) {
             self.includers_of.entry(header).or_default().insert(tu);
         }
     }
@@ -2843,8 +2847,8 @@ impl SymbolTable {
                         || !Self::reference_forms_alike(existing, func)
                         || !existing.parameter_specializations_compatible(func, types)
                         || existing.is_member_template != func.is_member_template
-                        || (is_allocator_name(&func.name)
-                            && existing.is_free_function_template != func.is_free_function_template)
+                        || (existing.is_free_function_template != func.is_free_function_template
+                            && is_allocator_name(&func.name))
                         || !existing.same_allocator_specialization(func)
                     {
                         return false;
@@ -4684,25 +4688,36 @@ impl SymbolTable {
     /// `::` (`::ns::swap` and `ns::swap` both match namespace `ns`); the
     /// empty namespace covers global functions, spelled `name` or `::name`.
     pub fn functions_in_namespace(&self, namespace: &str, name: &str) -> Vec<FnId> {
+        let matches_name = |written: &str| {
+            if namespace.is_empty() {
+                written == name
+            } else {
+                written
+                    .strip_prefix(namespace)
+                    .and_then(|tail| tail.strip_prefix("::"))
+                    == Some(name)
+            }
+        };
         self.base_by_name
             .get(name)
             .map(|bucket| {
-                let qualified = if namespace.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{namespace}::{name}")
-                };
-                let qualified_leading = format!("::{qualified}");
                 bucket
                     .iter()
                     .copied()
                     .filter(|id| {
-                        self.function_by_id(*id)
-                            .is_some_and(|f| f.name == qualified || f.name == qualified_leading)
+                        self.function_by_id(*id).is_some_and(|f| {
+                            matches_name(&f.name)
+                                || f.name.strip_prefix("::").is_some_and(matches_name)
+                        })
                     })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether any indexed function has this last qualified-name segment.
+    pub fn has_function_base_name(&self, name: &str) -> bool {
+        self.base_by_name.contains_key(name)
     }
 
     /// `id`'s index in `functions`, when the entry there is still `id`'s.

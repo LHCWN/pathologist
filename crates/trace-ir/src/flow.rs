@@ -65,20 +65,27 @@ pub enum ContainerOwner {
     /// The elements carried by containers stored in another container's
     /// element cell. `instance` is the inner container specialization, so
     /// nested containers of distinct types keep distinct cells.
-    Nested {
-        parent: Arc<ContainerOwner>,
-        instance: Arc<str>,
-    },
+    Nested(Arc<NestedContainerOwner>),
 }
 
-/// The variable that owns a container cell, if the owner is rooted in one.
-/// A field-owned cell has no variable; a nested cell follows its parent so
-/// TU-local header storage replays the initializer with the root variable.
-fn container_owner_var(owner: &ContainerOwner) -> Option<VarId> {
-    match owner {
-        ContainerOwner::Variable(var) => Some(*var),
-        ContainerOwner::Field { .. } => None,
-        ContainerOwner::Nested { parent, .. } => container_owner_var(parent),
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct NestedContainerOwner {
+    pub parent: ContainerOwner,
+    pub instance: Arc<str>,
+}
+
+impl ContainerOwner {
+    pub fn nested(parent: Self, instance: Arc<str>) -> Self {
+        Self::Nested(Arc::new(NestedContainerOwner { parent, instance }))
+    }
+
+    /// The root variable of a variable-owned cell, even through nested cells.
+    pub fn root_var(&self) -> Option<VarId> {
+        match self {
+            Self::Variable(var) => Some(*var),
+            Self::Field { .. } => None,
+            Self::Nested(nested) => nested.parent.root_var(),
+        }
     }
 }
 
@@ -135,7 +142,7 @@ pub enum FlowConstraint {
     /// file-scope initializer). See `docs/IR.md`, "Return-value flow".
     CallReturn {
         dst: VarId,
-        callee_name: String,
+        callee_name: Arc<str>,
         caller: Option<FnId>,
         binding: Option<Box<CallReturnBinding>>,
     },
@@ -191,9 +198,7 @@ impl FlowConstraint {
             | FlowConstraint::AddrOfVar { dst, src }
             | FlowConstraint::UnwrapPointer { dst, src } => (dst, Some(src)),
             FlowConstraint::GepField { dst, base, .. } => (dst, Some(base)),
-            FlowConstraint::ContainerElement { dst, ref owner, .. } => {
-                (dst, container_owner_var(owner))
-            }
+            FlowConstraint::ContainerElement { dst, ref owner, .. } => (dst, owner.root_var()),
             FlowConstraint::CallReturnIndirect { dst, callee_var } => (dst, Some(callee_var)),
             FlowConstraint::BindCallable { dst, target, .. } => (
                 dst,

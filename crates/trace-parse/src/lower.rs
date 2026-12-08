@@ -1888,7 +1888,10 @@ fn build_program_inner(
                 pre,
                 language,
             );
-            if units.iter().any(|unit| program.is_dep_path(&unit.path)) {
+            if units
+                .iter()
+                .any(|unit| program.symbols.canonical_path_is_dep(&unit.path))
+            {
                 keys.push(preamble_key(&units));
             }
         });
@@ -4702,7 +4705,11 @@ fn lower_prepared_source(
     );
     if let Some(ir) = header_ir {
         let selected = ir.select(graph, &pre, &headers, language);
-        if !types_only && selected.iter().any(|unit| program.is_dep_path(&unit.path)) {
+        if !types_only
+            && selected
+                .iter()
+                .any(|unit| program.symbols.canonical_path_is_dep(&unit.path))
+        {
             *program = ir.preamble(program, &selected);
         } else {
             file_id = Some(program.symbols.add_file_interned(&self_canon));
@@ -10940,31 +10947,38 @@ fn call_result_among(
     } else {
         (candidates, Vec::new())
     };
-    let references = move_argument_references(program, ctx, source, value);
-    let candidates = rank_with_uncertain_specializations(candidates, &uncertain, |candidates| {
-        select_call_overloads(
-            OverloadChoice::Result,
-            program,
-            candidates,
-            args,
-            null_constants,
-            &class_argument_categories(program, ctx, source, arg_nodes, args),
-            &references,
-            receiver_is_const,
-            receiver_is_rvalue,
-            spells_template_args,
-            (receiver_is_const.is_none() || receiver_is_rvalue.is_none())
-                && call_has_forwarded_receiver(program, ctx, source, value),
-        )
-    });
+    let candidates = if candidates.len() <= 1 {
+        candidates
+    } else {
+        let references = move_argument_references(program, ctx, source, arg_nodes);
+        let class_arguments = class_argument_categories(program, ctx, source, arg_nodes, args);
+        let forwarded_receiver = (receiver_is_const.is_none() || receiver_is_rvalue.is_none())
+            && call_has_forwarded_receiver(program, ctx, source, value);
+        rank_with_uncertain_specializations(candidates, &uncertain, |candidates| {
+            select_call_overloads(
+                OverloadChoice::Result,
+                program,
+                candidates,
+                args,
+                null_constants,
+                &class_arguments,
+                &references,
+                receiver_is_const,
+                receiver_is_rvalue,
+                spells_template_args,
+                forwarded_receiver,
+            )
+        })
+    };
     agreed(candidates.iter().map(|&f| {
         let function = program.symbols.function(f);
         let arity = method_explicit_arity(program, f)?;
-        let defaults = program
-            .symbols
-            .function(allocator_default_source(program, ctx, f));
-        if !arity_takes(function, arity, args.len()) && !arity_takes(defaults, arity, args.len()) {
-            return None;
+        if !arity_takes(function, arity, args.len()) {
+            let defaults = allocator_default_source(program, ctx, f);
+            if defaults == f || !arity_takes(program.symbols.function(defaults), arity, args.len())
+            {
+                return None;
+            }
         }
         let desc = program.types.get(function.return_type).desc.as_ref();
         if !matches!(desc, TypeDesc::Unknown) {
@@ -11135,6 +11149,10 @@ fn select_call_overloads(
     spells_template_args: bool,
     forwarded_receiver: bool,
 ) -> Vec<FnId> {
+    // Each ranking step keeps the candidate set if it cannot narrow it.
+    if candidates.len() <= 1 {
+        return candidates;
+    }
     let candidates = filter_targets_by_argc(program, candidates, args.len(), args, args.is_empty());
     if (forwarded_receiver || !argument_references.is_empty())
         && receiver_alternatives(program, &candidates, receiver_is_const, receiver_is_rvalue)
@@ -13849,6 +13867,10 @@ fn selected_call_result_overloads(
     else {
         return None;
     };
+    let candidates = match candidates {
+        Overloads::Declared(found) if found.len() <= 1 => return Some(found),
+        candidates => candidates,
+    };
     let nodes = call_arg_nodes(call);
     let args: Vec<_> = nodes
         .iter()
@@ -13863,6 +13885,9 @@ fn selected_call_result_overloads(
             cpp_callee_candidates(program, ctx, source, func, &name, &args)
         }
     };
+    if candidates.len() <= 1 {
+        return Some(candidates);
+    }
     let spells_template_args = call
         .cached_field("function")
         .is_some_and(callee_spells_template_args);
@@ -13873,7 +13898,7 @@ fn selected_call_result_overloads(
         &args,
         &null_constant_args(source, &nodes),
         &class_argument_categories(program, ctx, source, &nodes, &args),
-        &move_argument_references(program, ctx, source, call),
+        &move_argument_references(program, ctx, source, &nodes),
         receiver_is_const,
         receiver_is_rvalue,
         spells_template_args,
@@ -18776,6 +18801,9 @@ fn lower_class_assignment(
     node: Node,
     caller: FnId,
 ) {
+    if !program.symbols.has_scoped_function_leaf("operator=") {
+        return;
+    }
     let (Some(left), Some(right), Some(operator)) = (
         node.cached_field("left"),
         node.cached_field("right"),
@@ -21500,7 +21528,10 @@ fn cpp_callee_candidates(
         resolve_cpp_name_candidates(program, ctx, name, &[])
     } else if is_bare_callee_node(func, name) {
         let mut augmented = None;
-        if !arg_desc.is_empty() && !ctx.adl_template_types.is_empty() {
+        if !arg_desc.is_empty()
+            && !ctx.adl_template_types.is_empty()
+            && program.symbols.has_function_base_name(name)
+        {
             if let Some(call) = written
                 .parent()
                 .filter(|node| node.cached_kind() == "call_expression")
@@ -21765,12 +21796,12 @@ fn inherited_static_members(
 /// Pointer/array/element layers are peeled. May-analysis:
 /// whenever an argument's struct type is visible in multiple namespaces, all
 /// of them are candidates.
-fn adl_namespaces(program: &Program, arg_desc: &[TypeDesc]) -> Vec<String> {
+fn adl_namespaces<'a>(program: &'a Program, arg_desc: &'a [TypeDesc]) -> Vec<&'a str> {
     fn collect<'a>(
         program: &'a Program,
         name: &'a str,
         seen: &mut HashSet<&'a str>,
-        out: &mut Vec<String>,
+        out: &mut Vec<&'a str>,
     ) {
         let name = name.trim_start_matches("::");
         if !seen.insert(name) {
@@ -21778,13 +21809,13 @@ fn adl_namespaces(program: &Program, arg_desc: &[TypeDesc]) -> Vec<String> {
         }
         let primary = receiver_lookup_name(name);
         let head = type_name_before_template(name);
-        if !head.contains("::") && !out.iter().any(String::is_empty) {
-            out.push(String::new());
+        if !head.contains("::") && !out.contains(&"") {
+            out.push("");
         }
         for (end, _) in head.match_indices("::") {
             let namespace = &head[..end];
-            if !out.iter().any(|n| n == namespace) {
-                out.push(namespace.to_owned());
+            if !out.contains(&namespace) {
+                out.push(namespace);
             }
         }
         // Template type arguments associate class hierarchies and enum
@@ -21899,11 +21930,13 @@ fn resolve_cpp_name_candidates(
             .resolve_function_candidates(candidate, Some(ctx.current_file));
         (!found.is_empty()).then_some(found)
     };
-    out.extend(
-        find_in_enclosing_scopes(program, ctx, base, &mut |candidate, _| lookup(candidate))
-            .or_else(|| lookup(base))
-            .unwrap_or_default(),
-    );
+    let has_scoped_name = program.symbols.has_scoped_function_leaf(base);
+    let scoped = has_scoped_name
+        .then(|| {
+            find_in_enclosing_scopes(program, ctx, base, &mut |candidate, _| lookup(candidate))
+        })
+        .flatten();
+    out.extend(scoped.or_else(|| lookup(base)).unwrap_or_default());
     // Phase 3: using namespace directives (always add, never hide — they
     // make the named namespace's declarations visible in the directive's
     // scope, alongside any enclosing-namespace candidates).
@@ -21915,7 +21948,9 @@ fn resolve_cpp_name_candidates(
         }
     }
     // Phase 4: ADL namespaces add candidates without replacing.
-    add_adl_candidates(program, ctx.current_file, base, arg_desc, &mut out);
+    if has_scoped_name {
+        add_adl_candidates(program, ctx.current_file, base, arg_desc, &mut out);
+    }
     // Phase 5: `using X::f;` namespace- and file-scope imports: the exact qualified
     // entry may not fall under any of the ordinary/ADL namespaces above (e.g. nested
     // `X::Y::f`).
@@ -21947,13 +21982,16 @@ fn add_adl_candidates(
     args: &[TypeDesc],
     out: &mut Vec<FnId>,
 ) {
+    if !program.symbols.has_function_base_name(base) {
+        return;
+    }
     for ns in adl_namespaces(program, args) {
         let candidates = if ns.is_empty() {
             program
                 .symbols
                 .resolve_function_candidates(base, Some(file))
         } else {
-            program.symbols.functions_in_namespace(&ns, base)
+            program.symbols.functions_in_namespace(ns, base)
         };
         for id in candidates {
             if !out.contains(&id) {
@@ -28529,10 +28567,10 @@ fn move_argument_references(
     program: &Program,
     ctx: &LowerContext,
     source: &str,
-    call: Node,
+    args: &[Node],
 ) -> Vec<(usize, trace_ir::ReferenceParameter)> {
-    call_arg_nodes(call)
-        .into_iter()
+    args.iter()
+        .copied()
         .enumerate()
         .filter_map(|(index, arg)| {
             Some((
@@ -28606,6 +28644,12 @@ fn std_move_forward<'t>(
     }
     let written = call.cached_field("function")?;
     let func = peel_expression(written);
+    if !matches!(
+        func.cached_kind(),
+        "identifier" | "qualified_identifier" | "template_function"
+    ) {
+        return None;
+    }
     let mut leaf = func;
     while leaf.cached_kind() == "qualified_identifier" {
         leaf = leaf.cached_field("name")?;
@@ -28748,7 +28792,7 @@ fn emit_call_return(
     };
     program.flow.push(FlowConstraint::CallReturn {
         dst,
-        callee_name,
+        callee_name: callee_name.into(),
         caller: ctx.current_fn,
         binding: binding.map(Box::new),
     });
@@ -29729,7 +29773,7 @@ fn initializer_allocation_binding(
     let (candidates, uncertain) =
         allocator_template_candidates(program, ctx, source, func, candidates);
     let null_constants = null_constant_args(source, &nodes);
-    let references = move_argument_references(program, ctx, source, call);
+    let references = move_argument_references(program, ctx, source, &nodes);
     let selected = rank_with_uncertain_specializations(candidates, &uncertain, |candidates| {
         rank_free_call_overloads(
             program,
@@ -31994,7 +32038,7 @@ fn address_flow_inner(
                     &args,
                     &null_constant_args(source, &nodes),
                     &class_argument_categories(program, ctx, source, &nodes, &args),
-                    &move_argument_references(program, ctx, source, node),
+                    &move_argument_references(program, ctx, source, &nodes),
                     receiver_is_const,
                     receiver_is_rvalue,
                     node.cached_field("function")
@@ -33940,15 +33984,6 @@ fn call_receiver_return_cv(
             ..Default::default()
         });
     }
-    let func = call.cached_field("function")?;
-    let nodes = call_arg_nodes(call);
-    let args: Vec<_> = nodes
-        .iter()
-        .map(|&arg| known_arg_type(program, ctx, source, arg))
-        .collect();
-    let null_constants = null_constant_args(source, &nodes);
-    let spells_template_args = callee_spells_template_args(func);
-
     let (candidates, receiver_is_const, receiver_is_rvalue) =
         match call_result_shape(program, ctx, source, call)? {
             CallResult::Qualified(_, cv) => return Some(cv),
@@ -33976,19 +34011,34 @@ fn call_receiver_return_cv(
                 receiver_is_const,
                 receiver_is_rvalue,
                 ..
-            } => {
-                let found = match candidates {
-                    Overloads::Declared(found) => {
-                        refine_nominal_class_overloads(program, ctx, source, call, &args, found)
-                    }
-                    Overloads::ByName(name) => {
-                        cpp_callee_candidates(program, ctx, source, func, &name, &args)
-                    }
-                };
-                (found, receiver_is_const, receiver_is_rvalue)
-            }
+            } => (candidates, receiver_is_const, receiver_is_rvalue),
         };
-    let references = move_argument_references(program, ctx, source, call);
+    let candidates = match candidates {
+        Overloads::Declared(found) if found.len() <= 1 => {
+            return found
+                .first()
+                .map(|&id| program.symbols.function(id).return_cv);
+        }
+        candidates => candidates,
+    };
+    let func = call.cached_field("function")?;
+    let nodes = call_arg_nodes(call);
+    let args: Vec<_> = nodes
+        .iter()
+        .map(|&arg| known_arg_type(program, ctx, source, arg))
+        .collect();
+    let candidates = match candidates {
+        Overloads::Declared(found) => {
+            refine_nominal_class_overloads(program, ctx, source, call, &args, found)
+        }
+        Overloads::ByName(name) => cpp_callee_candidates(program, ctx, source, func, &name, &args),
+    };
+    if candidates.len() <= 1 {
+        return candidates
+            .first()
+            .map(|&id| program.symbols.function(id).return_cv);
+    }
+    let references = move_argument_references(program, ctx, source, &nodes);
     let forwarded_receiver = references.is_empty()
         && (receiver_is_const.is_none() || receiver_is_rvalue.is_none())
         && call_has_forwarded_receiver(program, ctx, source, call);
@@ -33997,12 +34047,12 @@ fn call_receiver_return_cv(
         program,
         candidates,
         &args,
-        &null_constants,
+        &null_constant_args(source, &nodes),
         &class_argument_categories(program, ctx, source, &nodes, &args),
         &references,
         receiver_is_const,
         receiver_is_rvalue,
-        spells_template_args,
+        callee_spells_template_args(func),
         forwarded_receiver,
     );
     if (forwarded_receiver || !references.is_empty())
