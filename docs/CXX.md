@@ -284,7 +284,11 @@ C++-aware only where it must be — everything else reuses the C machinery.
   (`may_name_same_type`: a qualified name beside its unqualified suffix,
   `ns::Obj` and `Obj` though not `ns1::Config` and `ns2::Config`, a type read
   as `int` beside a named one, function pointers whose parameter lists agree
-  where both are known); a later exact definition therefore keeps its
+  where both are known), and only when their template identity agrees
+  (`same_template_signature`, the redeclaration check: a free function
+  template never joins an ordinary overload of the same list, and an
+  allocator specialization only joins its own written arguments), so a
+  later exact definition keeps its
   declaration, and `f(int)` beside `f(double)` stays two. A
   function's address taken by name (`void (*p)(double) = cb;`, `f(cb)`, a
   function table, `return cb;`) resolves to the first entry; after the merge
@@ -693,6 +697,16 @@ C++-aware only where it must be — everything else reuses the C machinery.
   (`T first, second`, `T &ref, value`); parentheses around a known class member's
   name (`T (value)`) do not turn it into a method. Qualified base names and
   unions imported through nested cached headers use the same construction rule.
+  Volatile class members, including arrays and fields declared through type
+  aliases, can delete a defaulted move constructor and leave a user-provided
+  copy constructor as the selected overload. A class subobject's user-declared
+  copy assignment suppresses its implicit move constructor, so it needs a
+  viable copy constructor to be initialized by the enclosing defaulted move.
+  A defaulted move assignment may also be implicitly deleted. When subobject
+  assignment viability is uncertain, assignment lowering retains a viable
+  user-provided copy overload as a possible fallback.
+  Layouts with dependent fields and anonymous union members can require
+  this fallback.
   A member that is an array of a class, nested arrays
   included, constructs its elements: an empty list (`m_arr{}`) records the
   element's default constructor, and a non-empty list initializes the
@@ -838,10 +852,66 @@ C++-aware only where it must be — everything else reuses the C machinery.
 - **Call-result receivers**: `S::GetInstance().Open()` and pointer-returning
   chains reuse declared return-type inference. Ambiguous return types stay
   unknown; receiver probes do not mutate the index.
-- **Move/forward receivers**: qualified `std::move` and `std::forward` reuse
-  their argument's static receiver type for general member calls, including
-  `std::move(d).M()`. Only the move/forward's own argument is inspected,
-  preserving any cast beneath it; unsupported cast targets remain unknown.
+  A cast to a class value, reference, or pointer supplies its written class
+  and value category for member lookup.
+- **Move/forward receivers.** Lowering recognizes one-argument calls to
+  `std::move` and `std::forward` through qualification, namespace aliases,
+  using-declarations, and using-directives. Qualified names and imports resolve
+  each namespace alias in the path. Competing declarations that can take the
+  operand keep ordinary overload resolution. ADL includes the global
+  namespace for global types and the associated namespaces of class and enum
+  template type arguments. Built-in dereference and address-of expressions
+  preserve the specialization used for lookup. The lookup can rule out
+  incompatible raw class pointers and reference bindings. Explicit template arguments
+  restrict competitors to function templates. Parenthesized names use
+  ordinary lookup without ADL.
+  The receiver uses the explicit template argument's referent when it can
+  be resolved, as in `std::forward<Base>(derived).M()`. Otherwise it uses
+  the operand's static type, including any cast inside the operand.
+  Forwarding through an lvalue reference, including an alias or a resolved
+  `decltype`, yields an lvalue. A local `auto&&` collapses according to its
+  initializer's category, so `decltype(r)` names an lvalue reference when
+  `r` was initialized from an lvalue. Built-in array subscripts inherit the
+  array operand's category. Pointer subscripts, including subscripts of
+  adjusted array parameters, yield lvalues. Built-in address-of expressions
+  yield prvalues.
+  A resolved `decltype` supplies the referent
+  type and qualification, including applicable explicit qualifiers.
+  Unparenthesized member access uses the member's declared type, including
+  its reference category and qualifiers, for both instance and static members.
+  Static-member lookup uses the receiver's explicit class specialization when
+  known, including through a class or pointer alias declared before that
+  specialization, the expression initializing an `auto` object, and the
+  written type of a call's argument or an overload's parameter. It completes
+  omitted class template arguments from their declared type or integral
+  defaults. Shared header indexing preserves the receiver's
+  specialization across translation units. This information stays separate
+  from the storage type used to match function declarations with their
+  definitions: the nominal specializations of explicit parameters keep
+  distinct overloads apart when their storage types agree.
+  An explicit pointer declarator on a `decltype` type supplies its own
+  forwarding category, including when recovering a pointer-to-reference spelling.
+  A member's written `&&` leaves the category unresolved when its dependent
+  type can still collapse to an lvalue reference.
+  `std::move` and forwarding through a known
+  value or rvalue reference type yield rvalues. Dependent and unresolved
+  forward types retain both possible categories, including `decltype` of
+  an uninstantiated forwarding-reference parameter. A reference to a
+  dependent class specialization, such as `B<T>&&`, keeps its declared
+  class and rvalue category. Copy initialization
+  retains possible constructor edges through comma and conditional glvalues
+  with an unresolved forwarding category, including array and member
+  projections. Known receiver categories
+  narrow ref-qualified members for call edges and return flow. Known
+  arguments can rank edges when another argument is unknown, while static
+  result inference still requires agreement among the viable overloads. Unknown
+  forwarding receiver categories and constness keep the winners of each
+  viable receiver, including calls that pass ordinary arguments. These facts
+  follow a comma expression's right operand, either arm of a conditional,
+  and data member access through the forwarded object.
+  The same lookup supports functor expressions
+  such as `std::move(f)()`, `(f)()`, and `static_cast<F&&>(f)()`.
+  See [moved-from values](FAQ.md#known-imprecision) for ownership semantics.
 - **Templates**: lowered once per primary name. Class-template members
   returning a bare type parameter (`T Get()`, `T *Get()`) preserve its
   parameter position and pointer depth as type metadata across header merges.

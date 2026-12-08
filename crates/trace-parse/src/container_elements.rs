@@ -884,7 +884,7 @@ fn key_argument_desc(program: &Program, ctx: &LowerContext, source: &str, node: 
         .unwrap_or_else(|| arithmetic_operand_desc(program, ctx, source, node, true));
     if matches!(desc, TypeDesc::Unknown)
         && (node.cached_kind() == "lambda_expression"
-            || fn_designator(source, node)
+            || fn_designator(program, ctx, source, node)
                 .is_some_and(|name| resolve_fn_ref(program, ctx, source, name).is_some()))
     {
         return TypeDesc::Ptr(Box::new(TypeDesc::Unknown));
@@ -1021,7 +1021,7 @@ fn inner_container_viable(
                     .unwrap_or_else(|| known_arg_type(program, ctx, source, node));
                 let known_callable = matches!(desc, TypeDesc::Unknown)
                     && (node.cached_kind() == "lambda_expression"
-                        || fn_designator(source, node).is_some_and(|designator| {
+                        || fn_designator(program, ctx, source, node).is_some_and(|designator| {
                             resolve_fn_ref(program, ctx, source, designator).is_some()
                         }));
                 !known_callable && inner_value_may_convert(program, ctx, &desc, name)
@@ -1119,7 +1119,7 @@ fn pair_clause_entry<'t>(
                 .unwrap_or_else(|| known_arg_type(program, ctx, source, node));
             is_null_constant(source, node)
                 || node.cached_kind() == "lambda_expression"
-                || fn_designator(source, node)
+                || fn_designator(program, ctx, source, node)
                     .is_some_and(|name| resolve_fn_ref(program, ctx, source, name).is_some())
                 || pair_member_matches_element(program, ctx, &ty, element)
         };
@@ -1455,7 +1455,7 @@ fn list_element_conversions(
             let value = peel_expression(value);
             if is_null_constant(source, value)
                 || value.cached_kind() == "lambda_expression"
-                || fn_designator(source, value)
+                || fn_designator(program, ctx, source, value)
                     .is_some_and(|name| resolve_fn_ref(program, ctx, source, name).is_some())
             {
                 return true;
@@ -2010,12 +2010,36 @@ pub(super) fn record_template_defaults(
         .filter(|param| param.cached_kind() != "comment")
         .enumerate()
     {
-        let Some(node) = param.cached_field("default_type") else {
-            continue;
-        };
-        if let Some(default) =
+        let default = if let Some(node) = param.cached_field("default_type") {
             template_type_default(program, ctx, source, node, &names[..position], 0)
-        {
+        } else {
+            (|| {
+                let value = param.cached_field("default_value")?;
+                let ty = node_text(source, &param.cached_field("type")?);
+                if !matches!(
+                    primitive_scalar_desc(ty),
+                    Some(TypeDesc::Int | TypeDesc::Short | TypeDesc::Long | TypeDesc::LongLong)
+                ) || param.cached_field("declarator")?.cached_kind() != "identifier"
+                {
+                    return None;
+                }
+                let spelling = node_text(source, &value);
+                let earlier = &names[..position];
+                if let Some(slot) = earlier.iter().position(|name| *name == Some(spelling)) {
+                    return Some(ContainerTemplateDefault::Parameter(slot));
+                }
+                if earlier
+                    .iter()
+                    .flatten()
+                    .any(|name| spelling_mentions(spelling, Spelling::Source, name))
+                {
+                    return None;
+                }
+                integer_constant_expression(program, ctx, source, value, 0)
+                    .map(ContainerTemplateDefault::Integer)
+            })()
+        };
+        if let Some(default) = default {
             program
                 .types
                 .note_container_template_default(class, position, default);
@@ -2118,7 +2142,7 @@ fn class_template_defaults<'a>(
     None
 }
 
-fn complete_template_arguments(
+pub(super) fn complete_template_arguments(
     program: &Program,
     ctx: &LowerContext,
     class: &str,
@@ -2292,7 +2316,7 @@ pub(super) fn known_specialization(
     instantiated_owner(program, ctx, &format!("{class}<{}>", args.join(",")), class)
 }
 
-fn template_argument_spellings(
+pub(super) fn template_argument_spellings(
     program: &Program,
     ctx: &LowerContext,
     source: &str,
@@ -2386,7 +2410,7 @@ fn type_spelling_at(
 
 /// Split at the last `target` outside template arguments, parenthesized
 /// declarators, and array bounds.
-fn split_top_level(spelling: &str, target: char) -> Option<(&str, &str)> {
+pub(super) fn split_top_level(spelling: &str, target: char) -> Option<(&str, &str)> {
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -2696,6 +2720,29 @@ impl TypeQualifiers {
     }
 }
 
+/// Undo the cv qualification a reference formal adds to its type
+/// parameter. For pointer referents, only the outer pointer can be qualified.
+pub(super) fn remove_added_cv(spelling: &str, constant: bool, volatile: bool) -> Option<String> {
+    if !constant && !volatile {
+        return Some(spelling.to_owned());
+    }
+    let (pointer, outer) = spelling
+        .rsplit_once('*')
+        .map_or((None, spelling), |(ptr, outer)| (Some(ptr), outer));
+    let mut qualifiers = TypeQualifiers::default();
+    let rest = qualifiers.take_prefix(outer);
+    if (constant && !qualifiers.constant) || (volatile && !qualifiers.volatile) {
+        return None;
+    }
+    qualifiers.constant &= !constant;
+    qualifiers.volatile &= !volatile;
+    let prefix = pointer.map_or_else(String::new, |ptr| format!("{ptr}*"));
+    Some(normalize_spacing(&format!(
+        "{prefix}{} {rest}",
+        qualifiers.spelling()
+    )))
+}
+
 /// Canonicalize the ordinary integral specifier order without conflating
 /// signed and unsigned types, or either spelling of signedness with char.
 fn builtin_type_spelling(raw: &str, qualifiers: &mut TypeQualifiers) -> Option<String> {
@@ -2881,13 +2928,8 @@ impl Elements {
                 {
                     return None;
                 }
-                if is_std_move(source, recv) {
-                    return Self::for_receiver(
-                        program,
-                        ctx,
-                        source,
-                        *call_arg_nodes(recv).first()?,
-                    );
+                if let Some(transform) = std_move_forward(program, ctx, source, recv) {
+                    return Self::for_receiver(program, ctx, source, transform.operand);
                 }
                 // A modeled accessor (`at`, `front`, `back`) returns an element
                 // of its receiver, so descend into that receiver's nested cell.

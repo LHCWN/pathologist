@@ -415,6 +415,7 @@ pub struct InitializerAlias {
     pub qualification: CvQualification,
     pub callable_reference: bool,
     pub type_spelling: Option<Arc<str>>,
+    pub class_specialization: Option<Arc<str>>,
 }
 
 /// A namespace or file-scope using declaration visible to a member initializer.
@@ -438,10 +439,141 @@ pub struct InitializerOrigin {
 
 /// The binding operator and known top-level qualification of a referent.
 /// Unknown qualification (for example through an opaque alias) proves nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConstructorReference {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceParameter {
     pub rvalue: bool,
     pub is_const: Option<bool>,
+    /// Const qualification of the pointee when the referent is a raw pointer.
+    pub pointee_const: Option<bool>,
+}
+
+impl ReferenceParameter {
+    pub fn compatible_with(self, other: Self) -> bool {
+        self.rvalue == other.rvalue
+            && self
+                .is_const
+                .zip(other.is_const)
+                .is_none_or(|(a, b)| a == b)
+            && self
+                .pointee_const
+                .zip(other.pointee_const)
+                .is_none_or(|(a, b)| a == b)
+    }
+
+    /// Compare one explicit slot using written forms first. A pointer
+    /// reference can retain value storage, so its own flag cannot prove
+    /// a by-value binding. An absent flag supplies no binding evidence.
+    pub fn bindings_compatible(
+        a: (Option<Self>, Option<bool>),
+        b: (Option<Self>, Option<bool>),
+    ) -> bool {
+        match (a.0, b.0) {
+            (Some(x), Some(y)) => x.compatible_with(y),
+            (Some(_), None) => b.1 != Some(false),
+            (None, Some(_)) => a.1 != Some(false),
+            (None, None) => true,
+        }
+    }
+}
+
+const SIGNATURE_REFERENCES: &str = " [refs=";
+
+/// Record written bindings separately from the signature's storage types.
+/// A by-value marker disambiguates pointers from references with the same
+/// IR storage type. The suffix is absent when no such facts are available.
+pub fn append_signature_references(
+    signature: &mut String,
+    bindings: impl Iterator<Item = (Option<ReferenceParameter>, bool)> + Clone,
+) {
+    if !bindings
+        .clone()
+        .any(|(reference, value)| reference.is_some() || value)
+    {
+        return;
+    }
+    signature.push_str(SIGNATURE_REFERENCES);
+    for (index, (reference, value)) in bindings.enumerate() {
+        if index > 0 {
+            signature.push(',');
+        }
+        if let Some(reference) = reference {
+            match reference.is_const {
+                Some(true) => signature.push_str("const"),
+                Some(false) => {}
+                None => signature.push('?'),
+            }
+            signature.push_str(if reference.rvalue { "&&" } else { "&" });
+            match reference.pointee_const {
+                Some(true) => signature.push_str(":c"),
+                Some(false) => signature.push_str(":m"),
+                None => {}
+            }
+        } else if value {
+            signature.push_str("value");
+        } else {
+            signature.push('-');
+        }
+    }
+    signature.push(']');
+}
+
+/// Read the storage-type signature and the optional written binding facts.
+pub fn split_signature_references(signature: &str) -> (&str, &str) {
+    signature
+        .strip_suffix(']')
+        .and_then(|s| s.rsplit_once(SIGNATURE_REFERENCES))
+        .unwrap_or((signature, ""))
+}
+
+/// Separate the written parameter signature and its optional template identity.
+pub fn split_signature_template_identity(storage: &str) -> (&str, Option<&str>) {
+    if let Some((bare, _)) = storage.rsplit_once(" <specialized") {
+        return (bare, Some(&storage[bare.len() + 1..]));
+    }
+    for marker in [" <template>", " <ordinary>"] {
+        if let Some(bare) = storage.strip_suffix(marker) {
+            return (bare, Some(marker.trim_start()));
+        }
+    }
+    (storage, None)
+}
+
+/// Missing facts, including all reference information in older databases,
+/// leave an overload compatible for name or storage-signature fallback.
+/// Compare only shared slots here. Exact storage matching checks arity as
+/// part of the signature; name fallback can consider differently shaped
+/// declarations when the two databases disagree about their storage types.
+pub fn signature_references_compatible(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let reference = |spelling: &str| {
+        let (spelling, pointee_const) = match spelling.rsplit_once(':') {
+            Some((binding, "c")) => (binding, Some(true)),
+            Some((binding, "m")) => (binding, Some(false)),
+            _ => (spelling, None),
+        };
+        let rvalue = spelling.ends_with("&&");
+        let qualifier = spelling.strip_suffix(if rvalue { "&&" } else { "&" })?;
+        let is_const = match qualifier {
+            "const" => Some(true),
+            "" => Some(false),
+            _ => None,
+        };
+        Some(ReferenceParameter {
+            rvalue,
+            is_const,
+            pointee_const,
+        })
+    };
+    a.split(',')
+        .zip(b.split(','))
+        .all(|(a, b)| match (reference(a), reference(b)) {
+            (Some(a), Some(b)) => a.compatible_with(b),
+            (Some(_), None) => b != "value",
+            (None, Some(_)) => a != "value",
+            (None, None) => true,
+        })
 }
 
 /// Known explicit parameter types of an own constructor that may hide an
@@ -453,7 +585,7 @@ pub struct ConstructorSignature {
     /// Source-level parameter types retain cv and reference categories that
     /// the value-flow descriptors erase. Missing syntax cannot prove hiding.
     pub parameter_syntax: Vec<Option<Arc<str>>>,
-    pub reference_forms: Vec<Option<ConstructorReference>>,
+    pub reference_forms: Vec<Option<ReferenceParameter>>,
     pub declaration: Option<(Arc<std::path::PathBuf>, u32, u32)>,
     pub variadic: bool,
     pub default_args: u32,
@@ -585,21 +717,23 @@ impl std::fmt::Debug for ByAddress {
     }
 }
 
-/// Const qualification of a declared entity, alias, or return type: whether
-/// the top-level object/referent is `const`, and for a pointer or smart-pointer
-/// wrapper whether its immediate pointee is `const`.
+/// Qualification of a declared entity, alias, or return type. Tracks const
+/// and volatile on the object or referent, and const on the immediate pointee.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CvQualification {
     pub object_const: bool,
+    pub object_volatile: bool,
     pub pointee_const: Option<bool>,
 }
 
-/// Qualification of a non-static data member on its declaring class.
+/// Qualification of a data member on its declaring class.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FieldQualification {
     pub cv: CvQualification,
     pub is_mutable: bool,
     pub is_reference: bool,
+    /// The declared category of a reference, if known after collapsing.
+    pub reference_category: Option<bool>,
 }
 
 type ContainerMembers = BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>;
@@ -609,6 +743,7 @@ type ContainerMembers = BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>;
 #[derive(Debug, Clone)]
 pub enum ContainerTemplateDefault {
     Type(String),
+    Integer(i128),
     Parameter(usize),
     Template {
         head: String,
@@ -620,6 +755,7 @@ impl ContainerTemplateDefault {
     pub fn bind(&self, written: &[String]) -> Option<String> {
         match self {
             Self::Type(spelling) => Some(spelling.clone()),
+            Self::Integer(value) => Some(value.to_string()),
             Self::Parameter(position) => written.get(*position).cloned(),
             Self::Template { head, arguments } => {
                 let args = arguments
@@ -651,6 +787,9 @@ pub struct TypeTable {
     /// specifier carried a body: a forward declaration says a name is a
     /// class, a definition says what its members are.
     defined_structs: FxHashSet<std::sync::Arc<str>>,
+    /// Exact spellings of explicitly specialized C++ class owners.
+    explicit_class_specializations: FxHashSet<Arc<str>>,
+    incomplete_assignment_layouts: FxHashSet<Arc<str>>,
     /// Class names lowering guessed for a type it could not resolve
     /// ([`note_guessed_class`](Self::note_guessed_class)): while no unit
     /// declares such a name, a descriptor of it registers no tag.
@@ -681,6 +820,7 @@ pub struct TypeTable {
     aliases: IndexMap<String, Arc<TypeDesc>, FxBuildHasher>,
     /// C++ alias syntax distinguishes types that have the same flow shape.
     alias_type_spellings: FxHashMap<String, Arc<str>>,
+    alias_class_specializations: FxHashMap<String, Arc<str>>,
     /// Type arguments lowered where a specialization is declared. The key
     /// includes the canonical argument spelling and survives a header merge.
     template_element_types: FxHashMap<String, (Arc<TypeDesc>, CvQualification)>,
@@ -707,6 +847,7 @@ pub struct TypeTable {
     reference_fields: FxHashMap<String, FxHashSet<String>>,
     /// Const/mutable qualification of non-static data members by declaring class.
     field_qualifications: FxHashMap<String, FxHashMap<String, FieldQualification>>,
+    field_class_specializations: FxHashMap<String, FxHashMap<String, Arc<str>>>,
     reference_callable_aliases: FxHashSet<String>,
     reference_callable_fields: FxHashMap<String, FxHashSet<String>>,
     enum_tags: SharedNames<bool>,
@@ -748,6 +889,8 @@ impl TypeTable {
         let mut table = Self {
             declared_structs: FxHashSet::default(),
             defined_structs: FxHashSet::default(),
+            explicit_class_specializations: FxHashSet::default(),
+            incomplete_assignment_layouts: FxHashSet::default(),
             guessed_tags: FxHashSet::default(),
             untagged: FxHashMap::default(),
             descriptors: descriptor_pool(),
@@ -758,6 +901,7 @@ impl TypeTable {
             union_epoch: 0,
             aliases: IndexMap::default(),
             alias_type_spellings: FxHashMap::default(),
+            alias_class_specializations: FxHashMap::default(),
             template_element_types: FxHashMap::default(),
             container_specializations: None,
             container_members: None,
@@ -767,6 +911,7 @@ impl TypeTable {
             alias_qualifications: FxHashMap::default(),
             reference_fields: FxHashMap::default(),
             field_qualifications: FxHashMap::default(),
+            field_class_specializations: FxHashMap::default(),
             reference_callable_aliases: FxHashSet::default(),
             reference_callable_fields: FxHashMap::default(),
             enum_tags: SharedNames::default(),
@@ -1150,6 +1295,7 @@ impl TypeTable {
             let shared = self.descriptors.share(desc);
             self.aliases.insert(alias.to_string(), shared);
             self.alias_type_spellings.remove(alias);
+            self.alias_class_specializations.remove(alias);
             self.alias_leaves.insert(alias_leaf_hash(alias));
             if reference {
                 self.reference_aliases.insert(alias.to_owned());
@@ -1168,6 +1314,15 @@ impl TypeTable {
     pub fn set_alias_type_spelling(&mut self, alias: &str, spelling: &Arc<str>) {
         self.alias_type_spellings
             .insert(alias.to_owned(), Arc::clone(spelling));
+    }
+
+    pub fn set_alias_class_specialization(&mut self, alias: &str, owner: &Arc<str>) {
+        self.alias_class_specializations
+            .insert(alias.to_owned(), Arc::clone(owner));
+    }
+
+    pub fn alias_class_specialization(&self, alias: &str) -> Option<&Arc<str>> {
+        self.alias_class_specializations.get(alias)
     }
 
     pub fn alias_type_spelling(&self, alias: &str) -> Option<&Arc<str>> {
@@ -1287,6 +1442,21 @@ impl TypeTable {
             .get(class)
             .and_then(|fields| fields.get(field))
             .copied()
+    }
+
+    /// A field's written class template-id, used only for static member lookup.
+    pub fn note_field_class_specialization(&mut self, class: &str, field: &str, owner: Arc<str>) {
+        self.field_class_specializations
+            .entry(class.to_owned())
+            .or_default()
+            .insert(field.to_owned(), owner);
+    }
+
+    pub fn field_class_specialization(&self, class: &str, field: &str) -> Option<&str> {
+        self.field_class_specializations
+            .get(class)?
+            .get(field)
+            .map(AsRef::as_ref)
     }
 
     pub fn note_member_initializer(
@@ -1550,6 +1720,7 @@ impl TypeTable {
         self.types.shrink_to_fit();
         self.aliases.shrink_to_fit();
         self.alias_type_spellings.shrink_to_fit();
+        self.alias_class_specializations.shrink_to_fit();
         self.template_element_types.shrink_to_fit();
         // Only lowering asks; a merge rebuilds the destination's from its names.
         self.alias_leaves = FxHashSet::default();
@@ -1558,6 +1729,7 @@ impl TypeTable {
         self.alias_qualifications.shrink_to_fit();
         self.reference_fields.shrink_to_fit();
         self.field_qualifications.shrink_to_fit();
+        self.field_class_specializations.shrink_to_fit();
         self.reference_callable_aliases.shrink_to_fit();
         self.reference_callable_fields.shrink_to_fit();
         self.enum_tags.shrink_to_fit();
@@ -1867,6 +2039,22 @@ impl TypeTable {
         self.defined_structs.contains(name)
     }
 
+    pub fn note_explicit_class_specialization(&mut self, owner: String) {
+        self.explicit_class_specializations.insert(owner.into());
+    }
+
+    pub fn has_explicit_class_specialization(&self, owner: &str) -> bool {
+        self.explicit_class_specializations.contains(owner)
+    }
+
+    pub fn note_incomplete_assignment_layout(&mut self, name: &str) {
+        self.incomplete_assignment_layouts.insert(name.into());
+    }
+
+    pub fn has_incomplete_assignment_layout(&self, name: &str) -> bool {
+        self.incomplete_assignment_layouts.contains(name)
+    }
+
     pub fn merge_struct_declarations(&mut self, other: &Self) {
         self.constructor_epoch += 1;
         for name in &other.declared_structs {
@@ -1876,6 +2064,14 @@ impl TypeTable {
             }
         }
         extend_missing(&mut self.defined_structs, &other.defined_structs);
+        extend_missing(
+            &mut self.explicit_class_specializations,
+            &other.explicit_class_specializations,
+        );
+        extend_missing(
+            &mut self.incomplete_assignment_layouts,
+            &other.incomplete_assignment_layouts,
+        );
         extend_missing(&mut self.guessed_tags, &other.guessed_tags);
         for (specialization, element) in &other.template_element_types {
             if !self.template_element_types.contains_key(specialization) {
@@ -1989,6 +2185,16 @@ impl TypeTable {
                 .entry(class.clone())
                 .or_default()
                 .extend(fields.iter().map(|(k, &v)| (k.clone(), v)));
+        }
+        for (class, fields) in &other.field_class_specializations {
+            self.field_class_specializations
+                .entry(class.clone())
+                .or_default()
+                .extend(
+                    fields
+                        .iter()
+                        .map(|(name, owner)| (name.clone(), owner.clone())),
+                );
         }
     }
 
@@ -2653,6 +2859,40 @@ fn instantiated_template(name: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn written_pointer_reference_binding_takes_precedence_over_storage() {
+        let written_reference = (
+            Some(ReferenceParameter {
+                rvalue: true,
+                is_const: Some(false),
+                pointee_const: Some(false),
+            }),
+            Some(false),
+        );
+        let value = (None, Some(false));
+        let unknown = (None, None);
+        assert!(ReferenceParameter::bindings_compatible(
+            written_reference,
+            written_reference,
+        ));
+        assert!(!ReferenceParameter::bindings_compatible(
+            written_reference,
+            value
+        ));
+        assert!(!ReferenceParameter::bindings_compatible(
+            value,
+            written_reference
+        ));
+        assert!(ReferenceParameter::bindings_compatible(
+            written_reference,
+            unknown
+        ));
+        assert!(ReferenceParameter::bindings_compatible(
+            unknown,
+            written_reference
+        ));
+    }
+
     /// An alias of an instantiation kept with its arguments names the
     /// template's class; a member of an instantiation names none.
     #[test]

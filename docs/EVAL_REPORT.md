@@ -55,6 +55,132 @@ definition at `image_info.cpp:44`. During review, using the peeled flow
 operand to rank reference bindings dropped this direct edge by treating
 `std::move(rhs)` as a named lvalue.
 
+## PR #300 rebase verification
+
+Compared `55160b2` with the rebased PR based on `5fce5cc`, including the
+review fixes, on the pinned OpenHarmony revisions. Both runs used macOS
+debug builds, eight indexing jobs, the embedded models, and the same
+800,000-pop default-profile solver budget. Ability Runtime's checkout
+contained two untracked `.DS_Store` files. Its revision check stayed enabled
+and no source files differed from the pin.
+
+| Default profile | Raw edges, master → PR | Direct edges | External edges | Argument-flow rows | Public edges |
+|---|---:|---:|---:|---:|---:|
+| HDF | 78,960 → 79,056 | 49,816 → 49,912 | 23,874 → 23,874 | 72,571 → 72,694 | 78,830 → 78,926 |
+| HiView | 39,503 → 39,505 | 24,110 → 24,112 | 15,085 → 15,085 | 33,796 → 33,791 | 38,894 → 38,896 |
+| Camera | 117,117 → 117,164 | 70,046 → 70,082 | 45,906 → 45,917 | 60,914 → 60,939 | 115,408 → 115,455 |
+| Ability Runtime | 387,424 → 387,561 | 257,843 → 257,898 | 125,403 → 125,485 | 391,302 → 391,381 | 379,659 → 379,796 |
+
+HDF gains 96 direct `AutoPtr` constructor and assignment edges and 123
+argument-flow rows. HiView gains six `RawData` and `ResultSet` edges and
+loses four duplicate `CalcBufferSha` edges. The fingerprint and content
+reader probe sees three bindings across three sites. Camera adds 66 edges
+and removes 19. The additions include `Profile::operator=` and external
+`ICameraDeviceService` calls. The removals include extra `ImageInfo`
+constructors and `AddOutput` or `RemoveOutput` targets in session tests.
+Function totals are unchanged on HDF, HiView, and Camera. Ability Runtime
+adds 150 edges and removes 13, including new `GetAbilityRecordByToken`
+and `Configuration::operator=` bindings. Its external function total
+decreases from 11,733 to 11,728 and the public function total from 76,978
+to 76,973. Indirect edge, IPC, and diagnostic totals are unchanged on all
+four corpora. Both analyzers reached fixpoint on every default run.
+All 199 PR default checks pass. The default expectation centers use the
+measured PR values for changed counters and retain the master centers for
+unchanged counters. Existing tolerances are preserved.
+
+The debug canonical HiView and Camera runs used `--compiler g++` with
+macOS system headers and the derived solve budget. Both analyzers reached
+their fixpoints. HiView's raw call edges moved from 39,878 to 39,902 and
+argument-flow rows from 34,992 to 35,006. Camera moved from 117,326 to
+117,378 edges and from 61,685 to 61,715 argument-flow rows. Indirect totals
+were 347 for HiView and 487 for Camera on both builds. Both runs pass the
+same 33 of 51 checks, with the other 18 differences against the Windows
+reference appearing on master as well. The canonical expectation values
+are unchanged. Four tuple-membership probes across the two profiles use
+`IN (VALUES ...)` so the same checks run on SQLite 3.35.5.
+
+The three post-rebase review fixes — the in-storage primary rule for
+legacy allocator strength selection, allocator template identity in
+internal declaration recovery, and the ADL selected-target fallback with
+a custom allocator model — were re-measured on the same pinned revisions
+with the same debug build settings before committing. Every default and
+canonical counter in the tables above is unchanged: the four default
+databases and both canonical databases match the candidate runs above
+value for value (Ability Runtime's solver consumed the same 774,588
+pops at fixpoint), all 199 default checks pass, and the canonical runs
+pass the same 33 of 51 checks.
+
+The December 2–3 review fixes were rerun with the same pinned debug
+canonical setup. HiView and Camera each match the saved macOS baseline
+across 137 analysis relations, with differences confined to database
+identity and build metadata. Both solvers reached fixpoint. The same 18
+Windows-reference checks differ and the other 33 pass. Evaluation
+expectations require no adjustment for these fixes. The local reports are
+under `target/review/dec03/canonical/`.
+
+The follow-up for overloaded allocator primaries, integral defaults, and
+early specialization aliases reproduced the same 137 analysis relations
+per corpus, the same 33 passing checks, and the same 18 Windows-reference
+differences. Both debug canonical runs reached fixpoint. Reports are under
+`target/review/dec03-followup/canonical/`.
+
+The next review round exercised reference-qualified allocator primaries,
+default-origin compatibility, defaults before packs, and early pointer
+aliases. Pinned debug HiView and Camera again matched all 137 analysis
+relations per corpus and reached fixpoint. The same 33 checks pass and
+the same 18 Windows-reference checks differ. The comparison reports are
+under `target/review/dec03-round3/canonical/`.
+
+The pointer-value and empty-pack follow-up reproduced all 137 analysis
+relations on each pinned debug canonical corpus. Both solvers reached
+fixpoint, with the same 33 passing checks and 18 Windows-reference
+differences. Reports are under `target/review/dec03-round4/canonical/`.
+
+The incomplete-signature and deduced-prefix follow-up reproduced the same
+137 analysis relations per corpus in the pinned debug canonical runs.
+Both solvers reached fixpoint and the same 18 Windows-reference checks
+differed. Reports are under `target/review/dec03-round5/canonical/`.
+
+The December 4 follow-up for unresolved defaults and deduced pointer packs
+matched the same 137 analysis relations per corpus in the pinned debug
+canonical runs. Both solvers reached fixpoint and the same 18
+Windows-reference checks differed. Reports are under
+`target/review/dec04-followup/canonical/`.
+
+The December 4 independent review reran pinned debug HiView and Camera
+after fixing pointer-pack deduction for top-level parameter cv and
+preserving unresolved allocator relinks. Each corpus matched all 137
+saved macOS analysis relations and reached solver fixpoint. The same 18
+Windows-reference checks differed. Reports are under
+`target/review/dec04-restart/canonical/`.
+
+The array-parameter and weak-padding follow-up matched all 137 saved macOS
+analysis relations for each pinned debug canonical corpus. Both solvers
+reached fixpoint, with the same 18 Windows-reference differences. Reports
+are under `target/review/dec04-array/canonical/`.
+
+The December 7 allocator lookup and static-member specialization changes,
+including the shared-header fix and the auto-deduced, parameter-identity,
+scope-walk, and integral-default follow-ups, reproduce the December 4 base
+exports (`253bd8b`) on each pinned debug canonical corpus: all 137 analysis
+relations equal, both solvers at fixpoint, the same 18 Windows-reference
+checks differing, and probe lines identical to the base. Reports are under
+`target/review-runs/dec07-verify/`.
+
+The December 7 review follow-up compared pinned debug exports directly with
+the saved `a297728` analyzer. Both corpora reproduce every call-edge and
+argument-flow row and reach solver fixpoint. Camera matches all 138
+relations apart from run metadata. HiView differs in one function signature,
+shown in both `functions` and `raw_functions`. The fourth parameter of
+`TraceStatWrapper::UpdateTraceStatInfo` now retains the recorded arguments of
+`CollectResult`, so another database can match that declaration without a
+class specialization definition. The first candidate also added 86 HiView
+and 74 Camera template-base facts by recording all explicit specialization
+bases. Restricting that recording to same-family bases restored the baseline
+totals of 616 and 859. Every evaluation check reproduced its baseline result,
+including the 18 known Windows-reference differences. The expectation files
+were retained. Reports are under `target/review-dec07/review4/canonical/`.
+
 ## Deferred std::bind callables
 
 On the pinned OpenHarmony revisions, moving bound callbacks from
@@ -232,6 +358,163 @@ header (75 -> 76). Canonical system-header mode
 its interface member and a `TaskHandlerService` override; the integration
 test asserts the resulting edge. Default and canonical eval rechecks pass
 over all four pinned corpora after the recapture.
+
+## Standard move and forward lowering for #293 (2026-11-23)
+
+The comparison uses base commit `269ee8f` and the fix on the pinned OpenHarmony
+sources. Both runs used eight jobs and the default profile's 800,000-pop solver
+budget. The release check reads the raw graph for its default counts and the
+public graph for its projection counts.
+
+| Pinned corpus | Raw call edges | Raw argument-flow rows | Public call edges |
+|---|---:|---:|---:|
+| HDF | 78,974 → 79,070 | 72,585 → 72,708 | 78,844 → 78,940 |
+| HiView | 39,495 → 39,501 | 33,779 → 33,786 | 38,886 → 38,892 |
+| Camera | 117,112 → 117,167 | 60,891 → 60,939 | 115,412 → 115,467 |
+| Ability Runtime | 385,237 → 385,259 | 389,194 → 389,221 | 377,471 → 377,493 |
+
+HDF gains 66 `AutoPtr::operator=` edges, 27 `AutoPtr` constructor edges,
+and three `NativeBuffer::operator=` edges. HiView gains six copy construction
+and assignment edges, including the `RawData` copy/move cases in
+`event_raw_base_test.cpp`. Camera gains assignment edges for `Profile` and
+`VideoProfile` and narrows the `ImageInfo` move-constructor alternatives in
+`photo_process_result.cpp`. Indirect and IPC edge counts agree across all
+four corpora. The default expectations recapture the changed counts at their
+existing tolerances. A second release run passed all 190 checks.
+
+The strict compiler differential had 4,569 valid cases. Exact results
+increased from 4,460 to 4,480 and wrong overloads fell from 22 to two.
+The same 87 receiver expressions remained untyped.
+
+On macOS arm64, the debug canonical runs used Apple Clang 17.0.0 through
+`g++` and the canonical profile's 850,000-pop budget. HiView's raw edges
+moved from 39,824 to 39,850 and argument-flow rows from 34,909 to 34,933.
+Camera's raw edges moved from 117,313 to 117,371 and argument-flow rows
+from 61,653 to 61,704. The two binaries passed the same call-site and
+callback probes and matched on indirect edges, IPC edges and diagnostics.
+Both runs had the same 18 aggregate discrepancies against the Windows
+MinGW reference. The canonical expectation centers remain on that toolchain.
+
+### Review follow-up
+
+A one-file release benchmark on macOS arm64 used one job and timed three
+analyses at each depth. The median at 15 nested unqualified `move` calls
+after `using std::move;` fell from 6.843 s at `618568c` to 0.018 s after
+reusing the operand type. The median at 32 calls was 0.037 s with the fix.
+
+The replay of all 190 default checks passed. Ability Runtime's raw call
+edges moved from 385,259 to 385,258, its argument-flow rows from 389,221
+to 389,219, and its public call edges from 377,493 to 377,492. The removed
+edge targeted the explicit `JsUIAbility(JsRuntime&)` constructor from a
+reference binding in `app_recovery.cpp:623`. The named canonical probes,
+canonical aggregate counts and Clang differential matched the preceding run.
+
+The glvalue and reference-binding follow-up recovered ten constructor edges
+in Ability Runtime, including the copy from `request.startOptions` in
+`implicit_start_processor.cpp:787`. The reference binding in
+`dynamic_feature_manager_test.cpp:719` lost its spurious constructor edge.
+Raw call edges moved from 385,258 to 385,267, argument-flow rows from
+389,219 to 389,237, and public call edges from 377,492 to 377,501. HDF,
+HiView and Camera retained their measured totals. All 190 default checks
+passed. The canonical probes and Clang differential matched the preceding
+run.
+
+The assignment, lookup and reference-signature follow-up passed all 190
+default checks. All four corpora retained their measured counts and their
+source-attributed call edges. The HiView and Camera canonical results and
+the Clang differential matched the preceding run. In a fresh one-file
+release run, the median analysis time was 0.020 s for 15 nested unqualified
+`move` calls and 0.037 s for 32.
+
+The receiver qualification, assignment and linking follow-up passed all 190
+default checks. Source-attributed call edges and aggregate counts were
+identical to the preceding run in the four default corpora and the two
+debug canonical corpora. The strict Clang differential retained 4,480
+exact matches, 87 untyped cases and two wrong overloads.
+
+The base-qualified receiver, dependent forwarding and ADL follow-up passed
+all 190 default checks. The four default corpora and the two debug canonical
+corpora retained their aggregate counts and source-attributed call edges.
+The strict Clang differential reported the same results.
+
+The ordinary-argument forwarding, default binding, ADL and conditional
+copy-initialization follow-up passed all 190 default checks. All measured
+default and debug canonical counts and source-attributed call edges matched
+the preceding run, as did the strict Clang differential. The epoll fixture
+now qualifies its call to the non-libc wait function because the unqualified
+call is ambiguous once ADL includes the global namespace.
+
+The virtual overload, comma receiver and template ADL follow-up passed all
+190 default checks. In Ability Runtime, the three calls to
+`CreateRunningProcessInfoArray` in `ets_app_manager.cpp` now reach the
+`OHOS::AppExecFwk` definition through the associated namespace of
+`std::vector<AppExecFwk::RunningProcessInfo>`. This replaces three external
+edges with direct edges and adds six argument-flow rows. One synthesized
+external function disappears, moving the public function count from 77,350
+to 77,349. The other default corpora, the two debug canonical corpora and
+the strict Clang differential match the preceding run.
+
+The qualified base call, forwarded data member, template ADL and
+mixed-version linking follow-up passed all 190 default checks. The default
+and debug canonical corpora retained their measured counts and
+source-attributed call edges. The strict Clang differential also matched
+the preceding run.
+
+The lexical base qualifier, conditional receiver, address-of ADL and
+mixed-version declaration and weak-symbol follow-up passed all 190 default
+checks. The four default corpora and two debug canonical corpora retained
+their measured counts and source-attributed call edges. The strict Clang
+differential reported the same results.
+
+The block-scope move import, pointer-reference qualification and
+mixed-version merge follow-up passed all 190 default checks. The four
+default corpora and two debug canonical corpora retained their aggregate
+counts and source-attributed call edges. The strict Clang differential
+again reported 4,480 exact matches, 87 untyped cases and two wrong overloads.
+
+### Rebase onto master at `31a999e`
+
+The pinned default runs on macOS arm64 used a debug build and eight jobs.
+All 165 checks for HDF, HiView, and Camera passed. Their expectation bands
+use the measured counts for the combined analyzer with the existing
+tolerances. Ability Runtime retains the master bands because the
+combined run ran out of disk space while spilling preprocessed sources.
+
+| Pinned corpus | Raw call edges | Raw argument-flow rows | Public call edges |
+|---|---:|---:|---:|
+| HDF | 79,070 | 72,708 | 78,940 |
+| HiView | 39,511 | 33,799 | 38,902 |
+| Camera | 117,184 | 60,964 | 115,484 |
+
+The debug canonical HiView and Camera runs passed all named probes. HiView
+reported 39,860 raw edges and 34,946 argument-flow rows. Camera reported
+117,388 raw edges and 61,729 argument-flow rows. Each corpus had the same
+nine aggregate checks outside the Windows MinGW reference ranges as before
+the rebase.
+
+### Review of PR #300 at `401cec5`
+
+The pinned macOS arm64 runs used eight jobs and compared the review fixes
+with a build from `401cec5`. The default profile moved HiView from 39,511 to
+39,507 raw edges and from 33,799 to 33,787 argument-flow rows. Camera moved
+from 117,184 to 117,176 raw edges and from 60,964 to 60,941 argument-flow
+rows. The HiView pointer-offset probe now checks for three distinct call
+sites with one binding each. The two sites for `CalcBufferSha` previously
+each shared the pointer and reference overload's formals. Each now binds
+its selected overload, and the content reader still binds `Append::data`.
+
+In Ability Runtime, public functions moved from 76,976 to 76,973 and public
+edges from 379,698 to 379,805. The extra edges comprise 22 direct and 85
+external alternatives. These include unresolved
+`AbilityManagerService::StartAbility` targets and direct bindings to
+`Token::GetAbilityRecordByToken`. Indirect and IPC totals match HEAD.
+
+Debug canonical runs passed every named HiView and Camera probe. HiView
+reported 39,856 raw edges and 34,934 argument-flow rows. Camera reported
+117,380 raw edges and 61,706 argument-flow rows. HEAD and the fixes had the
+same 18 aggregate mismatches with the Windows MinGW expectation centers.
+The Clang differential matched HEAD case for case, with 4,480 exact matches,
+87 untyped cases and two wrong overloads.
 
 ## AAFwk task handler callback edges - 2026-11-23
 

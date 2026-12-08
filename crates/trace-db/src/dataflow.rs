@@ -53,7 +53,13 @@ impl FlowScope {
         let Some(id) = self.fn_id else {
             return self.display();
         };
-        let parameters = if self.parameters.is_empty() && !self.signature.ends_with("()") {
+        let (storage, _) = trace_ir::split_signature_references(&self.signature);
+        let (signature, _) = trace_ir::split_signature_template_identity(storage);
+        let signature = signature
+            .trim_end_matches(" &")
+            .trim_end_matches(" &&")
+            .trim_end_matches(" const");
+        let parameters = if self.parameters.is_empty() && !signature.ends_with("()") {
             "parameters unavailable".into()
         } else {
             self.parameters
@@ -1776,6 +1782,38 @@ fn step_label(e: &FlowStep, text: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_parameter_scope_ignores_signature_metadata() {
+        let mut scope = FlowScope {
+            fn_id: Some(FnId(1)),
+            name: "app::malloc".into(),
+            location: FlowSite::default(),
+            signature: String::new(),
+            target_id: None,
+            parameters: Vec::new(),
+        };
+        for signature in [
+            "app::malloc() <ordinary>",
+            "app::malloc() <template>",
+            "app::malloc() <specialized<int>>",
+            "app::malloc() <specialized-pack<int,long>>",
+            "app::malloc() <specialized>",
+        ] {
+            scope.signature = signature.into();
+            assert!(
+                scope.text_display().contains("() [external]"),
+                "{signature}"
+            );
+        }
+        for signature in ["app::malloc(int) <ordinary>", "app::malloc(...) <template>"] {
+            scope.signature = signature.into();
+            assert!(
+                scope.text_display().contains("parameters unavailable"),
+                "{signature}"
+            );
+        }
+    }
+
     #[test]
     fn empty_origins_do_not_imply_missing_dataflow_support() {
         let conn = Connection::open_in_memory().unwrap();
