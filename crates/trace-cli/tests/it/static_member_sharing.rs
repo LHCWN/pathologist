@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use trace_analysis::{analyze, AnalysisResult, ResolutionKind};
+use trace_cxx::build_program_with_jobs;
 use trace_ir::{Program, VarId};
-use trace_parse::build_program_with_jobs;
 use trace_preproc::PreprocessOptions;
 
 const HEADER: &str =

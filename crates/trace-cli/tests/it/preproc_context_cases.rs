@@ -8,7 +8,7 @@ use crate::common;
 
 use common::*;
 use trace_analysis::analyze;
-use trace_parse::build_program;
+use trace_cxx::build_program;
 
 #[test]
 fn argument_prescan_keeps_active_macro_suppressed_during_rescan() {

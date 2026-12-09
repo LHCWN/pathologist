@@ -31,6 +31,7 @@ macro_rules! row_id {
     };
 }
 
+mod ecma;
 mod export;
 mod filter;
 mod identity;
@@ -41,6 +42,7 @@ mod render;
 mod schema;
 mod text;
 
+pub use ecma::*;
 pub use export::*;
 pub use filter::filter_call_chains;
 pub use filter::filter_query_graph;

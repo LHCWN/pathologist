@@ -1,7 +1,7 @@
 use crate::common::{fixture, has_edge, only_function};
 use trace_analysis::{analyze, ResolutionKind};
+use trace_cxx::build_program_with_jobs;
 use trace_ir::ParameterReferenceKind::{Lvalue, Rvalue};
-use trace_parse::build_program_with_jobs;
 use trace_preproc::PreprocessOptions;
 
 #[test]

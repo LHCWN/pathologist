@@ -12,7 +12,7 @@ use trace_preproc::PreprocessOptions;
 #[test]
 fn sequencing_is_off_by_default() {
     let root = fixture("direct_call");
-    let program = trace_parse::build_program(&root, &default_opts(&root)).expect("build");
+    let program = trace_cxx::build_program(&root, &default_opts(&root)).expect("build");
     assert!(!program.call_sequencing);
     assert!(program.cfgs.is_empty());
 }
@@ -21,13 +21,13 @@ fn sequencing_is_off_by_default() {
 fn sequencing_flag_reaches_the_program() {
     let root = fixture("direct_call");
     let opts = default_opts(&root).with_call_sequencing(true);
-    let program = trace_parse::build_program(&root, &opts).expect("build");
+    let program = trace_cxx::build_program(&root, &opts).expect("build");
     assert!(program.call_sequencing);
 }
 
 /// `root` built with `--sequencing` on top of `opts`.
 fn sequenced(root: &Path, opts: PreprocessOptions) -> Program {
-    trace_parse::build_program(root, &opts.with_call_sequencing(true)).expect("build")
+    trace_cxx::build_program(root, &opts.with_call_sequencing(true)).expect("build")
 }
 
 /// Every graph of the functions named `name`, in function and variant order.
@@ -310,7 +310,7 @@ fn suppressed_weak_body_has_no_graph_in_its_target() {
 fn exported(sequencing: bool, full: bool) -> (Program, trace_analysis::AnalysisResult, TempDb) {
     let root = fixture("call_sequence");
     let program =
-        trace_parse::build_program(&root, &default_opts(&root).with_call_sequencing(sequencing))
+        trace_cxx::build_program(&root, &default_opts(&root).with_call_sequencing(sequencing))
             .expect("build");
     let (pag, analysis) = trace_analysis::analyze(&program);
     let db = if full {

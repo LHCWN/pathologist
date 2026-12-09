@@ -6,9 +6,9 @@ use crate::common;
 use common::*;
 use std::sync::Arc;
 use trace_analysis::{analyze_with_options, AnalyzeOptions, ResolutionKind};
+use trace_cxx::build_program;
 use trace_db::open_db;
 use trace_ir::Program;
-use trace_parse::build_program;
 
 fn build() -> Program {
     let root = fixture("fn_models");

@@ -7,9 +7,15 @@ use clap::{Parser, Subcommand};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Instant;
-use trace_analysis::{analyze_with_options, AnalyzeOptions, ResolutionKind};
-use trace_db::{basename, export_to_sqlite, open_db, ExportOptions};
-use trace_parse::build_program_for_analysis_with_models;
+use trace_analysis::{AnalyzeOptions, ResolutionKind};
+use trace_db::{
+    basename, export_bundle, export_ecma_to_sqlite, export_linked_bundle, export_to_sqlite,
+    open_db, BundleBridge, BundleExportOptions, BundleLinks, EcmaExportOptions, ExportOptions,
+};
+use trace_pipeline::{
+    AnalysisRecord, AnalysisSpec, BridgeKind, BridgeSpec, EcmaAnalysisOptions,
+    LanguageId as SelectedLanguage, Pipeline, PipelineConfig,
+};
 use trace_preproc::PreprocessOptions;
 
 mod build_info;
@@ -23,7 +29,7 @@ mod build_support;
 #[command(
     name = "trace",
     version = build_info::TRACE_VERSION,
-    about = "C call graph and pointer analysis tool"
+    about = "Call graph and pointer analysis for C/C++, JavaScript, TypeScript, and ArkTS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -31,16 +37,41 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Analyze a C project directory and write results to SQLite.
+    /// Analyze source files and write results to SQLite.
     #[command(group(clap::ArgGroup::new("compiler_discovery")
         .args(["compiler_predefines", "system_includes", "canonical_system_headers"]).multiple(true)))]
     Analyze {
-        /// Target project directory containing .c files.
+        /// Source tree or ECMA source file.
         target: PathBuf,
         /// Output SQLite database path.
         #[arg(short, long, default_value = "trace.db")]
         output: PathBuf,
+        /// Languages to analyze: `cxx`, `ecma`, or a comma-separated list.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "cxx",
+            default_value_if("ecma_all", "true", "all")
+        )]
+        languages: Vec<String>,
+        /// Write a multi-language database bundle (`trace.meta.db`,
+        /// `trace.cxx.db`, `trace.ecma.db`) into DIR.
+        #[arg(long, value_name = "DIR", conflicts_with = "output")]
+        bundle: Option<PathBuf>,
+        /// Analyze C/C++ and ECMA and enable every implemented cross-language bridge.
+        #[arg(long, requires = "bundle")]
+        ecma_all: bool,
+        /// Link ArkTS native declarations to registered C++ implementations in a mixed bundle.
+        #[arg(long, requires = "bundle")]
+        link_ani: bool,
+        /// Link ECMA calls to C/C++ exports registered through OpenHarmony NAPI.
+        #[arg(long)]
+        link_napi: bool,
+        /// Index an additional ECMA API directory (repeatable).
+        #[arg(long = "ecma-api-root", value_name = "DIR")]
+        ecma_api_roots: Vec<PathBuf>,
         /// Add include search path (repeatable).
         #[arg(long = "include")]
         includes: Vec<PathBuf>,
@@ -54,7 +85,7 @@ enum Commands {
         /// then TARGET/build/compile_commands.json).
         #[arg(long)]
         compile_commands: Option<PathBuf>,
-        /// Reject headers and build metadata consumed from outside the target tree.
+        /// Reject inputs such as headers and ECMA API roots outside the target tree.
         #[arg(long)]
         require_local_inputs: bool,
         /// Query compilation-command compilers for system header paths;
@@ -452,6 +483,12 @@ fn main() -> Result<()> {
         Commands::Analyze {
             target,
             output,
+            languages,
+            bundle,
+            ecma_all,
+            link_ani,
+            link_napi,
+            ecma_api_roots,
             includes,
             apply_include_candidates,
             defines,
@@ -482,6 +519,12 @@ fn main() -> Result<()> {
         } => run_analyze(
             target,
             output,
+            languages,
+            bundle,
+            ecma_all,
+            link_ani,
+            link_napi,
+            ecma_api_roots,
             includes,
             apply_include_candidates,
             defines,
@@ -526,10 +569,66 @@ const OPENHARMONY_LOGGING_MACROS: &[&str] = &[
     "LOGF",
 ];
 
+fn parse_languages(values: &[String]) -> Result<Vec<SelectedLanguage>> {
+    let mut languages = Vec::new();
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            let selected = match part {
+                "cxx" | "c++" | "cpp" => &[SelectedLanguage::Cxx][..],
+                "ecma" | "arkts" | "ts" | "js" => &[SelectedLanguage::Ecma][..],
+                "all" => &[SelectedLanguage::Cxx, SelectedLanguage::Ecma][..],
+                "" => bail!("empty language in --languages"),
+                other => {
+                    bail!("unknown language {other:?} in --languages (want cxx, ecma, or all)")
+                }
+            };
+            for language in selected {
+                if !languages.contains(language) {
+                    languages.push(*language);
+                }
+            }
+        }
+    }
+    if languages.is_empty() {
+        bail!("--languages requires at least one language");
+    }
+    Ok(languages)
+}
+
+fn report_ecma(
+    target: &std::path::Path,
+    pipeline: &Pipeline,
+) -> Result<(trace_ecma::EcmaOutput, trace_analysis::AnalysisResult)> {
+    let start = Instant::now();
+    let (output, record) = pipeline.run_ecma(target)?;
+    let analysis = record.result;
+    eprintln!(
+        "ecma: {:.1}s ({} modules, {} functions, {} edges)",
+        start.elapsed().as_secs_f64(),
+        output.facts.modules.len(),
+        output.program.symbols.functions.len(),
+        analysis.call_edges.len(),
+    );
+    if !analysis.solve.converged {
+        eprintln!(
+            "warning: ECMA solver stopped after {} worklist pops; results are partial",
+            analysis.solve.pops
+        );
+    }
+    Ok((output, analysis))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_analyze(
     target: PathBuf,
     output: PathBuf,
+    languages: Vec<String>,
+    bundle: Option<PathBuf>,
+    ecma_all: bool,
+    link_ani: bool,
+    link_napi: bool,
+    ecma_api_roots: Vec<PathBuf>,
     includes: Vec<PathBuf>,
     apply_include_candidates: bool,
     defines: Vec<String>,
@@ -558,21 +657,103 @@ fn run_analyze(
     solve_budget_pops: Option<u64>,
     solve_budget_secs: Option<u64>,
 ) -> Result<()> {
-    select_space_efficient_malloc();
+    let languages = parse_languages(&languages)?;
+    let has_cxx = languages.contains(&SelectedLanguage::Cxx);
+    let has_ecma = languages.contains(&SelectedLanguage::Ecma);
+    if ecma_all && !(has_cxx && has_ecma) {
+        bail!("--ecma-all requires mixed C/C++ and ECMA analysis (use --languages all)");
+    }
+    if !has_ecma && (bundle.is_some() || !ecma_api_roots.is_empty()) {
+        bail!("--bundle and --ecma-api-root require ECMA analysis");
+    }
+    if has_cxx && has_ecma && bundle.is_none() {
+        bail!("mixed C/C++ and ECMA analysis requires --bundle DIR");
+    }
+    if link_ani && !(has_cxx && has_ecma) {
+        bail!("--link-ani requires mixed C/C++ and ECMA analysis");
+    }
+    if link_napi && !(has_cxx && has_ecma) {
+        bail!("--link-napi requires mixed C/C++ and ECMA analysis");
+    }
+    if !has_cxx && (debug_points_to || full_export) {
+        bail!("--debug-points-to and --full-export require C/C++ analysis");
+    }
+    let mut config = if !has_cxx {
+        PipelineConfig::ecma()
+    } else if has_ecma {
+        PipelineConfig::all()
+    } else {
+        PipelineConfig::cxx()
+    };
+    if has_ecma {
+        config = config
+            .with_ecma_options(trace_ecma::EcmaOptions {
+                api_roots: ecma_api_roots,
+                require_local_inputs,
+                ..Default::default()
+            })
+            .with_analysis(AnalysisSpec::Ecma(EcmaAnalysisOptions {
+                solve_budget_pops,
+                solve_budget_secs,
+            }));
+    }
+    config.bridges.extend(
+        BridgeKind::IMPLEMENTED
+            .into_iter()
+            .filter(|kind| {
+                ecma_all
+                    || (*kind == BridgeKind::Ani && link_ani)
+                    || (*kind == BridgeKind::Napi && link_napi)
+            })
+            .map(BridgeSpec::new),
+    );
+    if let Some(jobs) = jobs {
+        config = config.with_jobs(jobs);
+    }
+    if has_cxx {
+        select_space_efficient_malloc();
+    }
     if let Some(secs) = timeout_secs {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             eprintln!("error: timed out after {secs}s");
-            trace_parse::remove_spill_dir();
+            if has_cxx {
+                trace_cxx::remove_spill_dir();
+            }
             std::process::exit(124);
         });
     }
-    let jobs = jobs.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .max(1)
-    });
+    if !has_cxx {
+        let (ecma, analysis) = report_ecma(&target, &Pipeline::new(config))?;
+        let destination = if let Some(bundle) = bundle.as_deref() {
+            export_bundle(
+                None,
+                Some((&ecma.program, &ecma.facts, &analysis)),
+                &BundleExportOptions {
+                    output_dir: bundle,
+                    target_root: &ecma.program.root,
+                    trace_version: build_info::TRACE_VERSION,
+                    include_points_to: false,
+                    full_detail: false,
+                    model_files: Vec::new(),
+                },
+            )?
+            .meta
+        } else {
+            export_ecma_to_sqlite(
+                &ecma.program,
+                &ecma.facts,
+                &analysis,
+                &EcmaExportOptions {
+                    output: &output,
+                    trace_version: build_info::TRACE_VERSION,
+                },
+            )?;
+            output
+        };
+        eprintln!("wrote {}", destination.display());
+        return Ok(());
+    }
     let mut models = trace_analysis::FnModelSet::builtin();
     for path in &model_files {
         let src = std::fs::read_to_string(path)
@@ -728,25 +909,39 @@ fn run_analyze(
         }
         Ok(())
     };
+    let mut pipeline = Pipeline::new(config.with_cxx_options(opts).with_analysis(
+        AnalysisSpec::Cxx(AnalyzeOptions {
+            retain_points_to: debug_points_to,
+            models,
+            solve_budget_pops,
+            solve_budget_secs,
+            enable_ipc: !no_ipc,
+        }),
+    ));
     let t0 = Instant::now();
     let mut include_candidates = missing_headers::IncludeCandidates::default();
     let mut pass = 0;
-    let mut program = loop {
-        let program =
-            build_program_for_analysis_with_models(&target, &opts, jobs, models.container_models())
-                .map_err(|e| anyhow::anyhow!(e))?;
+    let primary = loop {
+        let index = pipeline
+            .index_primary(&target)?
+            .context("C/C++ frontend was not selected")?;
         check_input_boundary()?;
         if !apply_include_candidates {
-            break program;
+            break index;
         }
+        let opts = pipeline
+            .config_mut()
+            .cxx
+            .as_mut()
+            .expect("configured C/C++ frontend");
         let (candidates, diagnostics) = include_candidates
-            .additional_roots(&program, &opts)
+            .additional_roots(&index.program, opts)
             .map_err(|e| anyhow::anyhow!(e))?;
         // Conflict checks can read compilation metadata as well.
         check_input_boundary()?;
         eprint!("{diagnostics}");
         if candidates.is_empty() {
-            break program;
+            break index;
         }
         pass += 1;
         eprintln!(
@@ -759,6 +954,7 @@ fn run_analyze(
         opts.include_paths.extend(candidates);
         // The previous index drops before rebuilding large source trees.
     };
+    let program = &primary.program;
     eprintln!(
         "index: {:.1}s ({} files, {} functions, {} flow)",
         t0.elapsed().as_secs_f64(),
@@ -766,19 +962,14 @@ fn run_analyze(
         program.symbols.functions.len(),
         program.flow.len(),
     );
-    eprint!("{}", missing_headers::summary(&program, system_includes));
+    eprint!("{}", missing_headers::summary(program, system_includes));
 
     let t1 = Instant::now();
-    let (pag, analysis) = analyze_with_options(
-        &program,
-        AnalyzeOptions {
-            retain_points_to: debug_points_to,
-            models,
-            solve_budget_pops,
-            solve_budget_secs,
-            enable_ipc: !no_ipc,
-        },
-    );
+    let AnalysisRecord {
+        pag,
+        result: analysis,
+        ..
+    } = pipeline.analyze_primary(program)?;
     if !analysis.solve.converged {
         eprintln!(
             "warning: solver stopped before convergence ({} pops of {}{}), results are partial — \
@@ -807,6 +998,103 @@ fn run_analyze(
         indirect,
     );
 
+    if let Some(bundle) = bundle.as_deref() {
+        let (ecma_output, ecma_analysis) = report_ecma(&target, &pipeline)?;
+        let links = pipeline.link_bridges(&primary, &ecma_output.program, &ecma_output.facts)?;
+        let ani = links.ani;
+        let napi = links.napi;
+        let mut bridges: Vec<_> = ani
+            .bridges
+            .iter()
+            .map(|bridge| BundleBridge {
+                kind: "ani",
+                caller: bridge.arkts,
+                callee: bridge.cxx,
+                caller_key: &bridge.arkts_key,
+                callee_key: &bridge.cxx_key,
+                registration: bridge.registration,
+                owner: &bridge.owner,
+                signature: bridge.signature.as_deref(),
+            })
+            .collect();
+        bridges.extend(napi.bridges.iter().map(|bridge| BundleBridge {
+            kind: "napi",
+            caller: bridge.ecma,
+            callee: bridge.cxx,
+            caller_key: &bridge.ecma_key,
+            callee_key: &bridge.cxx_key,
+            registration: bridge.registration,
+            owner: &bridge.module,
+            signature: None,
+        }));
+        if pipeline
+            .config()
+            .bridges
+            .contains(&BridgeSpec::new(BridgeKind::Ani))
+        {
+            eprintln!(
+                "ANI: {} matched registration sites, {} diagnostics",
+                ani.bridges.len(),
+                ani.diagnostics.len()
+            );
+        }
+        if pipeline
+            .config()
+            .bridges
+            .contains(&BridgeSpec::new(BridgeKind::Napi))
+        {
+            eprintln!(
+                "NAPI: {} matched registration sites, {} diagnostics",
+                napi.bridges.len(),
+                napi.diagnostics.len()
+            );
+        }
+        let passes: Vec<_> = pipeline
+            .config()
+            .bridges
+            .iter()
+            .map(|bridge| bridge.kind.name())
+            .collect();
+        let mut diagnostics = ani.diagnostics;
+        diagnostics.extend(napi.diagnostics);
+
+        let t2 = Instant::now();
+        let paths = export_linked_bundle(
+            Some((program, &pag, &analysis)),
+            Some((&ecma_output.program, &ecma_output.facts, &ecma_analysis)),
+            &BundleExportOptions {
+                output_dir: bundle,
+                target_root: &program.root,
+                trace_version: build_info::TRACE_VERSION,
+                include_points_to: debug_points_to,
+                full_detail: full_export,
+                model_files: model_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect(),
+            },
+            BundleLinks {
+                passes: &passes,
+                bridges: &bridges,
+                diagnostics: &diagnostics,
+            },
+        )?;
+        eprintln!(
+            "export: {:.1}s (bundle: {})",
+            t2.elapsed().as_secs_f64(),
+            paths.meta.display()
+        );
+        eprintln!(
+            "analysis complete: C/C++ {} functions, ECMA {} functions, {} C/C++ edges, {} ECMA edges",
+            program.symbols.functions.len(),
+            ecma_output.program.symbols.functions.len(),
+            analysis.call_edges.len(),
+            ecma_analysis.call_edges.len(),
+        );
+        return Ok(());
+    }
+
+    let mut program = primary.program;
     let t2 = Instant::now();
     export_to_sqlite(
         &program,
@@ -1393,5 +1681,32 @@ mod sequence_options_tests {
             &[&["--file", "b.c", "--line", "10"][..], &to[..]].concat()
         ));
         assert!(!parses(&[&["--function", "run"][..], &to[..]].concat()));
+    }
+}
+
+#[cfg(test)]
+mod language_options_tests {
+    use super::{parse_languages, SelectedLanguage};
+
+    #[test]
+    fn language_lists_are_deduplicated_and_expand_all() {
+        assert_eq!(
+            parse_languages(&["cxx,ecma".into()]).unwrap(),
+            vec![SelectedLanguage::Cxx, SelectedLanguage::Ecma]
+        );
+        assert_eq!(
+            parse_languages(&["all".into()]).unwrap(),
+            vec![SelectedLanguage::Cxx, SelectedLanguage::Ecma]
+        );
+        assert_eq!(
+            parse_languages(&["ecma".into(), "ecma".into()]).unwrap(),
+            vec![SelectedLanguage::Ecma]
+        );
+    }
+
+    #[test]
+    fn unknown_languages_are_rejected() {
+        assert!(parse_languages(&["rust".into()]).is_err());
+        assert!(parse_languages(&[String::new()]).is_err());
     }
 }

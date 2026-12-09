@@ -1,5 +1,5 @@
 use crate::common::*;
-use trace_parse::build_program;
+use trace_cxx::build_program;
 
 pub(super) fn verify(
     source: &str,

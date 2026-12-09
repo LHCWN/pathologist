@@ -386,7 +386,7 @@ flowchart LR
   IG --> PP --> Out --> TS
 ```
 
-- **`IncludeGraph`** (`trace-parse/src/deps.rs`) scans project files for `#include` directives, builds dependency edges, discovers include directories, and marks which files need preprocessing.
+- **`IncludeGraph`** (`trace-cxx/src/deps.rs`) scans project files for `#include` directives, builds dependency edges, discovers include directories, and marks which files need preprocessing.
 - Preprocessed output is **cached** per file (parallel cache fill when `--jobs > 1`) and released once
   the unit is lowered, so the text held at once is bounded by the parse batch in flight.
   Final resident LineMap entry vectors shed unused capacity when their retained text/map
@@ -643,6 +643,12 @@ suffixes while preserving original file/line/column attribution.
 The preprocessor records mappings from **output byte offsets** to original `(file, line, col)` in `LineMap`.
 
 **Current behavior:** tree-sitter parses **preprocessed** source; IR spans (`Span` in `trace-ir`) are resolved through the `LineMap` to original `(file, line, col)`. `#include`d code attributes to its header and TU-local code keeps its original pre-expansion position. A token spelled in a source macro replacement list maps primarily to that spelling in the macro definition; the same entry records an optional expansion `(file, line, col)` for the **outermost** invocation. Calls produced by a replacement list therefore use the macro-body spelling as their request position and retain the invocation position separately. Repeated invocations share the spelling position but remain distinct through their expansion positions. Every replacement token carries the invocation coordinates in `Token::origin`, inherited through forwarding macros, and its definition file in `Token::spelling_file`; `__LINE__` continues to read the invocation coordinate required by C11. Substituted argument tokens retain their own source position; emitted-source prescanned arguments also inherit active-macro suppression for rescan. In addition, each emitted mapping carries a deterministic expansion-chain fingerprint. The fingerprint incorporates nested invocation spellings and replacement-list parameter occurrences, so two uses of one helper macro inside the same outer invocation remain distinguishable even when their spelling and outermost expansion coordinates match. It is derived only from source paths, coordinates, macro names, and the preceding chain; allocation order and hash-table seeds do not affect it. Token pasting combines operand fingerprints deterministically and selects file, line, and column together from one operand, so it cannot combine a definition file with argument coordinates. Builtin and command-line macros have no source spelling file and continue to map to the invocation. During emission, replacement-list spelling paths use a per-run path-to-ID cache, so repeated tokens from one definition do not rescan the growing `LineMap` file table. Cached `#include` expansions store both halves and the chain fingerprint of each mapping in their sub-`LineMap`; splice and spill/load preserve them, and macro fingerprints include replacement-token spelling provenance so an expansion cached for one definition location cannot replay for an identical definition elsewhere. Cached and live preprocessing therefore produce identical positions and occurrence provenance.
+
+An optional indexed-source observer reads the prepared text and its
+`LineMap` at the point where C/C++ indexing consumes it. This includes
+prepared source replayed from cache. Bridge consumers use the observed
+tokens to check the same preprocessing variant that produced their call
+evidence and use the `LineMap` for original positions. See [ANI linking](ECMA.md#initial-matching-rules).
 
 The `LineMap` must keep byte-accurate offset mapping when extending the preprocessor.
 
@@ -1018,7 +1024,7 @@ Otherwise nothing is written and the unit runs again. Whether a run commits depe
 cache as units 0..*n*−1 left it and on the run itself, never on when it ran or what it was shown, so
 thread timing can make a run fail and repeat but cannot change what is committed.
 
-**Scheduling**, which affects only speed (`trace-parse/src/expansion_discovery.rs`). Workers take
+**Scheduling**, which affects only speed (`trace-cxx/src/expansion_discovery.rs`). Workers take
 units up to four per worker past the commit point. Each run is shown the stored variants plus the
 kept-back entries of the finished, uncommitted runs ahead of it
 (`PreprocessOptions::expansion_journals_ahead`), so a unit that only replays an earlier unit's new
@@ -1224,7 +1230,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how preprocessing fits the full workf
 
 ### Conditional exploration consumers
 
-`--explore` consumes recorded conditional chains in `trace-parse`; it does not change
+`--explore` consumes recorded conditional chains in `trace-cxx`; it does not change
 preprocessor branch semantics. Candidate checks include preceding-arm exclusions for
 `#elif`, and grouped definitions must keep all targeted predicates true. Each selected
 configuration is then preprocessed independently using the frozen expansion cache.

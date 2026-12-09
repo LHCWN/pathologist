@@ -1,1 +1,1 @@
-pub use trace_parse::gn_defines::*;
+pub use trace_cxx::gn_defines::*;

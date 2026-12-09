@@ -59,6 +59,104 @@ Both run pairs matched on 6,771,386 rows across 79 analysis tables and
 converged after 827,792 solver pops. The canonical HiView and Camera debug
 exports matched `13fced0`, including the same 14 expectation mismatches.
 
+## ArkTS satellite evaluation
+
+The evaluation runs `trace analyze --languages ecma` on the clean
+`ability_ability_runtime` checkout at
+`a0047a48162ef9b18dd403c14925058d506c3d0f`. The comparison uses debug builds
+on Windows 11.
+
+| Metric | 1502ebd | 666800b | 050a965 | Current |
+| --- | ---: | ---: | ---: | ---: |
+| Modules | 275 | 275 | 275 | 275 |
+| Imports | 705 | 705 | 705 | 705 |
+| Exports | 347 | 347 | 347 | 367 |
+| Functions defined | 2,881 | 2,885 | 3,014 | 3,014 |
+| Functions declared or external | 1,250 | 1,298 | 1,377 | 1,374 |
+| Explicit native functions | 176 | 176 | 205 | 205 |
+| Explicit native methods | 0 | 314 | 320 | 320 |
+| Functions marked exported | 1,648 | 1,288 | 1,346 | 1,346 |
+| Call sites | 4,843 | 5,211 | 5,535 | 5,535 |
+| Direct edges | 762 | 768 | 806 | 820 |
+| External edges | 4,076 | 3,878 | 4,102 | 4,088 |
+| Indirect edges | 0 | 0 | 20 | 20 |
+| Parse diagnostics | 0 | 0 | 0 | 0 |
+
+Compared with `666800b`, `050a965` retains all prior call sites and
+add 324. The additional namespace bodies and static initializers contribute
+new sites, and the extra native declarations include 29 functions and six
+methods. The 20 indirect edges include callable JavaScript bindings and
+callbacks now wired to the first formal parameter. Promise executor
+parameters still have unresolved call sites until runtime models supply
+targets. The current build adds 20 default export expressions and resolves
+15 calls through the imported `Logger` instance to its declared methods.
+The cross-module call to the private namespace function
+`abilityManager.notifyDebugAssertResult` now has an external edge.
+The 705 imports include 414 resolved module paths and 23 type-only bindings.
+All 32 checks pass with jobs 1 and 8, with matching
+logical database identities. See the [regression expectations](../scripts/eval_expected.json).
+
+A mixed ANI smoke test indexed the Want and WantAgent ArkTS modules and
+their two native registration source files from the same pin. The configured
+linker reported 30 bridges, compared with 16 before the namespace and ANI
+fixes. The smoke test uses those four source files as its input.
+
+### ECMA solver check
+
+The indexed edges below use the target IDs already present at call sites
+after lowering. The solved edges are the distinct site, caller and callee
+tuples from the shared solver. The `developtools_profiler` checkout is
+`8ddd696fe`, and the ArkTS corpus uses the pin above. The small case returns a
+handler from one function, passes the returned value and a separate inline
+closure to another function, and calls the returned value directly.
+
+| Input | Indexed edges | Solved edges | Added by propagation |
+| --- | ---: | ---: | ---: |
+| Returned callback fixture | 4 | 7 | 3 |
+| `ability_ability_runtime` | 4,908 | 4,928 | 20 |
+| `developtools_profiler` | 6,935 | 6,978 | 43 |
+
+The solver kept every indexed edge. The returned callback fixture exposed
+an interprocedural gap in the previous ECMA lowering. The solver used a
+scalar shortcut for untyped cells without a pointer flag, so a function
+reference discovered after argument wiring could fail to reach the formal.
+Marking ECMA value cells as reference-capable restores the missing edge.
+
+On Windows 11, five debug analyses of each already-indexed corpus put the
+median for PAG construction, solving and result extraction at about 159 ms
+for `ability_ability_runtime` and 191 ms for `developtools_profiler`. Indexing
+took about 2.6 s and 1.9 s in the same check.
+
+### NAPI smoke test on developtools_profiler
+
+An eight-worker mixed run on `developtools_profiler` at `8ddd696fe` used
+`--languages all --link-ani --link-napi`. The checkout lacked the OpenHarmony
+SDK, so the run supplied a local `napi/native_api.h` fixture through `--include`
+that expands `DECLARE_NAPI_FUNCTION(name, callback)` to a literal property
+descriptor. Other C/C++ includes still used ordinary project discovery.
+The run produced 40 NAPI bridges covering 108 ECMA call sites, all in the
+`hidebug` module, and 31 ANI bridges. The catalog reported zero bridge
+diagnostics. For example, `@ohos.hidebug#default.getPss` linked to
+`OHOS::HiviewDFX::GetPss` at the registration in `napi_hidebug.cpp`.
+See [NAPI matching rules and demo](ECMA.md#napi-linking-demo).
+
+### Grammar coverage
+
+The pinned checkout contains 195 ArkTS files, 33 TypeScript files and 47
+JavaScript files. The reviewed `tree-sitter-arkts` 0.3.0 path reports zero
+recovery diagnostics across all 275 files after syntax-directed `native`
+normalization. This checks parse coverage. The call probes and focused
+fixtures check lowering and target resolution.
+
+The original grammar comparison reported the following clean parses. The
+0.3.0 row used the original `native` replacement pass.
+
+| Grammar | ArkTS files | TypeScript and JavaScript files |
+| --- | ---: | ---: |
+| `tree-sitter-arkts` 0.3.0 | 195 / 195 | 80 / 80 |
+| `tree-sitter-arkts` 0.1.9 | 115 / 195 | 71 / 80 |
+| `tree-sitter-typescript` 0.23.2 | 169 / 195 | 80 / 80 |
+
 ## C++ reference overload identity and call resolution
 
 The pre-change baseline uses release revision `55160b2`. It includes full
@@ -2680,7 +2778,7 @@ reduces the identity count to zero, detecting the full swap raised in review.
 All 129 checks pass against the pinned jobs-1 and jobs-8 exports. Production
 code and exported data remain unchanged from the preceding review. The
 implementation is present in eleven changed files under `crates/`, including
-`trace-ir/src/flow.rs`, `trace-parse/src/lower.rs` and `merge.rs`, and
+`trace-ir/src/flow.rs`, `trace-cxx/src/lower.rs` and `merge.rs`, and
 `trace-analysis/src/pag.rs` and `solver.rs`. The callback integration tests and
 eval script changes are part of the same commit. A review input containing
 only docs and fixtures omits those committed hunks; it is not the complete
@@ -3387,7 +3485,7 @@ lowering and solving excluded). The grouping walk carries parent state on its
 stack, removing depth-dependent root searches. Clean named and unnamed
 member-pointer parameter lists each use one full-source parse, verified by a
 parser test; ambiguous declarations still receive their required repair parse.
-Reproduce with `cargo test --release -p trace-parse deep_expression_scaling_probe
+Reproduce with `cargo test --release -p trace-cxx deep_expression_scaling_probe
 -- --ignored --nocapture`. These are microbenchmark results, not corpus timings.
 
 ### PR #257 final review validation — 2026-11-12
@@ -3535,7 +3633,7 @@ production edits tested independently of the final commit-message hash:
 | `crates/trace-ir/src/types.rs` | `d008d804029a8474c6bcea2ed9e224f1e546ed3d` |
 | `crates/trace-analysis/src/pag.rs` | `1c4c8cf89d0fc50199d911d392d125d5fe0a8810` |
 | `crates/trace-analysis/src/solver.rs` | `e11670d3e4390ca117ab1a2e601560a3c88d659e` |
-| `crates/trace-parse/src/lower.rs` | `eb625b15eab9f2d15cb5c8b627b955beb7d60e9d` |
+| `crates/trace-cxx/src/lower.rs` | `eb625b15eab9f2d15cb5c8b627b955beb7d60e9d` |
 
 Release binary SHA-256: `4ca01ab81b9aa2937daf051e3448190244ac98d7243866833ea04c0188c4c76c`.
 
@@ -3581,8 +3679,8 @@ preserved test-only local scratch probe:
 | Source | Git blob |
 |---|---|
 | `crates/trace-analysis/src/solver.rs` | `298308936806254efc2c74af7051c185f4ded583` |
-| `crates/trace-parse/src/lower.rs` | `13e07d4a693cfd008e80680630b65f1dbc27e448` |
-| `crates/trace-parse/src/parse.rs` | `c151546f3f03a6f8317610052fb6401ee04141dd` |
+| `crates/trace-cxx/src/lower.rs` | `13e07d4a693cfd008e80680630b65f1dbc27e448` |
+| `crates/trace-cxx/src/parse.rs` | `c151546f3f03a6f8317610052fb6401ee04141dd` |
 
 Release binary SHA-256: `59be93068093bb3872a20d3170c97c905892a54bab861e9063092dcd441eff2e`.
 
@@ -3623,8 +3721,8 @@ by the blobs below (parser blob excludes the test-only local scratch probe):
 |---|---|
 | `crates/trace-ir/src/types.rs` | `3627831f91f71c49270206a404a4cf5d05e6722a` |
 | `crates/trace-ir/src/symbol.rs` | `bdd9b61d531b9939cbff6421bba40f2f41eec726` |
-| `crates/trace-parse/src/lower.rs` | `0d376d6899d021cfdc67f92559409cec83d8286e` |
-| `crates/trace-parse/src/parse.rs` | `318eb154ccedae9deccc962030b332a6344cd3c5` |
+| `crates/trace-cxx/src/lower.rs` | `0d376d6899d021cfdc67f92559409cec83d8286e` |
+| `crates/trace-cxx/src/parse.rs` | `318eb154ccedae9deccc962030b332a6344cd3c5` |
 
 Release binary SHA-256: `20b918903b91877ae01c87118759be961542abfb71f22fe1451dc92b66395410`.
 
@@ -3685,9 +3783,9 @@ the amend:
 |---|---|
 | `crates/trace-ir/src/cpp_type_names.rs` | `e62f3c8577d8b7f88dca184c22fe194df6d815bf` |
 | `crates/trace-ir/src/symbol.rs` | `91c1447a6bfe2c1283141d66fb292f3df5b4c406` |
-| `crates/trace-parse/src/parse.rs` | `af14fb0a4e4ac5386571f05d220102ed7b017f1e` |
-| `crates/trace-parse/src/parse/declaration_macros.rs` | `35172b3d04ae0ef86a456291dee2c3d8f488188f` |
-| `crates/trace-parse/src/lower.rs` | `edb7d945d273fee181ee4fc26dfd4ba9a2405cfe` |
+| `crates/trace-cxx/src/parse.rs` | `af14fb0a4e4ac5386571f05d220102ed7b017f1e` |
+| `crates/trace-cxx/src/parse/declaration_macros.rs` | `35172b3d04ae0ef86a456291dee2c3d8f488188f` |
+| `crates/trace-cxx/src/lower.rs` | `edb7d945d273fee181ee4fc26dfd4ba9a2405cfe` |
 | `crates/trace-analysis/src/pag.rs` | `7d8ae3f955b5def58aa54383fbedc452afb86dc9` |
 | `crates/trace-analysis/src/solver.rs` | `afa121ae2efda94d274deeeba64e3cf739fd17ed` |
 
@@ -3736,9 +3834,9 @@ These production-source blobs identify the tested changes before the amend:
 
 | Source | Git blob |
 |---|---|
-| `crates/trace-parse/src/parse.rs` | `c03f4f266a055086eb49c92eae935db7c60f25ad` |
-| `crates/trace-parse/src/parse/declaration_macros.rs` | `1b4e65c323080395b306e1646ef4629967bb9f1c` |
-| `crates/trace-parse/src/lower.rs` | `fd13d39ef80d3d358e72ca02006a31c9d1fec6bb` |
+| `crates/trace-cxx/src/parse.rs` | `c03f4f266a055086eb49c92eae935db7c60f25ad` |
+| `crates/trace-cxx/src/parse/declaration_macros.rs` | `1b4e65c323080395b306e1646ef4629967bb9f1c` |
+| `crates/trace-cxx/src/lower.rs` | `fd13d39ef80d3d358e72ca02006a31c9d1fec6bb` |
 
 Release binary SHA-256: `7e68c47ed5622cdf78b5f532d468f0af8be0cddbd4c6a0b62de3c2a67deb8c9b`.
 
@@ -3789,7 +3887,7 @@ these production-source blobs identify the tested changes before the amend:
 
 | Source | Git blob |
 |---|---|
-| `crates/trace-parse/src/lower.rs` | `6e3ff0a051181848f34370986329bf225929e587` |
+| `crates/trace-cxx/src/lower.rs` | `6e3ff0a051181848f34370986329bf225929e587` |
 | `crates/trace-ir/src/linking.rs` | `a5df5e060b888dff9d6889d5910799539c8d59db` |
 | `crates/trace-analysis/src/linking.rs` | `c28782af5e05c20de8652ec362b6d8f6ec8f3b55` |
 
@@ -3852,9 +3950,9 @@ identify the changes from base `272d56e` before the amend:
 
 | Source | Git blob |
 |---|---|
-| `crates/trace-parse/src/lower.rs` | `fc0f5d2cc33b53b6a1c037fcb22c6917f910010f` |
-| `crates/trace-parse/src/parse.rs` | `490f202851de6bc287464c504c6df5dacf25ab5a` |
-| `crates/trace-parse/src/parse/declaration_macros.rs` | `9c1f1504ced3664099c6c265a4a6e8f83fb0af4e` |
+| `crates/trace-cxx/src/lower.rs` | `fc0f5d2cc33b53b6a1c037fcb22c6917f910010f` |
+| `crates/trace-cxx/src/parse.rs` | `490f202851de6bc287464c504c6df5dacf25ab5a` |
+| `crates/trace-cxx/src/parse/declaration_macros.rs` | `9c1f1504ced3664099c6c265a4a6e8f83fb0af4e` |
 
 Release binary SHA-256: `f6f3cf7a0c89f8d63b74c2f04af9d5356da7650373083c6f913c14a65c11ead1`.
 
@@ -3929,7 +4027,7 @@ explicitly converted derived-owner destination. The authoritative rules are in
 [C++ parse-input normalization](CXX.md#c-parse-input-normalization).
 
 The tested release reports `trace 0.1.0 (7614d77-dirty 2026-11-13)`, built with production changes
-from base `7614d77`. The tested `crates/trace-parse/src/lower.rs` blob is
+from base `7614d77`. The tested `crates/trace-cxx/src/lower.rs` blob is
 `c942a6bc62cc759380677f337c3b784b5545cbcb`. Release binary SHA-256:
 `d28e2d26380db9cd3d99973d711051dde026ff348765752ad2adccbce0a60357`.
 
@@ -3993,7 +4091,7 @@ from base `3980106`. The tested source blobs are:
 | `crates/trace-ir/src/symbol.rs` | `09fded9c2f8a7bee87ebd301d08e131a4c617e21` |
 | `crates/trace-ir/src/linking.rs` | `d1f14ec2d8006756918c2c601a7bb6e4fc136881` |
 | `crates/trace-analysis/src/linking.rs` | `832c5fff6fe9062eea9038b9d1e81db4a6c6bb75` |
-| `crates/trace-parse/src/lower.rs` | `178b6b775506ccf1fe3b01e135381c8795e95fdb` |
+| `crates/trace-cxx/src/lower.rs` | `178b6b775506ccf1fe3b01e135381c8795e95fdb` |
 
 Release binary SHA-256: `7170d3ebc92720f99dbd413901b0ddbb88246ddd15a32322ab48a92d95d1af67`.
 
@@ -4048,7 +4146,7 @@ in [C++ support](CXX.md#c-support-first-step) and
 
 The tested release reports `trace 0.1.0 (b67463b-dirty 2026-11-16)`.
 The production-source diff against `b67463b` (the five edited files under
-`trace-ir/src` and `trace-parse/src`, excluding documentation and CLI tests) has
+`trace-ir/src` and `trace-cxx/src`, excluding documentation and CLI tests) has
 SHA-256 `1e6837d37bd61cc0aa3e610d56cb5a42cb529355353f7a78583f8dd0e7e7b97b`.
 Release binary SHA-256:
 `cc9f26ac5e3c6d6f16717b21c34a15f0387f66d20b372c91e8283f383b77ea5c`.
@@ -4083,7 +4181,7 @@ rerun.
 
 The release reports `trace 0.1.0 (d0594be-dirty 2026-11-16)`. The production
 diff against `d0594be`, limited to `trace-ir/src/symbol.rs` and
-`trace-parse/src/lower.rs`, has SHA-256
+`trace-cxx/src/lower.rs`, has SHA-256
 `2d66589b81e91916bdc5f7dff15b66809a5e84c2e6c7b3147c68bef346204178`.
 Release binary SHA-256:
 `3bda092133f68df75281cc87bdf73d51b2e2a601eebbcb72bc07c1ab0573dcbe`.
@@ -4109,7 +4207,7 @@ pass. Fresh release jobs-8 analyses on pinned HDF, HiView and Camera pass all
 were not rerun.
 
 The release reports `trace 0.1.0 (df43f9f-dirty 2026-11-16)`. The
-`trace-parse/src/parse.rs` diff against `df43f9f` has SHA-256
+`trace-cxx/src/parse.rs` diff against `df43f9f` has SHA-256
 `a2d001330cc7e0a828f0c9e84efc3f663aa096658ab6eec6c30f2a3db9ba07be`.
 Release binary SHA-256:
 `12794542e2881056a82da7f268dc0e5229746a73de543f40cfc4eef66b59e18a`.
@@ -4166,7 +4264,7 @@ declarations. The release parser-only probe reports:
 | 4000 | 719 ms | 15.0 ms |
 | 8000 | 2476 ms | 22.7 ms |
 
-Reproduce with `cargo test --release -p trace-parse
+Reproduce with `cargo test --release -p trace-cxx
 qualified_member_pointer_scaling_probe -- --ignored --nocapture`. These are
 single local parser measurements. Two warmed full-pipeline jobs-1 runs of the
 final release take 56.6–57.4 ms for 4000 declarations and 97.8–99.5 ms for 8000;
@@ -4177,7 +4275,7 @@ workspace/all-target Clippy, formatting, whitespace and diagnostic-probe checks.
 Fresh release jobs-8 runs on pinned HDF, HiView and Camera pass all **165
 expectation checks**; every global center is unchanged. Other corpora were not
 rerun. The release reports `trace 0.1.0 (96017ac-dirty 2026-11-16)`.
-The combined `trace-parse/src/parse.rs` and `trace-parse/src/lower.rs` diff
+The combined `trace-cxx/src/parse.rs` and `trace-cxx/src/lower.rs` diff
 against `96017ac` has SHA-256
 `bc5fb838332a5ec62e93ec1945f9243b1ea1a7bfa0f546806118001c92648e3b`.
 Release binary SHA-256:
@@ -4209,7 +4307,7 @@ strict workspace/all-target Clippy, formatting, whitespace and diagnostic-probe
 checks. Fresh release jobs-8 runs on pinned HDF, HiView and Camera pass all
 **165 expectation checks**; every global center is unchanged. Other corpora
 were not rerun. The release reports `trace 0.1.0 (07d7a82-dirty 2026-11-16)`.
-The `trace-parse/src/lower.rs` diff against `07d7a82` has SHA-256
+The `trace-cxx/src/lower.rs` diff against `07d7a82` has SHA-256
 `5afaf98d66891499b83a62e813398cb9ac43f052594ffa6e1b1342bef9fdf172`.
 Release binary SHA-256:
 `4de38b45c4c0810a7c41f7c4b3aaedd54b5ce624a53de97d7e7e48835d481ffd`.
@@ -4233,7 +4331,7 @@ C++17 inputs include the thread reproducer with the real standard header.
 
 All **3103 workspace tests** pass (two manual probes ignored), along with
 strict workspace/all-target Clippy, formatting, whitespace and diagnostic-probe
-checks. The `trace-parse/src/lower.rs` diff against `e68a8ed` has SHA-256
+checks. The `trace-cxx/src/lower.rs` diff against `e68a8ed` has SHA-256
 `22692db92c08559e33b1694ac78275b8e555e69a37a7cc75bef7a00811ddfd39`.
 The release reports `trace 0.1.0 (e68a8ed-dirty 2026-11-16)`; binary SHA-256:
 `0d284208ac19b11c926b5b926694091f478f35693155d6ab4740a48d46e8a345`.
@@ -7435,7 +7533,7 @@ record payloads likewise overlap broader symbol-clone ownership figures.
    from camera's. Preserve the existing public builder's support for callers
    intending further merges: use an explicit terminal build path or option,
    and share the same finalization code with the retained-state path.
-   Source: [finalization](../crates/trace-parse/src/lower.rs),
+   Source: [finalization](../crates/trace-cxx/src/lower.rs),
    [release API](../crates/trace-ir/src/program.rs),
    [CLI lifecycle](../crates/trace-cli/src/main.rs) and
    [C API lifecycle](../crates/trace-capi/src/index.rs).
@@ -7482,7 +7580,7 @@ record payloads likewise overlap broader symbol-clone ownership figures.
    registration order. This is an alternative way to reduce retained merge
    state during TU merging; its savings overlap candidate 1 during finalization.
    Source: [MergeDedup](../crates/trace-ir/src/program.rs) and
-   [call registration](../crates/trace-parse/src/merge.rs).
+   [call registration](../crates/trace-cxx/src/merge.rs).
 
 5. **Intern repeated symbol spellings within the run.** Ability's callee-name
    strings reserve 17.9 MiB of payload capacity, while unique spellings total 1.7 MiB;
@@ -7519,7 +7617,7 @@ record payloads likewise overlap broader symbol-clone ownership figures.
   fallback probes; simply disabling caching risks repeated filesystem calls.
   This requires its own CPU and native-peak comparison.
   Source: [filesystem probes](../crates/trace-ir/src/paths.rs) and
-  [parallel graph scan](../crates/trace-parse/src/deps.rs).
+  [parallel graph scan](../crates/trace-cxx/src/deps.rs).
 - HDF's solver holds 2,642,015 points-to facts and the same number of reverse
   holder facts. Clone estimates are 34.2 MiB for points-to storage, 23.0 MiB for
   holders, 24.2 MiB for memory-cell sets and 13.4 MiB for membership bit mirrors.
@@ -7767,7 +7865,7 @@ scan becomes the next peak to address.
 
 ### Ownership probes on the current representation
 
-A separate copy of `trace-parse` under `/tmp` added observational probes at
+A separate copy of `trace-cxx` under `/tmp` added observational probes at
 the end of settling and after header lowering. It linked against the exact
 dependency artifacts of the rebuilt release crate. For each category, the
 probe held a bulk clone, measured the change in glibc allocated bytes, and
@@ -7862,7 +7960,7 @@ This is a synthetic demonstration, not a prediction of the ratio on a real
 compilation database. It ran separately from native baselines while the
 allocation profiler was active; its timing is deliberately not reported.
 
-The mechanism is visible in `trace-parse/src/configured.rs`: it collects
+The mechanism is visible in `trace-cxx/src/configured.rs`: it collects
 `Vec<ConfiguredUnits>` for the whole corpus, moves their `UnitIndex` values
 into another whole-family vector, and only then merges. Moving the vectors
 does not clone their payloads, but all units remain live while the final
@@ -9796,9 +9894,9 @@ This change fixes a bug where struct function-pointer fields were misclassified 
 
 ### Problem & Fix
 
-- In C++, struct function-pointer fields (e.g., `void (*handler)(int, uint32_t);` in `struct LevelHandler`) were misclassified as member functions because `member_decl_is_function` in `trace-parse/src/lower.rs` walked into the inner `function_declarator` without filtering out function-pointer declarators. This caused dummy function symbols (`"handler"`) to be registered in `program.symbols.functions`.
+- In C++, struct function-pointer fields (e.g., `void (*handler)(int, uint32_t);` in `struct LevelHandler`) were misclassified as member functions because `member_decl_is_function` in `trace-cxx/src/lower.rs` walked into the inner `function_declarator` without filtering out function-pointer declarators. This caused dummy function symbols (`"handler"`) to be registered in `program.symbols.functions`.
 - When an indirect member call (`obj->handler()`) failed field decomposition (e.g., due to casting from `void*`), AST lowering fell back to checking `resolve_function_named` with the bare field name (`"handler"`). It matched the dummy function symbol and flipped `is_direct` to `true`, producing an erroneous direct call edge. Furthermore, returning bare field names from `resolve_callee` caused `finalize_extern_callees` to synthesize bogus external functions.
-- In `trace-parse`, `member_decl_is_function` now filters out function pointer declarators via `is_function_pointer_declarator` and `declarator_is_pointer_to_fn` (including unwrapping `init_declarator`), ensuring function-pointer members are treated as pure data fields in struct layouts with `TypeDesc::FnPtr`.
+- In `trace-cxx`, `member_decl_is_function` now filters out function pointer declarators via `is_function_pointer_declarator` and `declarator_is_pointer_to_fn` (including unwrapping `init_declarator`), ensuring function-pointer members are treated as pure data fields in struct layouts with `TypeDesc::FnPtr`.
 - In `collect_call_at_node_inner`, field expressions (`x->f()`, `x.f()`) and subscript expressions (`arr[i]()`) are explicitly excluded from mutating into direct free function calls. `resolve_callee` preserves full field paths (`field_callee_text`, e.g. `"h->handler"`), preventing erroneous synthesis of external symbols.
 - Real-world impact: in OpenHarmony `resourceschedule_memmgr` (`services/memmgrservice/src/event/memory_pressure_observer.cpp`), `handlerInfo_->handler(...)` resolves indirectly without generating a direct call to a placeholder `handler` function.
 
@@ -9848,7 +9946,7 @@ referring to class member fields were dropped during AST lowering.
   parameters, and `"this"` was not recognized in `resolve_lvalue_var` or
   `resolve_expr_var`. Assignments to implicit and explicit `this` member variables
   were silently dropped.
-- In `trace-parse`, lowering now resolves implicit `this` member identifiers and
+- In `trace-cxx`, lowering now resolves implicit `this` member identifiers and
   array subscripts via `resolve_implicit_this_member`, emits stores through
   `emit_store_to_location`, searches base class hierarchies (`bases_of`), supports
   nested member paths (`inner_.val = p;`) in `decompose_field_path`, and models
@@ -11330,7 +11428,7 @@ checks pass with a fresh release build. The merge retains upstream analysis
 expectations and the attribute branch's measured diagnostic totals (HDF 1658,
 Camera 4859); no tolerance was widened. Formatting and preprocessor Clippy with
 `-D warnings` pass. Workspace Clippy succeeds with five warnings in unchanged
-`trace-parse` code (`explore.rs`, `gn_defines.rs`, and `lower.rs`).
+`trace-cxx` code (`explore.rs`, `gn_defines.rs`, and `lower.rs`).
 
 The adversarial follow-up found that an argument macro could close the attribute
 and insert a declaration before reopening it. A Clang-valid fixture demonstrated
@@ -12325,7 +12423,7 @@ types by exact `TypeId`. Loosening that comparison is the core of the fix, and e
 a way the loosened version was too loose.
 
 The fourth round's finding is the sharpest of them, because the wildcard it names was *inherited*
-rather than written: `same_type_shape` came out of `trace-parse`'s variant merge, where
+rather than written: `same_type_shape` came out of `trace-cxx`'s variant merge, where
 `TypeDesc::Unknown` matching anything is correct, and moving it into `trace-ir` for
 `register_function` carried the wildcard across without the guard that made it safe. The variant
 merge takes a candidate only when exactly one matches — `matching.next().filter(|_|
@@ -17475,9 +17573,9 @@ source-provenance regressions also pass.
 
 ```bash
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
-  cargo test -p trace-parse --test flow_origins
+  cargo test -p trace-cxx --test flow_origins
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
-  cargo test -p trace-parse --lib original_source_columns_are_unicode_aware_and_line_bounded
+  cargo test -p trace-cxx --lib original_source_columns_are_unicode_aware_and_line_bounded
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
   cargo test -p trace-db --lib operation_owner_batches_seek_the_exported_function_range_index
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
@@ -17819,7 +17917,7 @@ a fresh release build. Every recorded global remains at its existing HDF,
 HiView and Camera expectation center; neither expectations nor tolerances
 were changed. Formatting and whitespace checks pass. `cargo clippy
 --workspace --all-targets` exits 0 with one existing `collapsible_match`
-warning at `crates/trace-parse/src/lower.rs:9785` (also emitted for its test
+warning at `crates/trace-cxx/src/lower.rs:9785` (also emitted for its test
 build); that file is unchanged by this correction.
 
 ```bash
@@ -18716,7 +18814,7 @@ Validation for the final implementation: **2,257 workspace tests pass**,
 including tests for declaration parameter reuse, dependency globals, bounded
 preamble admission, consumed C/C++ variants, cross-TU callback flow, and
 standalone-header macro source positions. Formatting and whitespace checks
-pass. Library clippy checks for `trace-ir` and `trace-parse` pass with the two
+pass. Library clippy checks for `trace-ir` and `trace-cxx` pass with the two
 pre-existing `nonminimal_bool` and `collapsible_match` warnings allowed.
 
 To reproduce on an existing checkout with separately built binaries (use a
@@ -20373,7 +20471,7 @@ Cross-version equality is not established for this workload.
 Reproduce with an existing compilation database whose commands share one
 compiler configuration but use many `directory` values, comparing a pre-change
 binary against the current release build. Relative search entries still force
-one probe per directory and retain the existing [probe tests](../crates/trace-parse/src/compiler_includes.rs).
+one probe per directory and retain the existing [probe tests](../crates/trace-cxx/src/compiler_includes.rs).
 
 ### Canonical system preamble measurements
 

@@ -5,8 +5,8 @@ use crate::common;
 
 use common::*;
 use trace_analysis::{analyze, AnalysisResult, ResolutionKind};
+use trace_cxx::build_program;
 use trace_ir::Program;
-use trace_parse::build_program;
 
 analyzed_fixture!(thread_entry);
 

@@ -2,7 +2,7 @@ use crate::common;
 
 use common::*;
 use serde_json::json;
-use trace_parse::build_program_with_jobs;
+use trace_cxx::build_program_with_jobs;
 use trace_preproc::PreprocessOptions;
 
 #[cfg(unix)]

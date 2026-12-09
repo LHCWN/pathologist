@@ -245,6 +245,50 @@
         {"name": "scheduler transport helper has no matching IPC handler", "sql": "SELECT COUNT(*) FROM call_edges e JOIN functions c ON c.id=e.caller_fn_id WHERE c.name='OHOS::AAFwk::AbilitySchedulerProxy::SendTransactCmd' AND e.resolution='ipc'", "cmp": "exact", "value": 0},
         {"name": "scheduler operation retains its direct edge to SendTransactCmd", "sql": "SELECT COUNT(*) FROM call_sites s JOIN files f ON f.id=s.file_id JOIN functions c ON c.id=s.caller_fn_id JOIN call_edges e ON e.call_site_id=s.id JOIN functions t ON t.id=e.callee_fn_id WHERE f.path LIKE '%/services/abilitymgr/src/ability_scheduler_proxy.cpp' AND s.line=76 AND c.name='OHOS::AAFwk::AbilitySchedulerProxy::ScheduleAbilityTransaction' AND t.name='OHOS::AAFwk::AbilitySchedulerProxy::SendTransactCmd' AND e.resolution='direct'", "cmp": "exact", "value": 1}
       ]
+    },
+    "arkts": {
+      "name": "ability_ability_runtime (ArkTS)",
+      "repo": "https://github.com/openharmony/ability_ability_runtime.git",
+      "rev": "a0047a48162ef9b18dd403c14925058d506c3d0f",
+      "dir": "ability_ability_runtime_arkts",
+      "analyze_args": ["--languages", "ecma"],
+      "globals": {
+        "files": {"cmp": "exact", "value": 275},
+        "functions_total": {"cmp": "exact", "value": 4388},
+        "functions_defined": {"cmp": "exact", "value": 3014},
+        "functions_external": {"cmp": "exact", "value": 1374},
+        "edges_total": {"cmp": "exact", "value": 4928},
+        "edges_direct": {"cmp": "exact", "value": 820},
+        "edges_indirect": {"cmp": "exact", "value": 20},
+        "edges_external": {"cmp": "exact", "value": 4088},
+        "edges_ipc": {"cmp": "exact", "value": 0},
+        "diagnostics": {"cmp": "exact", "value": 0},
+        "public_functions_total": {"cmp": "exact", "value": 4388},
+        "public_edges_total": {"cmp": "exact", "value": 4928}
+      },
+      "sites": [
+        {"case": "Want.writeObjectToNative filters the blacklist", "caller": "writeObjectToNative", "line": 118, "resolution": "direct", "expected": 1}
+      ],
+      "probes": [
+        {"name": "ECMA modules", "sql": "SELECT COUNT(*) FROM modules", "cmp": "exact", "value": 275},
+        {"name": "ECMA imports", "sql": "SELECT COUNT(*) FROM imports", "cmp": "exact", "value": 705},
+        {"name": "ECMA exports", "sql": "SELECT COUNT(*) FROM exports", "cmp": "exact", "value": 367},
+        {"name": "ECMA classes", "sql": "SELECT COUNT(*) FROM classes", "cmp": "exact", "value": 300},
+        {"name": "ECMA interfaces", "sql": "SELECT COUNT(*) FROM interfaces", "cmp": "exact", "value": 133},
+        {"name": "ECMA enums", "sql": "SELECT COUNT(*) FROM enums", "cmp": "exact", "value": 69},
+        {"name": "ECMA type aliases", "sql": "SELECT COUNT(*) FROM type_aliases", "cmp": "exact", "value": 119},
+        {"name": "ECMA native declarations", "sql": "SELECT COUNT(*) FROM functions WHERE is_native=1", "cmp": "exact", "value": 525},
+        {"name": "ECMA module initializers", "sql": "SELECT COUNT(*) FROM functions WHERE kind='module_init'", "cmp": "exact", "value": 275},
+        {"name": "ECMA closures", "sql": "SELECT COUNT(*) FROM functions WHERE kind='closure'", "cmp": "exact", "value": 1177},
+        {"name": "ECMA exported functions", "sql": "SELECT COUNT(*) FROM functions WHERE is_exported=1", "cmp": "exact", "value": 1346},
+        {"name": "ECMA direct call edges", "sql": "SELECT COUNT(*) FROM call_edges WHERE resolution='direct'", "cmp": "exact", "value": 820},
+        {"name": "ECMA external call edges", "sql": "SELECT COUNT(*) FROM call_edges WHERE resolution='external'", "cmp": "exact", "value": 4088},
+        {"name": "ECMA imports with a resolved source module", "sql": "SELECT COUNT(*) FROM imports WHERE resolved_module_id IS NOT NULL", "cmp": "exact", "value": 414},
+        {"name": "ECMA native methods", "sql": "SELECT COUNT(*) FROM functions WHERE is_native=1 AND kind='method'", "cmp": "exact", "value": 320},
+        {"name": "Promise callback parameters retain unresolved call sites", "sql": "SELECT COUNT(*) FROM call_sites s WHERE s.callee_text IN ('resolve', 'reject') AND NOT EXISTS (SELECT 1 FROM call_edges e WHERE e.call_site_id=s.id)", "cmp": "exact", "value": 536},
+        {"name": "taskpool.execute external edges", "sql": "SELECT COUNT(*) FROM call_edges e JOIN functions t ON t.id=e.callee_fn_id WHERE t.name='taskpool.execute' AND e.resolution='external'", "cmp": "exact", "value": 370},
+        {"name": "module initialization requireNapi edges", "sql": "SELECT COUNT(*) FROM call_edges e JOIN functions c ON c.id=e.caller_fn_id JOIN functions t ON t.id=e.callee_fn_id WHERE c.name='<module>' AND t.name='requireNapi' AND e.resolution='external'", "cmp": "exact", "value": 57}
+      ]
     }
   }
 }

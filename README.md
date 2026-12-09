@@ -2,12 +2,13 @@
 
 # trace
 
-**trace** is a static analysis tool for C and C++ codebases. It runs a custom preprocessor, parses translation units with [tree-sitter](https://tree-sitter.github.io/), performs Andersen-style field-sensitive pointer analysis, and exports call graphs and interprocedural argument-flow facts to SQLite.
+**trace** is a static analysis tool for C/C++ codebases, with a separate ECMA (JavaScript/TypeScript/ArkTS) frontend. It runs a custom C/C++ preprocessor, parses C/C++ translation units and ECMA modules with [tree-sitter](https://tree-sitter.github.io/), performs Andersen-style field-sensitive pointer analysis, and exports call graphs and interprocedural argument-flow facts to SQLite.
 
 Typical uses:
 
 - Find **direct and indirect** call targets (function pointers, C++ member pointers, vtables, struct op tables). Member-pointer parsing, const/ref and variadic signatures, and value flow are described in [C++ parse-input normalization](docs/CXX.md#c-parse-input-normalization).
 - Trace **argument flow** from call-site actuals to callee formals.
+- Index JavaScript/TypeScript/ArkTS modules and build an intra-language call graph (ECMA frontend; see [docs/ECMA.md](docs/ECMA.md)).
 - Query results with **`trace inspect`**, ad-hoc SQL, or programmatic C API (**`trace-capi`**).
 
 Conditional expressions such as `flag ? alpha : beta` preserve both
@@ -104,7 +105,8 @@ report; see [conditional coverage reporting](docs/CONDITIONAL_COVERAGE.md).
 
 ### `trace analyze`
 
-Analyze every C/C++ file (`.c`, `.cpp`, `.cc`, `.cxx`) under `TARGET` and write results to SQLite.
+Analyze C/C++ (`.c`, `.cpp`, `.cc`, `.cxx`) and/or ECMA (`.ets`, `.ts`, `.js`)
+sources under `TARGET` and write results to SQLite.
 
 ```text
 trace analyze [OPTIONS] <TARGET>
@@ -112,8 +114,14 @@ trace analyze [OPTIONS] <TARGET>
 
 | Option | Description |
 |--------|-------------|
-| `<TARGET>` | Root directory to scan recursively for `*.c` / `*.cpp` / `*.cc` / `*.cxx` files. |
-| `-o`, `--output <PATH>` | Output database path. Default: `trace.db`. |
+| `<TARGET>` | Root directory to scan recursively for the selected source languages. |
+| `-o`, `--output <PATH>` | Output database path. Default: `trace.db`. For ECMA-only runs this is the ECMA database; C/C++-only runs keep the historical single-database format. |
+| `--languages <LIST>` | Comma-separated frontends: `cxx` (default), `ecma`, or `all`/`cxx,ecma`. ECMA-only runs write one ECMA database; mixed runs require `--bundle`. |
+| `--ecma-all` | Select C/C++ and ECMA and enable all implemented bridge passes. Requires `--bundle DIR`. |
+| `--bundle <DIR>` | Write the catalog and one database per selected language into `DIR`. |
+| `--link-ani` | Link ArkTS native declarations to C++ ANI registrations in a mixed bundle. See the [ANI demo](docs/ECMA.md#ani-linking-demo). |
+| `--link-napi` | Link ECMA calls to registered OpenHarmony NAPI functions in a mixed bundle. See the [NAPI demo](docs/ECMA.md#napi-linking-demo). |
+| `--ecma-api-root <DIR>` | Index an additional ECMA API directory. Repeat to add more roots. |
 | `--include <PATH>` | Add a preprocessor `#include` search path. Repeatable. |
 | `-D <NAME>` | Define preprocessor macro `NAME=1`. Repeatable. |
 | `-D <NAME=VALUE>` | Define macro with explicit value. Repeatable. Overrides the language predefines (`__cplusplus`, `__STDC_VERSION__`, `__STDC__`) when the name matches. |
@@ -430,7 +438,7 @@ trace inspect <DB> sequence (--function FN | --file SUBSTR --line N [--col C] [-
 
 In the text view, calls whose order the language leaves unspecified are
 grouped as `{ g(), h() }  (order unspecified)`; `↺` marks a back edge or a
-recursive call, `??` an unknown callee and `⊘` an omitted body.
+recursive call, `??` an unknown callee and `—` an omitted body.
 
 **Examples**
 
@@ -699,6 +707,10 @@ discover .c/.cpp → preprocess → parse → lower IR → build PAG → solve �
 | **Export** | Write SQLite (minimal by default). |
 
 Analysis is **may-analysis** (sound over-approximation): if a call target is possible, it may appear as an edge.
+
+### ECMA satellite frontend
+
+`trace analyze ./project --languages ecma -o js.db` indexes JavaScript, TypeScript and ArkTS and writes their intra-language call graph. Add `--ecma-api-root ./sdk/api` to index an API directory. A mixed run uses `--languages cxx,ecma --bundle DIR` and writes separate language databases with a catalog. See [ECMA analysis and roadmap](docs/ECMA.md).
 
 Header-function identity and visibility follow the
 [shared header function rules](docs/ANALYSIS.md#shared-header-functions).
@@ -989,19 +1001,22 @@ ORDER BY e.kind, entry.name;
 ```
 crates/
   trace-preproc/   Custom C preprocessor (#include, #define, conditionals)
-  trace-parse/     tree-sitter parsing, IR lowering, TU merge
-  trace-ir/        Shared IR (types, symbols, flow constraints)
+  trace-cxx/       C/C++ frontend (one of several): parsing, IR lowering, TU merge
+  trace-ecma/      JavaScript/TypeScript/ArkTS satellite frontend
+  trace-pipeline/  Configurable frontend/analysis/bridge composition
+  trace-ir/        Shared IR (types, symbols, flow constraints, source languages)
   trace-analysis/  PAG construction, Andersen solver, call graph
   trace-db/        SQLite schema and export
   trace-capi/      C ABI wrapper library (`libtrace_capi`) and C header (`trace.h`)
   trace-cli/       `trace` binary (`analyze`, `inspect`)
   trace-merge/     Cross-repository database merger & callgraph reconstruction (`trace-merge`)
-docs/              Design docs (architecture, analysis, preprocessor, schema)
-tests/fixtures/    Integration test C corpora
+docs/              Design docs (architecture, analysis, ECMA frontend, preprocessor, schema)
+tests/fixtures/    Integration test corpora
 ```
 
 ## Limitations
 
+- **ECMA satellite frontend** - `.ets` / `.ts` / `.js` indexing, intra-language call graph, module/class/namespace resolution, closures, ECMA database export and CLI language/bundle selection are implemented. Mixed bundles can enable the ANI and NAPI registration passes with `--link-ani` and `--link-napi`. LSP/inspect bundle readers, `trace-merge` ECMA support and full ArkUI builder-tree lowering are planned. See [docs/ECMA.md](docs/ECMA.md).
 - **C++ first step** — namespaces (qualified variables and static data members included; see [Canonical variable identity](docs/ANALYSIS.md#canonical-variable-identity)), overloads (arity), classes/virtual dispatch (including virtual bases), `final` class/method devirtualization, ctors/dtors (constructors also for objects built by `std::make_shared` / `std::make_unique` / `sptr<T>::MakeSptr`; see [Factory construction](docs/CXX.md#factory-construction); member-initializer construction retains aggregate subobjects, constant and unknown array bounds, default initialization after inherited construction, cv/ref constructor distinctions and implicit copy/move subobject calls, following constructor declarations and reference-binding rules under [Ctors / dtors](docs/CXX.md#c-support-first-step)), implicit `this->method()`, smart-pointer unwrap through a declared `operator->` (`shared_ptr`, and OHOS `sptr`/`RefPtr` or HDI `AutoPtr` alike, the wrapper keeping its own members for `.`) or, for a wrapper whose body is not in the tree, through its single class argument, bodyless `std::shared_ptr<T>::get()` / `std::unique_ptr<T>::get()` pointee aliases (see [Smart-pointer unwrap](docs/IR.md#smart-pointer-unwrap)), `auto` locals typed from declared return types and smart-pointer factories (including parenthesized single-expression initializers such as `auto self(shared_from_this());`, see [C++ parse-input normalization](docs/CXX.md#c-parse-input-normalization)), and callables (`std::function`, lambdas, `operator()`) are modeled; type-based overload ranking and templates beyond name-stripping are not (see [C++ support](docs/CXX.md)). Next slices from hiview: [docs/CPP_ROADMAP.md](docs/CPP_ROADMAP.md).
 - **May-analysis** — indirect calls can list multiple targets; absence of an edge does not prove unreachability.
 - **IDL subset** — service IDL and HDI omitted-return methods are supported for C++ IPC declarations. Imported type layouts and generator options are not reconstructed; unsupported syntax and generated-header collisions remain visible as diagnostics. See [IDL-generated interfaces](docs/CXX.md#idl-generated-interfaces) for the supported mappings and limits.
@@ -1014,11 +1029,14 @@ tests/fixtures/    Integration test C corpora
 
 ## Further reading
 
-- [Architecture](docs/ARCHITECTURE.md)
+- [System architecture](docs/SYSTEM_ARCHITECTURE.md)
+- [C/C++ pipeline architecture](docs/ARCHITECTURE.md)
 - [Analysis overview](docs/ANALYSIS.md)
 - [IR facts](docs/IR.md)
 - [Pointers and solver](docs/POINTERS.md)
 - [C++ support](docs/CXX.md)
+- [Language extensions: core and satellites](docs/LANGUAGE_EXTENSIONS.md)
+- [JavaScript/TypeScript/ArkTS frontend](docs/ECMA.md)
 - [Function models](docs/MODELS.md)
 - [User-facing analysis features](docs/USAGE.md)
 - [FAQ and recommendations](docs/FAQ.md)
