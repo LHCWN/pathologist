@@ -1,8 +1,13 @@
 # Architecture
 
+For the multi-frontend system view (frontends, `trace-pipeline`, analyses,
+bridges and the database bundle), see
+[SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md). This document details the
+C/C++ indexing pipeline.
+
 ## Overview
 
-trace analyzes a directory of C/C++ translation units (`.c` / `.cpp` files), builds a merged whole-program IR, runs Andersen-style pointer analysis, and exports call graphs and argument-flow edges to SQLite.
+trace analyzes C/C++ translation units (`.c` / `.cpp` files) through `trace-cxx`, builds a merged whole-program IR, runs Andersen-style pointer analysis, and exports call graphs and argument-flow edges to SQLite. C/C++ remains the primary program model; `trace-ecma` is an optional satellite frontend for JavaScript/TypeScript/ArkTS. `trace-pipeline` composes the primary C/C++ program, optional satellites, per-language analyses and planned late-link/export stages; the C/C++ core is not reshaped around satellites.
 
 The pipeline is **strictly phased**: each stage has a narrow input/output contract and can be tested independently.
 
@@ -13,7 +18,7 @@ flowchart LR
   Discover[Discover .c / .cpp / headers]
   Graph[IncludeGraph]
   Preproc[trace-preproc]
-  Parse[trace-parse per TU]
+  Parse[trace-cxx per TU]
   Merge[merge_unit_index]
   IR[Program]
   PAG[trace-analysis Pag]
@@ -29,13 +34,15 @@ flowchart LR
 
 | Stage | Crate | Input | Output |
 |-------|-------|-------|--------|
-| Discover | `trace-parse` | Root directory | Lists of `.c`/`.cpp` and header paths |
-| Include graph | `trace-parse` | File lists | `IncludeGraph` (deps, include dirs, preprocess set) |
+| Discover | `trace-cxx` | Root directory | Lists of `.c`/`.cpp` and header paths |
+| Include graph | `trace-cxx` | File lists | `IncludeGraph` (deps, include dirs, preprocess set) |
 | Preprocess | `trace-preproc` | Source file + options | Expanded source string + `LineMap` |
-| Parse + lower | `trace-parse` | Preprocessed TU | `UnitIndex` (symbols, types, flow, call sites) |
-| Merge | `trace-parse` | Per-TU indices | Single `Program` |
+| Parse + lower | `trace-cxx` | Preprocessed TU | `UnitIndex` (symbols, types, flow, call sites) |
+| Merge | `trace-cxx` | Per-TU indices | Single `Program` |
 | Analyze | `trace-analysis` | `Program` | `Pag` + `AnalysisResult` |
-| Export | `trace-db` | Program + analysis | SQLite v7 |
+| Export | `trace-db` | Program + analysis | SQLite v9 for C/C++; ECMA schema/bundle for satellites |
+| ECMA satellite discover + parse + lower | `trace-ecma` | `.ets` / `.ts` / `.js` tree | `EcmaOutput` (satellite `Program` + `EcmaFacts`) |
+| Multi-language composition | `trace-pipeline` | Primary C/C++, optional satellites, per-language analyses, late links | primary program, satellite artifacts, analysis records; database bundle and CLI selection |
 
 The pipeline is also exposed programmatically via `trace-capi` (`libtrace_capi`), providing a C ABI (`crates/trace-capi/include/trace.h`) for indexing and database inspection.
 
@@ -65,10 +72,16 @@ flowchart BT
   CAPI[trace-capi]
   DB[trace-db]
   Analysis[trace-analysis]
-  Parse[trace-parse]
+  Pipeline[trace-pipeline]
+  Ecma[trace-ecma]
+  Parse[trace-cxx]
   Preproc[trace-preproc]
   IR[trace-ir]
 
+  Pipeline --> Parse
+  Pipeline --> Ecma
+  Pipeline --> Analysis
+  Ecma --> IR
   Merge --> DB
   LSP --> DB
   LSP --> IR
@@ -92,9 +105,11 @@ flowchart BT
 |-------|----------------|
 | `trace-ir` | IDs, types, symbol table, `FlowConstraint`, `ReturnFlow`, `Program` |
 | `trace-preproc` | Lexer, directives, macro expansion, `LineMap` |
-| `trace-parse` | Discovery, include graph, tree-sitter parse, IR lowering, TU merge, compilation commands |
+| `trace-cxx` | Discovery, include graph, tree-sitter C/C++ parse, IR lowering, TU merge, compilation commands |
+| `trace-ecma` | ECMA satellite frontend: discovery, `tree-sitter-arkts` parse, module resolution, IR lowering and `EcmaFacts` (skeleton; [ECMA.md](ECMA.md)) |
+| `trace-pipeline` | Configurable frontend/analysis/bridge composition; frontends do not depend on it |
 | `trace-analysis` | PAG build, Andersen solver, on-the-fly call graph, arg-flow extraction, IPC bridges |
-| `trace-db` | SQLite schema, minimal/full export |
+| `trace-db` | SQLite schema, minimal/full C/C++ export, ECMA database and bundle export |
 | `trace-capi` | C ABI library (`libtrace_capi`), C header (`trace.h`), indexing and inspect FFI |
 | `trace-cli` | `analyze`, `inspect`, reporting examples |
 | `trace-merge` | Cross-repository database merger & callgraph reconstruction (`trace-merge`) |
@@ -118,7 +133,7 @@ After merge, `Program` contains:
 | `final_classes` | Classes marked `final` to prune CHA hierarchy traversal |
 | `namespaces` | Qualified names of the C++ namespaces opened, merged from headers so a unit knows the namespaces they open |
 
-Lowering (`trace-parse/src/lower.rs`) walks tree-sitter ASTs and emits **flow constraints** — not a full statement-level CFG.
+Lowering (`trace-cxx/src/lower.rs`) walks tree-sitter ASTs and emits **flow constraints** — not a full statement-level CFG.
 
 ## Analysis artifacts
 
@@ -195,14 +210,15 @@ flowchart TD
 | Change | Where |
 |--------|-------|
 | Preprocessor directive/macro | `trace-preproc` |
-| New C/C++ construct / flow fact | `trace-parse/src/lower.rs`, `trace-ir/src/flow.rs` |
+| New C/C++ construct / flow fact | `trace-cxx/src/lower.rs`, `trace-ir/src/flow.rs` |
 | New PAG constraint | `ConstraintKind` in `trace-analysis`, handler in `pag.rs` + `solver.rs` |
 | Return / call semantics | `ReturnFlow`, `CallReturn`, `pag.expand_return_flows` |
 | Libc summary / function model | `trace-analysis/src/summaries.rs` |
+| ECMA/ArkTS lowering or module resolution | `trace-ecma/src/`, [ECMA.md](ECMA.md) |
 | SQLite column/table | `trace-db/src/schema.rs`, `export.rs`, `docs/SQLITE_SCHEMA.md` |
 | C API functions / FFI exports | `crates/trace-capi/src/`, `crates/trace-capi/include/trace.h`, `docs/CAPI.md` |
 | Cross-repository callgraph merge | `crates/trace-merge/src/lib.rs`, `trace-merge` |
-| Compilation database support | `trace-parse/src/compile_commands.rs`, `configured.rs` |
-| Dependency root handling | `trace-parse/src/lib.rs`, `configured.rs`, `merge.rs`, `trace-db/src/inspect.rs` |
+| Compilation database support | `trace-cxx/src/compile_commands.rs`, `configured.rs` |
+| Dependency root handling | `trace-cxx/src/lib.rs`, `configured.rs`, `merge.rs`, `trace-db/src/inspect.rs` |
 
 See [ANALYSIS.md](ANALYSIS.md) for algorithm details and [AGENTS.md](../AGENTS.md) for contributor invariants.

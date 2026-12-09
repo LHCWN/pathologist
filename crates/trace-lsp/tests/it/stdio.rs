@@ -73,8 +73,7 @@ fn stdio_lifecycle_call_hierarchy_and_errors() {
     .unwrap();
     let db = scratch.path().join("analysis.db");
     let program =
-        trace_parse::build_program(scratch.path(), &trace_preproc::PreprocessOptions::new())
-            .unwrap();
+        trace_cxx::build_program(scratch.path(), &trace_preproc::PreprocessOptions::new()).unwrap();
     let (pag, analysis) = trace_analysis::analyze(&program);
     trace_db::export_to_sqlite(
         &program,
@@ -201,8 +200,7 @@ fn exit_before_shutdown_has_failure_status() {
     std::fs::write(source, "void function(void) {}\n").unwrap();
     let db = scratch.path().join("analysis.db");
     let program =
-        trace_parse::build_program(scratch.path(), &trace_preproc::PreprocessOptions::new())
-            .unwrap();
+        trace_cxx::build_program(scratch.path(), &trace_preproc::PreprocessOptions::new()).unwrap();
     let (pag, analysis) = trace_analysis::analyze(&program);
     trace_db::export_to_sqlite(
         &program,

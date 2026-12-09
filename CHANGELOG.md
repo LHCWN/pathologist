@@ -4,6 +4,24 @@ All notable changes to `trace` are documented in this file.
 
 ## Unreleased
 
+### Add ECMA analysis, SQLite bundles, and ANI linking
+
+`trace analyze --languages ecma` now writes a queryable ECMA database
+(`files`, `modules`, `imports`, `exports`, `classes`, interfaces, enums, type
+aliases, functions, call sites, call edges and diagnostics).
+`--languages cxx,ecma --bundle DIR` writes the `trace.meta.db`,
+`trace.cxx.db` and `trace.ecma.db` bundle; the metadata database records
+language database identities and ECMA export ownership. Use
+`--ecma-api-root DIR` to include additional API sources. C/C++-only runs keep the historical single-database
+output. The `arkts` corpus in `scripts/eval_expected.json` pins the ArkTS module/declaration
+counts, call-edge resolutions and representative import/native/module-init
+probes on `ability_ability_runtime`.
+
+Use `--link-ani` on a mixed bundle to connect ArkTS native declarations
+to explicitly registered C++ implementations. The catalog retains
+synthetic bridge edges and original registration sites. See the
+[runnable ANI demo](docs/ECMA.md#ani-linking-demo).
+
 ### Cover standard headers behind external headers in the canonical prelude
 
 The canonical preamble scan read only project sources and headers. A standard
@@ -171,7 +189,7 @@ among same-named interface and service overloads, so
 `AbilityManagerService::StartAbility` overload instead of every overload at
 once. When derived classes define only a different overload, a matching
 ancestor is preferred; the concrete implementation remains when neither side
-matches. Handler-name tiers keep their documented `m �- n`
+matches. Handler-name tiers keep their documented `m × n`
 may-set. See [OpenHarmony IPC bridges](docs/MODELS.md#openharmony-ipc-bridges).
 
 ### Preserve files and directory context during system-header indexing
@@ -1312,7 +1330,7 @@ from an out-of-tree template now reach the classes they name.
 
 - **Member function pointer declarator classification**: Struct function-pointer
   fields (such as `void (*handler)(int, uint32_t);` in C++ `struct LevelHandler`)
-  are data fields, not member functions. `member_decl_is_function` in `trace-parse`
+  are data fields, not member functions. `member_decl_is_function` in `trace-cxx`
   now checks `is_function_pointer_declarator` and `declarator_is_pointer_to_fn`
   (including unwrapping `init_declarator`), preventing function-pointer fields from
   being misclassified as member functions and registered in `program.symbols.functions`.

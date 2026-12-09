@@ -2,8 +2,8 @@ use crate::common;
 
 use common::*;
 use trace_analysis::{analyze, ResolutionKind};
+use trace_cxx::build_program;
 use trace_db::open_db;
-use trace_parse::build_program;
 use trace_preproc::PreprocessOptions;
 
 #[test]
@@ -809,7 +809,7 @@ fn preprocess_diagnostics_are_deduplicated_and_deterministic_across_jobs() {
 
     let mut baseline = None;
     for jobs in [1, 4] {
-        let program = trace_parse::build_program_with_jobs(root, &PreprocessOptions::new(), jobs)
+        let program = trace_cxx::build_program_with_jobs(root, &PreprocessOptions::new(), jobs)
             .expect("build");
         let mut rows = diagnostic_rows(&program);
         rows.sort();
@@ -910,7 +910,7 @@ fn write_discovery_tree(root: &std::path::Path, extension: impl Fn(usize) -> &'s
 fn assert_discovery_is_serial(root: &std::path::Path, expected: &[&str]) {
     let mut baseline = None;
     for jobs in [1, 2, 4, 8] {
-        let program = trace_parse::build_program_with_jobs(root, &PreprocessOptions::new(), jobs)
+        let program = trace_cxx::build_program_with_jobs(root, &PreprocessOptions::new(), jobs)
             .expect("build");
         let built = format!(
             "{:?}\n{:?}\n{:?}\n{:?}\n{:?}",

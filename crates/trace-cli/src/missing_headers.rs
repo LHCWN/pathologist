@@ -108,7 +108,7 @@ pub(super) struct IncludeCandidates {
     // Recheck rejected roots: earlier retries can change their precedence.
     // Suppress only identical reports, not subsequent conflict validation.
     reported_conflicts: BTreeSet<String>,
-    include_searches: trace_parse::CompilationIncludeSearches,
+    include_searches: trace_cxx::CompilationIncludeSearches,
 }
 
 impl IncludeCandidates {

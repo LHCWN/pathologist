@@ -13,7 +13,7 @@ fn build_program(files: &[(&str, &str)]) -> Program {
         fs::write(path, text).unwrap();
     }
     let opts = PreprocessOptions::new().with_include(scratch.path().to_path_buf());
-    trace_parse::build_program_with_jobs(scratch.path(), &opts, 1).unwrap()
+    trace_cxx::build_program_with_jobs(scratch.path(), &opts, 1).unwrap()
 }
 
 fn build(files: &[(&str, &str)]) -> (Program, AnalysisResult) {
@@ -260,7 +260,7 @@ fn dependency_declared_wrapper_keeps_its_pointee() {
     let opts = PreprocessOptions::new()
         .with_include(sdk.clone())
         .with_dep(&sdk);
-    let p = trace_parse::build_program(&root, &opts).unwrap();
+    let p = trace_cxx::build_program(&root, &opts).unwrap();
     let (_, a) = analyze(&p);
     for caller in ["OHOS::use", "OHOS::chain"] {
         assert!(has_any_edge(&p, &a, caller, "OHOS::Item::Run"), "{caller}");
@@ -295,8 +295,7 @@ fn ipc_summary_final_metadata_does_not_cross_provider_images() {
     .unwrap();
     let mut previous = None;
     for jobs in [1, 4] {
-        let p =
-            trace_parse::build_program_with_jobs(root, &PreprocessOptions::new(), jobs).unwrap();
+        let p = trace_cxx::build_program_with_jobs(root, &PreprocessOptions::new(), jobs).unwrap();
         let (_, a) = crate::common::analyze_with_datashare_summary(&p);
         let mut bridges: Vec<_> = a
             .call_edges

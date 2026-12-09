@@ -1,6 +1,6 @@
 use std::path::Path;
 use trace_analysis::analyze;
-use trace_parse::build_program;
+use trace_cxx::build_program;
 use trace_preproc::PreprocessOptions;
 
 fn main() {

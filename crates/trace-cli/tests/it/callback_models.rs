@@ -4,7 +4,7 @@ use crate::common;
 
 use common::*;
 use trace_analysis::{analyze_with_options, AnalyzeOptions, FnModelSet, ResolutionKind};
-use trace_parse::build_program;
+use trace_cxx::build_program;
 
 analyzed_fixture!(cpp_ctor_callback);
 

@@ -37,7 +37,7 @@
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use trace_parse::{discover_source_files, is_cpp_header_path, is_cpp_path, IncludeGraph};
+use trace_cxx::{discover_source_files, is_cpp_header_path, is_cpp_path, IncludeGraph};
 use trace_preproc::{
     preprocess_file, ArmOutcome, ConditionalArm, ConditionalChain, Language, PreprocessOptions,
 };

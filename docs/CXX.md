@@ -1287,7 +1287,7 @@ produce the same edges).
 Constructor and destructor sites of automatic C++ objects (#186). This
 section is the authoritative statement of the rules; lowering
 (`emit_automatic_lifecycle`, `lifecycle_members`, `lower_statement_local` in
-`trace-parse/src/lower.rs`), tests and reports link here.
+`trace-cxx/src/lower.rs`), tests and reports link here.
 
 - **Which members run.** For a class whose own members of the kind
   include a user-provided one, those members: its destructor, or its
@@ -1545,7 +1545,7 @@ such as calls returning pairs, remains a follow-up.
 Objects built by a smart-pointer factory (#192). This section is the
 authoritative statement of the rule; lowering (`factory_constructed_class`,
 `emit_factory_construction` and the `construct_on_heap` it shares with
-`new T(args)`, `trace-parse/src/lower.rs`), tests
+`new T(args)`, `trace-cxx/src/lower.rs`), tests
 (`tests/fixtures/cpp_factory_ctor`) and reports link here.
 
 - **Recognised factories.** `std::make_shared<T>(args)`,
@@ -1980,7 +1980,7 @@ grammar upgrade.
 The pinned tree-sitter C++ grammar (tree-sitter-cpp 0.23.4) rejects a few
 standard or GNU spellings. Rather than fork the grammar, the parse input of a
 C++ translation unit is rewritten in place before parsing
-(`normalize_cpp_parse_syntax` in `trace-parse/src/parse.rs`), after the
+(`normalize_cpp_parse_syntax` in `trace-cxx/src/parse.rs`), after the
 dependency-only pass (`normalize_dependency_cpp_syntax`, see
 [Compilation databases](USAGE.md#compilation-databases-62)). Adaptations preserve byte
 lengths and CR/LF (usually by blanking bytes; virtual insertions described

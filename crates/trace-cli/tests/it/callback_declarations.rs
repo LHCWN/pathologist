@@ -1,8 +1,8 @@
 //! #219: named callback parameters and standalone callback declarations.
 use crate::common::*;
 use trace_analysis::{analyze, ResolutionKind};
+use trace_cxx::{build_program, build_program_with_jobs};
 use trace_ir::{Linkage, StorageClass, TypeDesc};
-use trace_parse::{build_program, build_program_with_jobs};
 
 #[test]
 fn recovered_declarations_walk_array_bounds_but_not_prototype_parameters() {

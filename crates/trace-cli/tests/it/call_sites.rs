@@ -421,7 +421,7 @@ fn conditional_deep_unknown_types_preserve_callback_targets() {
     std::fs::write(dir.path().join("main.c"), format!(
         "typedef void (*Callback)(void);\nvoid alpha(void) {{}}\nvoid beta(void) {{}}\nvoid deep(int c) {{ Callback f = {expression}; f(); }}\n"
     )).unwrap();
-    let program = trace_parse::build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let program = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).unwrap();
     assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
     let (_, analysis) = trace_analysis::analyze(&program);
     let targets: std::collections::BTreeSet<_> = analysis
@@ -1894,7 +1894,7 @@ fn conditional_parenthesized_global_aggregates_complete_defaults_in_cpp20() {
     let root = dir.path();
     std::fs::write(root.join("compile_commands.json"),serde_json::json!([{"directory":root,"file":"main.cpp","arguments":["c++","-std=c++20","-c","main.cpp"]}]).to_string()).unwrap();
     let program =
-        trace_parse::build_program_with_jobs(root, &trace_preproc::PreprocessOptions::new(), 1)
+        trace_cxx::build_program_with_jobs(root, &trace_preproc::PreprocessOptions::new(), 1)
             .unwrap();
     assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
     let (_, analysis) = trace_analysis::analyze(&program);
@@ -1920,7 +1920,7 @@ fn conditional_declared_reference_getters_survive_header_function_dependency_fil
                 "#include \"h.h\"\nvoid alpha() {} void caller() { (*thirteen_header_p)(); }",
             ),
         ]);
-        let p = trace_parse::build_program_with_jobs(dir.path(), &default_opts(dir.path()), jobs)
+        let p = trace_cxx::build_program_with_jobs(dir.path(), &default_opts(dir.path()), jobs)
             .unwrap();
         assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
         let (_, a) = trace_analysis::analyze(&p);
@@ -1982,7 +1982,7 @@ fn conditional_default_getter_expressions_survive_shared_headers_without_eager_e
             ("main.cpp","#include \"h.h\"\nvoid alpha() {} F *p=&Defaults::get(); void caller() { (*p)(); }"),
             ("second.cpp","#include \"h.h\"\nF *q=&Defaults::get(); void second() { (*q)(); }"),
         ]);
-        let p = trace_parse::build_program_with_jobs(dir.path(), &default_opts(dir.path()), jobs)
+        let p = trace_cxx::build_program_with_jobs(dir.path(), &default_opts(dir.path()), jobs)
             .unwrap();
         assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
         let (_, a) = trace_analysis::analyze(&p);
@@ -2031,7 +2031,7 @@ fn conditional_selector_materialization_honors_the_ast_depth_bound() {
         );
         let dir = scratch(&[("main.cpp", &source)]);
         let p =
-            trace_parse::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1).unwrap();
+            trace_cxx::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1).unwrap();
         let (_, a) = trace_analysis::analyze(&p);
         assert!(has_any_edge(&p, &a, "caller", "alpha"), "depth {depth}");
         if depth < 512 {
@@ -2167,7 +2167,7 @@ fn conditional_ordinary_defaults_survive_shared_header_and_definition_merges() {
             ),
             ("take.cpp", "#include \"h.h\"\nvoid take(F f){f();} void Member::run(F f){f();} Constructed::Constructed(F f){f();}"),
         ]);
-        let p = trace_parse::build_program_with_jobs(dir.path(), &default_opts(dir.path()), jobs)
+        let p = trace_cxx::build_program_with_jobs(dir.path(), &default_opts(dir.path()), jobs)
             .unwrap();
         assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
         let (_, a) = trace_analysis::analyze(&p);
@@ -2196,7 +2196,7 @@ fn conditional_nested_default_calls_keep_each_caller_and_dependency_ownership() 
             if dependency {
                 opts.dep_roots.push(dir.path().join("dep"));
             }
-            let p = trace_parse::build_program_with_jobs(dir.path(), &opts, jobs).unwrap();
+            let p = trace_cxx::build_program_with_jobs(dir.path(), &opts, jobs).unwrap();
             assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
             let (_, a) = trace_analysis::analyze(&p);
             assert!(has_any_edge(&p, &a, "take", "alpha"));
@@ -2305,7 +2305,7 @@ fn conditional_default_calls_mark_unmodeled_sequencing_at_the_host() {
         ("callbacks.cpp", "void alpha() {} void beta() {}"),
     ]);
     let opts = default_opts(dir.path()).with_call_sequencing(true);
-    let p = trace_parse::build_program_with_jobs(dir.path(), &opts, 1).unwrap();
+    let p = trace_cxx::build_program_with_jobs(dir.path(), &opts, 1).unwrap();
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
     let caller = p.symbols.resolve_function("six_default_sequence").unwrap();
     let host = p
@@ -2357,7 +2357,7 @@ fn conditional_address_and_decay_walks_honor_the_shared_depth_bound() {
             };
             let source=format!("using F=void(*)();void alpha(){{}}void beta(){{}}void caller(bool c){{{declarations} F*p={value};(*p)();}}");
             let dir = scratch(&[("main.cpp", &source)]);
-            let p = trace_parse::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1)
+            let p = trace_cxx::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1)
                 .unwrap();
             let (_, a) = trace_analysis::analyze(&p);
             assert!(
@@ -2392,7 +2392,7 @@ fn conditional_function_designator_categories_honor_the_depth_bound() {
         let source=format!("void alpha(){{}}void beta(){{}}decltype(auto) get(bool c){{return {expression};}} using F=void(*)(); void caller(bool c){{F f=&get(c);f();}}");
         let dir = scratch(&[("main.cpp", &source)]);
         let p =
-            trace_parse::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1).unwrap();
+            trace_cxx::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1).unwrap();
         if depth < 512 {
             assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
             let (_, a) = trace_analysis::analyze(&p);
@@ -2447,7 +2447,7 @@ fn conditional_block_defaults_keep_visible_declarations_and_call_snapshots() {
     assert_conditional_callbacks(&[("FiveBlock::take", &["beta"])]);
     let source="using F=void(*)();void alpha(){}void beta(){}void gamma_(){} void take(F f=alpha);\nvoid caller(){take();\n{void take(F f=beta);take();\n{void take(F f=gamma_);take(); ::take();}\ntake();}\ntake();\n{void take(F f=gamma_);take();}\n}\nvoid take(F f){f();}";
     let dir = scratch(&[("main.cpp", source)]);
-    let p = trace_parse::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1).unwrap();
+    let p = trace_cxx::build_program_with_jobs(dir.path(), &default_opts(dir.path()), 1).unwrap();
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
     let (pag, a) = trace_analysis::analyze_with_options(
         &p,

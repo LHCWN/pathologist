@@ -1,7 +1,7 @@
 use crate::common::{fixture, has_edge, only_function};
 use trace_analysis::{analyze, ResolutionKind};
+use trace_cxx::{build_program_with_jobs, has_parse_errors, parse_source_with_lang, SourceLang};
 use trace_ir::Linkage;
-use trace_parse::{build_program_with_jobs, has_parse_errors, parse_source_with_lang, SourceLang};
 use trace_preproc::{preprocess_file, PreprocessOptions};
 
 #[test]

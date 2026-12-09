@@ -15,7 +15,7 @@ void assigned(void) { F cb; void *p; p = (void *)&cb; forward(p); cb(); }
 void control(void) { F cb; put((void *)&cb); cb(); }
 "#,
         )]);
-        let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+        let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
         assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
         let (_, analysis) = trace_analysis::analyze(&program);
         for caller in ["initialized", "assigned", "control"] {

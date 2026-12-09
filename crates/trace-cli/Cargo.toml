@@ -12,7 +12,9 @@ mimalloc = { workspace = true, optional = true }
 trace-analysis = { workspace = true }
 trace-db = { workspace = true }
 trace-ir = { workspace = true }
-trace-parse = { workspace = true }
+trace-cxx = { workspace = true }
+trace-ecma = { workspace = true }
+trace-pipeline = { workspace = true }
 trace-preproc = { workspace = true }
 anyhow.workspace = true
 clap.workspace = true

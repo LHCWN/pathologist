@@ -1,7 +1,7 @@
 //! #246: parser recovery and value flow are checked independently.
 use crate::common::*;
 use trace_analysis::{analyze_with_options, AnalyzeOptions, ResolutionKind};
-use trace_parse::build_program;
+use trace_cxx::build_program;
 
 #[test]
 fn inline_member_addresses_share_virtual_dispatch_with_local_values() {

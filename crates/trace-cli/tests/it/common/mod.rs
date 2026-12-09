@@ -33,7 +33,7 @@ macro_rules! analyzed_fixture {
             CACHE.get_or_init(|| {
                 let root = $crate::common::fixture(stringify!($name));
                 let program =
-                    trace_parse::build_program(&root, &$crate::common::default_opts(&root))
+                    trace_cxx::build_program(&root, &$crate::common::default_opts(&root))
                         .expect("build");
                 let (_pag, analysis) = trace_analysis::analyze(&program);
                 (program, analysis)
@@ -253,7 +253,7 @@ impl std::ops::Deref for TempDb {
 #[allow(dead_code)]
 pub fn analyze_source(files: &[(&str, &str)]) -> (Program, AnalysisResult) {
     let dir = scratch(files);
-    let program = trace_parse::build_program(dir.path(), &default_opts(dir.path())).expect("build");
+    let program = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).expect("build");
     let (_pag, analysis) = trace_analysis::analyze(&program);
     (program, analysis)
 }
