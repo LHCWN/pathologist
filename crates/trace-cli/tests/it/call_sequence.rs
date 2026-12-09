@@ -2192,7 +2192,7 @@ fn unevaluated_calls_are_tagged_and_never_resolved() {
         assert!(
             !program.flow.iter().any(|c| matches!(
                 c,
-                trace_ir::FlowConstraint::CallReturn { callee_name, .. } if callee_name == operator
+                trace_ir::FlowConstraint::CallReturn { callee_name, .. } if callee_name.as_ref() == operator
             )),
             "phantom `{operator}` return"
         );

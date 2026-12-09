@@ -1826,36 +1826,7 @@ fn merge_types(
         debug_assert_eq!(info.id.0 as usize, map.len());
         map.push(new_id);
     }
-    for (alias, desc) in src.all_aliases() {
-        if dst.resolve_alias(alias).is_none() {
-            dst.register_alias_ref_with_reference_kind(
-                alias,
-                desc,
-                src.alias_is_reference(alias),
-                src.alias_is_rvalue_reference(alias),
-            );
-            if let Some(cv) = src.alias_qualification(alias) {
-                dst.register_alias_qualification(alias, cv);
-            }
-        }
-        if let Some(spelling) = src
-            .alias_type_spelling(alias)
-            .filter(|_| dst.alias_type_spelling(alias).is_none())
-        {
-            dst.set_alias_type_spelling(alias, spelling);
-        }
-        if let Some(owner) = src
-            .alias_class_specialization(alias)
-            .filter(|_| dst.alias_class_specialization(alias).is_none())
-        {
-            dst.set_alias_class_specialization(alias, owner);
-        }
-        // The callable return category is independent of alias registration.
-        // Merge it monotonically even when an earlier unit supplied the name.
-        if src.alias_callable_returns_reference(alias) {
-            dst.set_alias_callable_reference(alias, true);
-        }
-    }
+    dst.merge_aliases(src);
     map
 }
 
@@ -2037,10 +2008,10 @@ fn remap_flow(
                         class: remap_type(*class, type_map),
                         name: name.clone(),
                     },
-                    ContainerOwner::Nested { parent, instance } => ContainerOwner::Nested {
-                        parent: Arc::new(remap_owner(parent, rv, type_map)),
-                        instance: instance.clone(),
-                    },
+                    ContainerOwner::Nested(nested) => ContainerOwner::nested(
+                        remap_owner(&nested.parent, rv, type_map),
+                        nested.instance.clone(),
+                    ),
                 }
             }
             FlowConstraint::ContainerElement {

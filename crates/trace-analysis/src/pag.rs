@@ -805,13 +805,6 @@ impl Pag {
         element: TypeId,
         target: Option<TargetId>,
     ) -> LocId {
-        fn owner_var(owner: &ContainerOwner) -> Option<VarId> {
-            match owner {
-                ContainerOwner::Variable(var) => Some(*var),
-                ContainerOwner::Field { .. } => None,
-                ContainerOwner::Nested { parent, .. } => owner_var(parent),
-            }
-        }
         fn owner_name(program: &Program, owner: &ContainerOwner) -> String {
             match owner {
                 ContainerOwner::Variable(var) => program.symbols.variable(*var).name.clone(),
@@ -822,12 +815,16 @@ impl Pag {
                     };
                     format!("{class}.{name}")
                 }
-                ContainerOwner::Nested { parent, instance } => {
-                    format!("{}[{instance}]", owner_name(program, parent))
+                ContainerOwner::Nested(nested) => {
+                    format!(
+                        "{}[{}]",
+                        owner_name(program, &nested.parent),
+                        nested.instance
+                    )
                 }
             }
         }
-        let var = owner_var(owner);
+        let var = owner.root_var();
         let name = owner_name(program, owner);
         let fn_id = var.and_then(|var| program.symbols.variable(var).fn_id);
         let desc = if let Some(owner) = fn_id {
@@ -915,29 +912,18 @@ impl Pag {
                                 class: program.types.tag_identity(*class),
                                 name: name.clone(),
                             },
-                            ContainerOwner::Nested { parent, instance } => ContainerOwner::Nested {
-                                parent: Arc::new(canonical_owner(program, parent)),
-                                instance: instance.clone(),
-                            },
-                        }
-                    }
-                    fn owner_target(
-                        program: &Program,
-                        owner: &ContainerOwner,
-                        dst: VarId,
-                    ) -> Option<TargetId> {
-                        match owner {
-                            ContainerOwner::Variable(var) => program.symbols.variable(*var).target,
-                            // Target merging scopes all retained variables,
-                            // including the temporary holding this cell's address.
-                            ContainerOwner::Field { .. } => program.symbols.variable(dst).target,
-                            ContainerOwner::Nested { parent, .. } => {
-                                owner_target(program, parent, dst)
-                            }
+                            ContainerOwner::Nested(nested) => ContainerOwner::nested(
+                                canonical_owner(program, &nested.parent),
+                                nested.instance.clone(),
+                            ),
                         }
                     }
                     let owner = canonical_owner(program, owner);
-                    let target = owner_target(program, &owner, *dst);
+                    // Field-owned cells use the target of their address temporary.
+                    let target = program
+                        .symbols
+                        .variable(owner.root_var().unwrap_or(*dst))
+                        .target;
                     let loc = *container_elements
                         .entry((target, owner.clone(), *element))
                         .or_insert_with(|| {

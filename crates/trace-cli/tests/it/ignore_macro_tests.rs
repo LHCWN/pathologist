@@ -391,7 +391,9 @@ void test_fn(CB *out_ptr) {
 
     // 1. No CallReturn or Store constraint for get_handler or LOG
     let has_flow = ignore_prog.flow.iter().any(|fc| match fc {
-        trace_ir::FlowConstraint::CallReturn { callee_name, .. } => callee_name == "get_handler",
+        trace_ir::FlowConstraint::CallReturn { callee_name, .. } => {
+            callee_name.as_ref() == "get_handler"
+        }
         trace_ir::FlowConstraint::Store { dst: _, src } => ignore_prog
             .symbols
             .variable(*src)

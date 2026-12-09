@@ -1038,7 +1038,7 @@ fn inner_container_viable(
         .split_once('<')
         .map_or(name.as_str(), |(class, _)| class);
     let model = ctx.container_models.get(class)?;
-    let synthetic = Elements::new(program, ctx, ContainerOwner::Variable(VarId(0)), element)?;
+    let synthetic = Elements::new(program, ctx, element, || ContainerOwner::Variable(VarId(0)))?;
     if node.cached_kind() == "compound_literal_expression" {
         let ty = node.cached_field("type")?;
         let spelling = type_spelling_node(program, ctx, source, ty)?;
@@ -2846,12 +2846,12 @@ impl Elements {
         // A recorded nested range binding names the referenced container's
         // element cell even when the loop variable is an explicit reference.
         if let Some(owner) = ctx.nested_container_owners.get(&var) {
-            return Self::new(program, ctx, owner.clone(), desc);
+            return Self::new(program, ctx, desc, || owner.clone());
         }
         if ctx.reference_vars.contains(&var) {
             return None;
         }
-        Self::new(program, ctx, ContainerOwner::Variable(var), desc)
+        Self::new(program, ctx, desc, || ContainerOwner::Variable(var))
     }
 
     fn for_receiver(
@@ -3007,22 +3007,17 @@ impl Elements {
         name: &str,
         desc: &TypeDesc,
     ) -> Option<Self> {
-        Self::new(
-            program,
-            ctx,
-            ContainerOwner::Field {
-                class,
-                name: name.into(),
-            },
-            desc,
-        )
+        Self::new(program, ctx, desc, || ContainerOwner::Field {
+            class,
+            name: name.into(),
+        })
     }
 
     fn new(
         program: &Program,
         ctx: &LowerContext,
-        owner: ContainerOwner,
         desc: &TypeDesc,
+        owner: impl FnOnce() -> ContainerOwner,
     ) -> Option<Self> {
         let TypeDesc::Struct { name, .. } = desc else {
             return None;
@@ -3032,22 +3027,28 @@ impl Elements {
         // element cell across spellings. Check the exact key first: rebuilding
         // the canonical spelling is expensive for deeply nested types.
         let canonical;
-        let instance = if program.types.template_element(name).is_some() {
-            name.as_str()
+        let (instance, element) = if let Some(element) = program.types.template_element(name) {
+            (name.as_str(), element)
         } else {
-            canonical = canonical_specialization(program, ctx, name);
-            if program.types.template_element(&canonical).is_some() {
-                canonical.as_str()
-            } else {
+            let spelling = without_leading_cv(name.trim()).trim();
+            // An ordinary class can become a specialization only through an alias.
+            if !spelling.contains('<')
+                && program.types.alias_type_spelling(spelling).is_none()
+                && program.types.resolve_alias(spelling).is_none()
+            {
                 return None;
             }
+            canonical = canonical_specialization(program, ctx, name);
+            (
+                canonical.as_str(),
+                program.types.template_element(&canonical)?,
+            )
         };
-        let element = program.types.template_element(instance)?.clone();
         instance.split_once('<')?;
         Some(Self {
-            owner,
+            owner: owner(),
             instance: instance.to_owned(),
-            element,
+            element: element.clone(),
         })
     }
 
@@ -3083,13 +3084,10 @@ impl Elements {
         // The nested cell key uses the canonical specialization identity, so
         // two TUs that spell an equivalent inner type differently (for
         // example an explicit default allocator) share one cell after merge.
-        let canonical = canonical_specialization(program, ctx, name);
-        let owner = ContainerOwner::Nested {
-            parent: Arc::new(self.owner.clone()),
-            instance: Arc::from(canonical.as_str()),
-        };
-        let mut inner = Self::new(program, ctx, owner.clone(), &self.element)?;
-        inner.owner = owner;
+        let inner = Self::new(program, ctx, &self.element, || {
+            let canonical = canonical_specialization(program, ctx, name);
+            ContainerOwner::nested(self.owner.clone(), Arc::from(canonical))
+        })?;
         ctx.container_models.get(inner.class())?;
         Some(inner)
     }

@@ -1,5 +1,64 @@
 # Evaluation Report
 
+## Ability Runtime indexing performance
+
+On Windows x64, nested container owners and allocator call bindings had each
+made the largest `FlowConstraint` variants 48 bytes. Moving the nested owner
+payload behind an `Arc` and sharing the spelling of direct return callees
+brings the enum back to 40 bytes. C++ result typing also skips overload
+ranking for single candidates and reuses the parsed argument list when it
+does need move or forward binding information. Container probes build an
+owner only after finding a registered element type. Name lookup uses the
+existing function-name index to skip impossible scope and argument-dependent
+lookup probes. It borrows associated namespaces and compares their spellings
+directly against candidate names. Type imports visit the recorded alias
+annotations directly and reuse field names and values already in the type table.
+
+The Windows x64 release comparison used the clean local `ability_ability_runtime`
+checkout at `a0047a48162ef9b18dd403c14925058d506c3d0f`, with `--jobs 8`,
+`--ignore-logging` and `--solve-budget-pops 0` in default header mode. Both
+runs enabled `TRACE_PROFILE_INDEX` and `TRACE_SOLVER_STATS`. The table shows one
+sequential pair. Two additional unpatched controls took 103.57 s and 103.66 s.
+
+| Measurement | `4963dad` | With changes |
+| --- | ---: | ---: |
+| Elapsed through SQLite export | 103.89 s | 100.57 s |
+| Indexing elapsed | 78.7 s | 75.1 s |
+| Type import across workers | 95.66 s | 76.03 s |
+| Process CPU time | 439.64 s | 421.58 s |
+| Peak working set | 1,778 MiB | 1,729 MiB |
+| Peak committed memory | 1,916 MiB | 1,854 MiB |
+
+Both runs reached fixpoint after 827,792 solver pops and matched on all
+6,771,386 rows across 79 analysis tables. The workspace suite passed. Pinned
+canonical HiView and Camera debug exports also matched the original release
+exports across all analysis tables. The same 14 canonical expectation
+mismatches occur in both builds.
+
+### Follow-up on cached header imports
+
+Field metadata and constructor signatures are shared per class. An import
+of the same snapshot skips that class's entries, and a conflicting import
+copies the receiving snapshot before updating it. Indexing also uses the
+already canonical spelling to classify dependency files and adds reverse
+include edges only for newly recorded includes.
+
+Two alternating release runs per build on the same Ability Runtime checkout
+and with the same command-line flags used neither profiling environment
+variable. These are the medians against `13fced0`.
+
+| Measurement | `13fced0` | With follow-up |
+| --- | ---: | ---: |
+| Elapsed through SQLite export | 95.65 s | 92.37 s |
+| Indexing elapsed | 70.95 s | 67.20 s |
+| Process CPU time | 396.97 s | 373.95 s |
+| Peak working set | 1,721 MiB | 1,631 MiB |
+| Peak committed memory | 1,871 MiB | 1,764 MiB |
+
+Both run pairs matched on 6,771,386 rows across 79 analysis tables and
+converged after 827,792 solver pops. The canonical HiView and Camera debug
+exports matched `13fced0`, including the same 14 expectation mismatches.
+
 ## C++ reference overload identity and call resolution
 
 The pre-change baseline uses release revision `55160b2`. It includes full

@@ -778,6 +778,8 @@ struct ContainerSpecializations {
     defaults: BTreeMap<String, ContainerTemplateDefaults>,
 }
 
+type ClassFields<T> = FxHashMap<String, Arc<FxHashMap<String, T>>>;
+
 #[derive(Debug, Clone)]
 pub struct TypeTable {
     /// Every C++ class name a specifier declared, forward declarations
@@ -846,8 +848,8 @@ pub struct TypeTable {
     /// describe the referent; preserve this distinction through header merges.
     reference_fields: FxHashMap<String, FxHashSet<String>>,
     /// Const/mutable qualification of non-static data members by declaring class.
-    field_qualifications: FxHashMap<String, FxHashMap<String, FieldQualification>>,
-    field_class_specializations: FxHashMap<String, FxHashMap<String, Arc<str>>>,
+    field_qualifications: ClassFields<FieldQualification>,
+    field_class_specializations: ClassFields<Arc<str>>,
     reference_callable_aliases: FxHashSet<String>,
     reference_callable_fields: FxHashMap<String, FxHashSet<String>>,
     enum_tags: SharedNames<bool>,
@@ -866,7 +868,7 @@ pub struct TypeTable {
     inherited_ctors: FxHashMap<String, Vec<String>>,
     constructor_epoch: usize,
     member_initializers: FxHashMap<String, FxHashMap<String, Vec<Arc<MemberInitializer>>>>,
-    constructor_signatures: FxHashMap<String, Vec<ConstructorSignature>>,
+    constructor_signatures: FxHashMap<String, Arc<Vec<ConstructorSignature>>>,
     /// Conflicting or unavailable constant definitions stay unknown.
     integer_constants: FxHashMap<String, Option<i128>>,
     /// Named `struct` tag → richest interned [`TypeId`] (most fields).
@@ -1329,6 +1331,44 @@ impl TypeTable {
         self.alias_type_spellings.get(alias)
     }
 
+    /// Import aliases and keep the first recorded spelling and specialization.
+    pub fn merge_aliases(&mut self, other: &Self) {
+        for (alias, desc) in other.all_aliases() {
+            if self.resolve_alias(alias).is_none() {
+                self.register_alias_ref_with_reference_kind(
+                    alias,
+                    desc,
+                    other.alias_is_reference(alias),
+                    other.alias_is_rvalue_reference(alias),
+                );
+                if let Some(cv) = other.alias_qualification(alias) {
+                    self.register_alias_qualification(alias, cv);
+                }
+            }
+        }
+        // The annotations are sparse. Walk the annotated aliases instead of
+        // probing each annotation table for every imported alias.
+        for (dest, source) in [
+            (&mut self.alias_type_spellings, &other.alias_type_spellings),
+            (
+                &mut self.alias_class_specializations,
+                &other.alias_class_specializations,
+            ),
+        ] {
+            for (alias, value) in source {
+                if other.aliases.contains_key(alias) && !dest.contains_key(alias) {
+                    dest.insert(alias.clone(), value.clone());
+                }
+            }
+        }
+        for alias in &other.reference_callable_aliases {
+            if other.aliases.contains_key(alias) && !self.reference_callable_aliases.contains(alias)
+            {
+                self.reference_callable_aliases.insert(alias.clone());
+            }
+        }
+    }
+
     /// Whether a callable alias returns a reference, independently of the
     /// alias's own binding (a function pointer is still a value).
     pub fn set_alias_callable_reference(&mut self, alias: &str, reference: bool) {
@@ -1431,10 +1471,11 @@ impl TypeTable {
     }
 
     pub fn note_field_qualification(&mut self, class: &str, field: &str, qual: FieldQualification) {
-        self.field_qualifications
+        let fields = self
+            .field_qualifications
             .entry(class.to_owned())
-            .or_default()
-            .insert(field.to_owned(), qual);
+            .or_default();
+        Arc::make_mut(fields).insert(field.to_owned(), qual);
     }
 
     pub fn field_qualification(&self, class: &str, field: &str) -> Option<FieldQualification> {
@@ -1446,10 +1487,11 @@ impl TypeTable {
 
     /// A field's written class template-id, used only for static member lookup.
     pub fn note_field_class_specialization(&mut self, class: &str, field: &str, owner: Arc<str>) {
-        self.field_class_specializations
+        let fields = self
+            .field_class_specializations
             .entry(class.to_owned())
-            .or_default()
-            .insert(field.to_owned(), owner);
+            .or_default();
+        Arc::make_mut(fields).insert(field.to_owned(), owner);
     }
 
     pub fn field_class_specialization(&self, class: &str, field: &str) -> Option<&str> {
@@ -1506,14 +1548,14 @@ impl TypeTable {
             .entry(class.to_owned())
             .or_default();
         if !signatures.contains(&signature) {
-            signatures.push(signature);
+            Arc::make_mut(signatures).push(signature);
         }
     }
 
     pub fn constructor_signatures(&self, class: &str) -> &[ConstructorSignature] {
         self.constructor_signatures
             .get(class)
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[], |signatures| signatures.as_slice())
     }
 
     pub fn field_is_reference(&self, class: &str, field: &str) -> bool {
@@ -2153,12 +2195,17 @@ impl TypeTable {
             self.note_integer_constant(name, *value);
         }
         for (class, signatures) in &other.constructor_signatures {
-            for signature in signatures {
-                // Shared headers normally re-add an existing signature;
-                // its parameter/syntax vectors need no owned copy on a hit.
-                if !self.constructor_signatures(class).contains(signature) {
-                    self.note_constructor_signature(class, signature.clone());
+            if let Some(known) = self.constructor_signatures.get_mut(class) {
+                if !Arc::ptr_eq(known, signatures) {
+                    for signature in signatures.iter() {
+                        if !known.contains(signature) {
+                            Arc::make_mut(known).push(signature.clone());
+                        }
+                    }
                 }
+            } else {
+                self.constructor_signatures
+                    .insert(class.clone(), Arc::clone(signatures));
             }
         }
         // Membership metadata only: iteration order cannot affect type IDs
@@ -2180,22 +2227,11 @@ impl TypeTable {
                 extend_missing(known, fields);
             }
         }
-        for (class, fields) in &other.field_qualifications {
-            self.field_qualifications
-                .entry(class.clone())
-                .or_default()
-                .extend(fields.iter().map(|(k, &v)| (k.clone(), v)));
-        }
-        for (class, fields) in &other.field_class_specializations {
-            self.field_class_specializations
-                .entry(class.clone())
-                .or_default()
-                .extend(
-                    fields
-                        .iter()
-                        .map(|(name, owner)| (name.clone(), owner.clone())),
-                );
-        }
+        merge_field_metadata(&mut self.field_qualifications, &other.field_qualifications);
+        merge_field_metadata(
+            &mut self.field_class_specializations,
+            &other.field_class_specializations,
+        );
     }
 
     fn note_named_tag(&mut self, id: TypeId) {
@@ -2416,6 +2452,24 @@ fn extend_missing<T: Clone + Eq + Hash>(dst: &mut FxHashSet<T>, src: &FxHashSet<
     for name in src {
         if !dst.contains(name) {
             dst.insert(name.clone());
+        }
+    }
+}
+
+fn merge_field_metadata<T: Clone + PartialEq>(dst: &mut ClassFields<T>, src: &ClassFields<T>) {
+    for (class, fields) in src {
+        if let Some(known_fields) = dst.get_mut(class) {
+            // Many headers re-export the same declaration snapshot.
+            if Arc::ptr_eq(known_fields, fields) {
+                continue;
+            }
+            for (name, value) in fields.iter() {
+                if known_fields.get(name) != Some(value) {
+                    Arc::make_mut(known_fields).insert(name.clone(), value.clone());
+                }
+            }
+        } else {
+            dst.insert(class.clone(), Arc::clone(fields));
         }
     }
 }
@@ -3035,6 +3089,31 @@ mod tests {
         assert_eq!(dst.integer_constant("C::value"), Some(None));
         dst.note_integer_constant("C::value", Some(1));
         assert_eq!(dst.integer_constant("C::value"), Some(None));
+    }
+
+    #[test]
+    fn shared_field_metadata_replays_the_latest_header() {
+        let plain = FieldQualification::default();
+        let mutable = FieldQualification {
+            is_mutable: true,
+            ..plain
+        };
+        let mut header = TypeTable::new();
+        header.note_field_qualification("C", "field", plain);
+        header.note_field_qualification("C", "other", plain);
+
+        let mut destination = TypeTable::new();
+        destination.merge_struct_declarations(&header);
+        let mut variant = header.clone();
+        variant.note_field_qualification("C", "field", mutable);
+        destination.merge_struct_declarations(&variant);
+        assert_eq!(destination.field_qualification("C", "field"), Some(mutable));
+        assert_eq!(header.field_qualification("C", "field"), Some(plain));
+        assert_eq!(destination.field_qualification("C", "other"), Some(plain));
+
+        destination.merge_struct_declarations(&header);
+        assert_eq!(destination.field_qualification("C", "field"), Some(plain));
+        assert_eq!(variant.field_qualification("C", "field"), Some(mutable));
     }
 
     #[test]
