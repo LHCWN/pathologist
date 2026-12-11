@@ -17,7 +17,9 @@ Known limits of the analysis and practical guidance. Part of the [analysis docum
 - All paths merged; no null-check refinement.
 - Call order (`--sequencing`) is control-flow reachability, not path feasibility; see [Call sequencing](USAGE.md#call-sequencing-control-flow-sidecar), "Limits".
 - `free` does not invalidate pointers.
-- `FieldSummary` may connect unrelated struct instances. After a move
+- `FieldSummary` may connect unrelated struct instances. [Isolated local
+  callback fields](POINTERS.md#isolated-local-callback-fields) use the cells of
+  their own objects. After a move
   from one object to another, both the old and new writes to a callback
   field may reach a call on the destination object.
 - **Moved-from values.** The may-analysis preserves the source's

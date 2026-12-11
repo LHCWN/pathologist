@@ -1,4 +1,5 @@
 use crate::constraints::{AbstractLocation, Constraint, ConstraintKind, LocKind};
+use crate::field_isolation::FieldIsolation;
 use crate::ipc::detect_ipc_pairs_with_models;
 use crate::summaries::{AllocationTargets, Effect, EffectGroup, FnModelSet, ModelLookup};
 use indexmap::IndexMap;
@@ -118,6 +119,7 @@ pub struct Pag {
     pub field_summary:
         IndexMap<(Option<trace_ir::TargetId>, trace_ir::TypeId, FieldId), LocId, FxBuildHasher>,
     pub field_loc_to_summary: IndexMap<LocId, LocId, FxBuildHasher>,
+    pub(crate) field_isolation: FieldIsolation,
     /// `(struct type, field)` as a location records it → the declaration
     /// member its summary is keyed by. Memoized: resolving it compares tag
     /// and member names, and the GEP fallback asks on every pop.
@@ -168,6 +170,7 @@ impl Pag {
         let mut pag = Self {
             ipc_enabled: enable_ipc,
             allocation_targets: Arc::clone(models.allocation_targets()),
+            field_isolation: FieldIsolation::find(program),
             ..Self::default()
         };
         pag.build_variables(program);
@@ -516,6 +519,13 @@ impl Pag {
         }
         let field_loc =
             self.alloc_field_loc(parent_loc, field, field_layout.type_id, &field_layout.name);
+        if !self.field_isolation.roots.is_empty()
+            && self.locations[parent_loc.0 as usize]
+                .var
+                .is_some_and(|var| self.field_isolation.roots.contains(&var))
+        {
+            return Some(field_loc);
+        }
         let summary = self.ensure_field_summary_loc(
             program,
             parent_type,
@@ -683,6 +693,9 @@ impl Pag {
         field: FieldId,
         expected_name: Option<&str>,
     ) -> Option<LocId> {
+        if self.field_isolation.bases.contains(&var) {
+            return None;
+        }
         let v = program.symbols.variable_by_id(var)?;
         let struct_type = struct_type_from_type_id(program, v.type_id)?;
         let mut resolved_field = field;
@@ -847,6 +860,13 @@ impl Pag {
     }
 
     fn build_flow_constraints(&mut self, program: &Program, models: &ModelLookup) {
+        if !self.field_isolation.roots.is_empty() {
+            for var in &program.symbols.variables {
+                if self.field_isolation.roots.contains(&var.id) {
+                    self.ensure_var_loc(program, var.id);
+                }
+            }
+        }
         let mut container_elements = FxHashMap::default();
         for (index, flow) in program.flow.iter().enumerate() {
             match flow {
