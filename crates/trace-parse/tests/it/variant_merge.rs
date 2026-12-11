@@ -2,6 +2,66 @@ use trace_parse::build_program;
 use trace_preproc::PreprocessOptions;
 
 #[test]
+fn variant_families_preserve_implicit_aggregate_copy_operands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("BUILD.gn"),
+        "config(\"x\") { defines = [ \"ALT\" ] }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.cpp"),
+        r#"
+struct Table { void (*run)(); };
+void copy() {
+#ifdef ALT
+    Table variant_source{};
+    Table variant_destination{variant_source};
+#else
+    Table base_source{};
+    Table base_destination{base_source};
+#endif
+}
+"#,
+    )
+    .unwrap();
+
+    let check = |opts| {
+        let program = build_program(root, &opts).unwrap();
+        assert!(program.variants_merged > 0);
+        assert!(program.layouts_unioned);
+        let mut operands: Vec<_> = program
+            .implicit_copy_vars
+            .iter()
+            .map(|&id| program.symbols.variable(id).name.as_str())
+            .collect();
+        operands.sort_unstable();
+        assert_eq!(
+            operands,
+            [
+                "base_destination",
+                "base_source",
+                "variant_destination",
+                "variant_source",
+            ]
+        );
+    };
+    check(PreprocessOptions::new().with_explore(true));
+
+    std::fs::write(
+        root.join("compile_commands.json"),
+        serde_json::json!([
+            {"directory": root, "file": "main.cpp", "arguments": ["c++", "-c", "main.cpp"]},
+            {"directory": root, "file": "main.cpp", "arguments": ["c++", "-DALT", "-c", "main.cpp"]},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    check(PreprocessOptions::new());
+}
+
+#[test]
 fn exploration_preserves_arguments_at_shared_call_sites() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

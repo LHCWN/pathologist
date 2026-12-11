@@ -765,10 +765,8 @@ impl SolverState {
         self.finish_merge(dst, fresh);
     }
 
-    /// A `Gep` step points `dst` at the field `cells` it designates. Their
-    /// contents also reach `dst`, so that uses of the field lvalue (`&obj.f`
-    /// passed onward, then loaded) still observe stores that lowering
-    /// recorded against a cell without an intervening load temp.
+    /// Point `dst` at the field cells. Modeled projections and isolated
+    /// callback-table projections read their contents through explicit loads.
     fn point_gep_at(
         &mut self,
         pag: &Pag,
@@ -783,7 +781,11 @@ impl SolverState {
                 .extend(cells.clone());
         }
         propagate_locs(self, fresh, dst, cells.clone());
-        if pag.nodes[dst.0 as usize].kind == PagNodeKind::FieldAddress {
+        if match pag.nodes[dst.0 as usize].kind {
+            PagNodeKind::FieldAddress => true,
+            PagNodeKind::Var(var) => pag.field_isolation.addresses.contains(&var),
+            _ => false,
+        } {
             return;
         }
         for cell in cells {
@@ -1012,7 +1014,7 @@ fn solve(
     let mut invoke_watch = InvokeWatch::default();
 
     for var in &program.symbols.variables {
-        if !seeds_own_location(program, var.id) {
+        if !seeds_own_location(program, var.id) && !pag.field_isolation.roots.contains(&var.id) {
             continue;
         }
         if let Some(&loc) = pag.var_location.get(&var.id) {

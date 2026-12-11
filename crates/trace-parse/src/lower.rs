@@ -555,13 +555,8 @@ fn register_local(ctx: &mut LowerContext, name: String, id: VarId) {
     if ctx.current_fn.is_none() {
         return;
     }
-    // Only C++ blocks unwind the names they declare (walk_function_body).
-    if ctx.is_cpp {
-        let shadowed = ctx.locals.insert(name.clone(), id);
-        ctx.local_scope_log.push((name, shadowed));
-    } else {
-        ctx.locals.insert(name, id);
-    }
+    let shadowed = ctx.locals.insert(name.clone(), id);
+    ctx.local_scope_log.push((name, shadowed));
 }
 
 pub fn build_program(root: &Path, opts: &PreprocessOptions) -> Result<Program, String> {
@@ -5181,6 +5176,7 @@ fn program_into_unit(
         reference_bindings: program.reference_bindings,
         reference_vars: program.reference_vars,
         pack_vars: program.pack_vars,
+        implicit_copy_vars: program.implicit_copy_vars,
         var_qualifications: program.var_qualifications,
         member_receiver_specializations: program.member_receiver_specializations,
         member_return_specializations: program.member_return_specializations,
@@ -9298,7 +9294,7 @@ fn lower_function_body(
             .find(|c| c.cached_kind() == "try_statement")
     });
     if let Some(body_node) = body {
-        walk_function_body(program, ctx, source, body_node, fn_id);
+        walk_function_definition_body(program, ctx, source, body_node, fn_id);
     }
     // Constructor-initializer lists are siblings of the body on
     // function_definition; they carry base/member ctor calls.
@@ -14123,6 +14119,9 @@ fn emit_factory_construction(
     if ctor_set_known(program, &cls, &args, &targets) && !any_user_provided(program, &targets)
         || copies_implicitly(program, &cls, &args, &targets)
     {
+        if copies_implicitly(program, &cls, &args, &targets) {
+            note_implicit_copy(program, None, &args);
+        }
         let desc = Arc::new(TypeDesc::Struct {
             name: cls.clone(),
             fields: Vec::new(),
@@ -14201,6 +14200,9 @@ fn lower_new_object(
     let list = node.cached_field("arguments");
     let braced = list.is_some_and(|c| c.cached_kind() == "initializer_list");
     let aggregate = braced && !any_user_provided(program, &targets);
+    if let Some(list) = list.filter(|_| aggregate && ctx.current_fn.is_some()) {
+        note_aggregate_copy_sources(program, ctx, source, list, 0);
+    }
     let args = list.filter(|c| match c.cached_kind() {
         "argument_list" => true,
         "initializer_list" => !aggregate,
@@ -14322,6 +14324,12 @@ fn copies_implicitly(program: &Program, cls: &str, args: &CallArgs, targets: &[F
             && !targets
                 .iter()
                 .any(|&ctor| takes_own_class(program, ctor, cls))
+}
+
+fn note_implicit_copy(program: &mut Program, dst: Option<VarId>, args: &CallArgs) {
+    program
+        .implicit_copy_vars
+        .extend(args.var_args.iter().map(|&(_, var)| var).chain(dst));
 }
 
 /// Whether `targets`, the constructors `cls` resolved to, are all it has:
@@ -15276,6 +15284,15 @@ fn lower_declaration(
             "init_declarator" => {
                 let decl = child.cached_field("declarator").unwrap_or(child);
                 lower_initialized(program, ctx, child, decl, child.cached_field("value"));
+            }
+            "reference_declarator" if ctx.is_cpp && ctx.current_fn.is_some() => {
+                // The grammar can spell `T &ref(obj)` as a block prototype.
+                // Keep the referent on the summary when the binding is omitted.
+                if let Some((decl, _, _)) = fn_decl_under_pointer(child) {
+                    if let Some(args) = direct_init_arguments(program, ctx, source, decl) {
+                        note_implicit_copy(program, None, &args);
+                    }
+                }
             }
             // Inside a body, `cb && cb();` parses as a reference-returning
             // prototype; a real one is declared at namespace scope.
@@ -17032,6 +17049,7 @@ fn lower_statement_local(program: &mut Program, ctx: &mut LowerContext, source: 
     let placeholder = is_placeholder_type(ctx, type_node);
     let type_id = parse_type_node(program, ctx, source, type_node);
     let range = node.cached_field("right").map(peel_expression);
+    let braced_range = range.is_some_and(|value| note_braced_copy(program, ctx, source, value));
     // The range is evaluated before the loop variable exists. Resolve its
     // element source now so `for (Callback callbacks : callbacks)` still
     // names the outer container rather than the variable being declared.
@@ -17076,6 +17094,12 @@ fn lower_statement_local(program: &mut Program, ctx: &mut LowerContext, source: 
     let binds_reference = decl.cached_kind() == "reference_declarator"
         || var.is_some_and(|var| ctx.reference_bindings.contains(&var));
     if let Some(var) = var {
+        if (node.cached_kind() == "catch_clause"
+            && matches!(program.types.get(ty).desc.as_ref(), TypeDesc::Struct { .. }))
+            || braced_range
+        {
+            program.implicit_copy_vars.insert(var);
+        }
         if let Some(nested) = &nested_container {
             if binds_reference {
                 ctx.nested_container_owners
@@ -17525,6 +17549,17 @@ fn lower_var_initializer(
     {
         return;
     }
+    if ctx.current_fn.is_some()
+        && matches!(
+            aggregate_initializer_element(program.types.get(type_id).desc.as_ref()),
+            TypeDesc::Struct { .. } | TypeDesc::Union { .. }
+        )
+        && (note_braced_copy(program, ctx, source, init) || has_unmodeled_aggregate_result(init))
+    {
+        // A local destination must read through the summary if the copy
+        // itself provides no member stores.
+        program.implicit_copy_vars.insert(var_id);
+    }
     // `std::function` is represented as a callable slot. A single braced
     // bind initializer supplies its value directly, like copy initialization.
     if ctx.is_cpp
@@ -17613,6 +17648,225 @@ fn lower_var_initializer(
         lower_fn_ptr_array_init(program, ctx, source, var_id, init);
     }
     extract_flow_from_expr(program, ctx, source, init, Some(var_id));
+}
+
+/// Record aggregate values used by an initializer even when the legacy
+/// initializer path emits neither member copies nor a constructor call.
+fn note_aggregate_copy_sources(
+    program: &mut Program,
+    ctx: &LowerContext,
+    source: &str,
+    value: Node,
+    depth: u32,
+) -> bool {
+    if depth + ctx.ast_depth >= MAX_AST_WALK_DEPTH || value.is_extra() {
+        return false;
+    }
+    let value = peel_value_casts(program, ctx, source, value);
+    if value.cached_kind() == "generic_expression" {
+        if let Some(selected) = selected_generic_result(program, ctx, source, value) {
+            return note_aggregate_copy_sources(program, ctx, source, selected, depth + 1);
+        }
+    }
+    let mut visit = |value| note_aggregate_copy_sources(program, ctx, source, value, depth + 1);
+    match value.cached_kind() {
+        "initializer_list" => {
+            let mut found = false;
+            for clause in value.named_children(&mut value.walk()) {
+                found |= visit(clause);
+            }
+            return found;
+        }
+        "initializer_pair" | "designated_initializer" => {
+            return init_pair_value_node(value).is_some_and(visit);
+        }
+        "compound_literal_expression" => return value.cached_field("value").is_some_and(visit),
+        "conditional_expression" => {
+            let left = conditional_true_arm(value).is_some_and(&mut visit);
+            let right = value.cached_field("alternative").is_some_and(visit);
+            return left || right;
+        }
+        "comma_expression" => return value.cached_field("right").is_some_and(visit),
+        "generic_expression" => {
+            let mut found = false;
+            for result in value
+                .named_children(&mut value.walk())
+                .filter(|child| !child.is_extra() && child.cached_kind() != "type_descriptor")
+                .skip(1)
+            {
+                found |= visit(result);
+            }
+            return found;
+        }
+        _ => {}
+    }
+    let named = is_name(value);
+    let var = if named {
+        lookup_var_node(program, ctx, source, value)
+    } else {
+        resolve_expr_var(program, ctx, source, value)
+    };
+    let Some(var) = var else {
+        // An aggregate result can initialize the destination without naming
+        // the storage it came from.
+        return (value.cached_kind() == "call_expression"
+            || pointer_op(source, value).as_deref() == Some("*"))
+            && matches!(
+                expression_desc(program, ctx, source, value),
+                TypeDesc::Struct { .. } | TypeDesc::Union { .. }
+            )
+            && !node_is_from_ignored_macro(ctx, value);
+    };
+    let aggregate = if named || value.cached_kind() == "pointer_expression" {
+        let mut desc = program
+            .types
+            .get(program.symbols.variable(var).type_id)
+            .desc
+            .as_ref();
+        let op = pointer_op(source, value);
+        if ctx.address_references.contains(&var) || op.as_deref() != Some("&") {
+            desc = desc.pointee().unwrap_or(desc);
+        }
+        matches!(desc, TypeDesc::Struct { .. } | TypeDesc::Union { .. })
+    } else {
+        let desc = expression_desc(program, ctx, source, value);
+        matches!(desc, TypeDesc::Struct { .. } | TypeDesc::Union { .. })
+            || (value.cached_kind() == "field_expression" && desc.callable_signature().is_some())
+    };
+    if aggregate && !node_is_from_ignored_macro(ctx, value) {
+        program.implicit_copy_vars.insert(var);
+        return true;
+    }
+    false
+}
+
+/// Select a C generic association when we can prove the controlling type.
+/// The lowered scalar types alone do not distinguish signed and unsigned int.
+fn selected_generic_result<'t>(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    value: Node<'t>,
+) -> Option<Node<'t>> {
+    if ctx.is_cpp || value.has_error() {
+        return None;
+    }
+    let mut cursor = value.walk();
+    let mut children = value.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let control = peel_expression(children.next()?);
+    let control_type = match control.cached_kind() {
+        "cast_expression" => {
+            generic_scalar_spelling(program, ctx, source, control.cached_field("type")?)?
+        }
+        "number_literal" => {
+            let raw = node_text(source, &control);
+            let digits = raw.trim_end_matches(['u', 'U', 'l', 'L']);
+            // Larger literals can have different types on different targets.
+            if !(0..=32767).contains(&integer_constant_expression(
+                program, ctx, source, control, 0,
+            )?) {
+                return None;
+            }
+            match raw[digits.len()..].to_ascii_lowercase().as_str() {
+                "" => "int",
+                "u" => "unsigned int",
+                "l" => "long",
+                "ul" | "lu" => "unsigned long",
+                "ll" => "long long",
+                "ull" | "llu" => "unsigned long long",
+                _ => return None,
+            }
+            .to_owned()
+        }
+        _ => return None,
+    };
+
+    let mut default = None;
+    let mut unknown_type = false;
+    while let Some(child) = children.next() {
+        if child.cached_kind() == "type_descriptor" {
+            let result = children.next()?;
+            match generic_scalar_spelling(program, ctx, source, child) {
+                Some(ty) if ty == control_type => return Some(result),
+                Some(_) => {}
+                None => unknown_type = true,
+            }
+        } else {
+            // The `default` keyword is unnamed in the C syntax tree.
+            default = Some(child);
+        }
+    }
+    if unknown_type {
+        None
+    } else {
+        default
+    }
+}
+
+fn generic_scalar_spelling(
+    program: &Program,
+    ctx: &LowerContext,
+    source: &str,
+    descriptor: Node,
+) -> Option<String> {
+    let spelling = container_elements::type_spelling_node(program, ctx, source, descriptor)?;
+    matches!(
+        spelling.as_str(),
+        "_Bool"
+            | "char"
+            | "signed char"
+            | "unsigned char"
+            | "short"
+            | "unsigned short"
+            | "int"
+            | "unsigned int"
+            | "long"
+            | "unsigned long"
+            | "long long"
+            | "unsigned long long"
+            | "float"
+            | "double"
+            | "long double"
+    )
+    .then_some(spelling)
+}
+
+fn aggregate_initializer_element(desc: &TypeDesc) -> &TypeDesc {
+    let element = peel_arrays(desc).0;
+    element.pointee().unwrap_or(element)
+}
+
+/// These initializer results can leave the destination without member stores.
+fn has_unmodeled_aggregate_result(value: Node) -> bool {
+    let value = peel_expression(value);
+    matches!(
+        value.cached_kind(),
+        "assignment_expression" | "compound_statement" | "generic_expression"
+    ) || subscript_table(value)
+        .is_some_and(|base| base.cached_kind() == "compound_literal_expression")
+}
+
+/// Report whether the destination of a braced aggregate value needs the
+/// summary, and record any named sources that also need it.
+fn note_braced_copy(program: &mut Program, ctx: &LowerContext, source: &str, value: Node) -> bool {
+    let value = peel_expression(value);
+    matches!(
+        value.cached_kind(),
+        "initializer_list" | "compound_literal_expression"
+    ) && !node_is_from_ignored_macro(ctx, value)
+        && note_aggregate_copy_sources(program, ctx, source, value, 0)
+}
+
+/// The final expression statement inside GNU `({ ... })` supplies its value.
+fn is_statement_expression_result(node: Node) -> bool {
+    node.parent().is_some_and(|block| {
+        block.cached_kind() == "compound_statement"
+            && block
+                .parent()
+                .is_some_and(|parent| parent.cached_kind() == "parenthesized_expression")
+            && std::iter::successors(node.next_named_sibling(), Node::next_named_sibling)
+                .all(|sibling| sibling.is_extra())
+    })
 }
 
 /// A real aggregate layout, rather than an opaque/enum spelling recovered
@@ -18112,6 +18366,34 @@ fn reassign_fn_id(program: &mut Program, from: FnId, to: FnId, start: (usize, us
     // A later block prototype must not replace a definition's body bindings.
 }
 
+/// A recovered body can omit whole-object uses from the syntax tree.
+fn walk_function_definition_body(
+    program: &mut Program,
+    ctx: &mut LowerContext,
+    source: &str,
+    body: Node,
+    caller: FnId,
+) {
+    let first_local = program.symbols.variables.len();
+    walk_function_body(program, ctx, source, body, caller);
+    if body.has_error() {
+        let aggregates = program.symbols.variables[first_local..]
+            .iter()
+            .filter(|var| {
+                var.fn_id == Some(caller)
+                    && var.storage == StorageClass::Local
+                    && !var.is_synthetic
+                    && matches!(
+                        program.types.get(var.type_id).desc.as_ref(),
+                        TypeDesc::Struct { .. }
+                    )
+            });
+        program
+            .implicit_copy_vars
+            .extend(aggregates.map(|var| var.id));
+    }
+}
+
 fn walk_function_body(
     program: &mut Program,
     ctx: &mut LowerContext,
@@ -18199,6 +18481,15 @@ fn walk_function_body(
             }
         }
         "assignment_expression" => {
+            if let (Some(destination), Some(value)) =
+                (node.cached_field("left"), node.cached_field("right"))
+            {
+                if note_braced_copy(program, ctx, source, value) {
+                    note_aggregate_copy_sources(program, ctx, source, destination, 0);
+                    let dst = resolve_expr_var(program, ctx, source, destination);
+                    program.implicit_copy_vars.extend(dst);
+                }
+            }
             if ctx.is_cpp {
                 lower_class_assignment(program, ctx, source, node, caller);
             }
@@ -18207,6 +18498,8 @@ fn walk_function_body(
         "call_expression" => collect_call_at_node(program, ctx, source, node, caller),
         "binary_expression" if !node_is_from_ignored_macro(ctx, node) => {
             if let Some((object, member, arrow)) = member_pointer_access(ctx, source, node) {
+                let receiver = resolve_expr_var(program, ctx, source, object);
+                program.implicit_copy_vars.extend(receiver);
                 if arrow_star_overload(program, ctx, source, object, member, arrow).is_some() {
                     resolve_callee_with_loads(program, ctx, source, node);
                 }
@@ -18226,6 +18519,32 @@ fn walk_function_body(
             return;
         }
         "return_statement" => collect_return_statement(program, ctx, source, node, caller),
+        "generic_expression" => {
+            note_aggregate_copy_sources(program, ctx, source, node, 0);
+        }
+        "initializer_list"
+            if node.parent().is_some_and(|parent| {
+                matches!(
+                    parent.cached_kind(),
+                    "argument_list" | "return_statement" | "co_return_statement"
+                )
+            }) =>
+        {
+            note_braced_copy(program, ctx, source, node);
+        }
+        "throw_statement" | "expression_statement"
+            if node.cached_kind() == "throw_statement" || is_statement_expression_result(node) =>
+        {
+            if let Some(value) = node
+                .named_children(&mut node.walk())
+                .find(|child| !child.is_extra())
+            {
+                note_aggregate_copy_sources(program, ctx, source, value, 0);
+            }
+        }
+        "compound_literal_expression" if !node_is_from_ignored_macro(ctx, node) => {
+            note_aggregate_copy_sources(program, ctx, source, node, 0);
+        }
         // C++ object lifecycle: constructor invocations and destructor runs.
         #[allow(clippy::collapsible_match)]
         "new_expression" if ctx.is_cpp => {
@@ -18279,10 +18598,7 @@ fn walk_function_body(
     let namespace_aliases_len = ctx.local_namespace_aliases.len();
     let using_imports_len = ctx.using_name_imports.len();
     let local_aliases_len = ctx.local_aliases.len();
-    // In C++ a local lives until the end of its block, or of the statement
-    // whose condition or init-statement declares it (`if (auto p = f())`,
-    // `for (int i = 0; ...)`); an outer variable it hid is back afterwards.
-    // C lowering keeps one name per function.
+    // A block or loop can hide a local until the end of its scope.
     let local_scope_len = ctx.local_scope_log.len();
     // A range-for variable or a catch parameter is in scope in the body only.
     let statement_body = (is_local_scope
@@ -18329,7 +18645,7 @@ fn walk_function_body(
         ctx.using_name_imports.truncate(using_imports_len);
         ctx.local_aliases.truncate(local_aliases_len);
     }
-    if is_local_scope {
+    if is_block || is_local_scope || node.cached_kind() == "for_statement" {
         for (name, shadowed) in ctx.local_scope_log.drain(local_scope_len..).rev() {
             match shadowed {
                 Some(outer) => ctx.locals.insert(name, outer),
@@ -22182,6 +22498,7 @@ fn emit_member_targets(
     if matches!(kind, trace_ir::MethodKind::Ctor)
         && copies_implicitly(program, cls, &args, &targets)
     {
+        note_implicit_copy(program, receiver.bound(), &args);
         return;
     }
     let tu = program.symbols.function_by_id(caller).and_then(|f| f.tu);
@@ -23815,6 +24132,7 @@ fn lower_implicit_copy_subobjects(
     if seen.iter().any(|class| class == target) {
         return;
     }
+    note_implicit_copy(program, object.address, args);
     seen.push(target.to_owned());
     for base in program.bases_of(target) {
         let subobject = InitializedObject {
@@ -25149,6 +25467,8 @@ fn lower_lambda_expression(
     }
 
     for (name, is_ref, left, right) in init_captures {
+        // Init-captures evaluate in the enclosing scope.
+        let copies_aggregate = note_braced_copy(program, ctx, source, right);
         if let Some(caller) = saved_fn {
             walk_function_body(program, ctx, source, right, caller);
         }
@@ -25169,6 +25489,9 @@ fn lower_lambda_expression(
             }
         }
         let var_id = program.symbols.alloc_var_id();
+        if copies_aggregate {
+            program.implicit_copy_vars.insert(var_id);
+        }
         let span = node_span(program, ctx, left);
         let type_id = receiver_desc(program, ctx, source, right)
             .map(|desc| program.types.intern(desc))
@@ -25255,7 +25578,7 @@ fn lower_lambda_expression(
     {
         let first_site = program.symbols.call_sites.len();
         let cfg_mark = ctx.cfg_mark();
-        walk_function_body(program, ctx, source, body, fn_id);
+        walk_function_definition_body(program, ctx, source, body, fn_id);
         cfg_build::build_function_cfg(
             program,
             ctx,
@@ -30997,6 +31320,12 @@ fn expr_to_store_src(
         return Some(temp);
     }
     match node.cached_kind() {
+        "field_expression"
+            if destination
+                .is_some_and(|ty| program.types.get(ty).desc.callable_signature().is_some()) =>
+        {
+            operand_value(program, ctx, source, node)
+        }
         "binary_expression" if pointer_offset_operand(program, ctx, source, node).is_some() => {
             expression_value(program, ctx, source, node)
         }

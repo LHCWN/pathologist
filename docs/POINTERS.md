@@ -112,13 +112,17 @@ to re-run with a higher budget rather than trust a "no".
 
 **`Gep` with empty base points-to**
 
-When `pts(base)` is empty (typical for pointer parameters with no incoming flow), fall back to **`FieldSummary`** for `(struct_type(base), field)` via `ensure_field_summary_for_var`. The summary is keyed by the struct's declaration identity (see "Field sensitivity"). This connects field stores through parameters to later field loads on unrelated instances (may-analysis). When link-target metadata is available, the summary also includes the target identity: separate link images cannot exchange field contents. Concrete field locations, heap locations, and nested summaries preserve that identity. Without target metadata the existing type-and-field summary cache is used.
+An isolated local callback table uses the concrete field cell once its object
+address arrives. A pending projection adds no summary cell. See
+[Isolated local callback fields](#isolated-local-callback-fields).
+
+For other bases, an empty `pts(base)` falls back to **`FieldSummary`** for `(struct_type(base), field)` via `ensure_field_summary_for_var`. This includes pointer parameters with no incoming flow. The summary is keyed by the struct's declaration identity (see "Field sensitivity"). This connects field stores through parameters to later field loads on unrelated instances (may-analysis). When link-target metadata is available, the summary also includes the target identity: separate link images cannot exchange field contents. Concrete field locations, heap locations, and nested summaries preserve that identity. Without target metadata the existing type-and-field summary cache is used.
 
 The same fallback also fires when the base *has* pointees but none of them yielded a field cell — e.g. `void *` heap allocations or opaque summaries, where per-pointee `ensure_field_loc` synthesizes nothing. Without this, ops fields assigned through freshly-allocated objects starve every load site that reads them (observed as missing indirect-call edges for shared-obj style code).
 
 **Stores to field summaries**
 
-`apply_store` propagates into both concrete field locs and their `FieldSummary`, keeping summary memory in sync with instance stores.
+`apply_store` propagates into concrete field cells and mirrors the write into their `FieldSummary` when one exists.
 
 A store is difference-propagated on both sides. A pointer that gains
 targets writes the value's whole set into those new targets only. A value
@@ -345,7 +349,7 @@ When `retain_points_to` is false (default), points-to sets are discarded after s
 
 - Struct fields have distinct `FieldId` entries in `TypeTable`.
 - `GepField` in IR becomes PAG `Gep` with field id.
-- **`FieldSummary`** locations unify all instances of `struct T.field` for sound may-analysis (e.g. vtable writes through a parameter pointer visible at unrelated call sites).
+- **`FieldSummary`** locations combine fields from objects whose uses require the conservative model, including accesses through parameters without a known target. [Isolated local callback fields](#isolated-local-callback-fields) have concrete cells only.
 - Unknown or non-struct base → GEP may no-op.
 - **Struct identity is per-TypeDesc**: types intern by full `(tag, fields)` equality, so layouts of divergent copies diverge, and lowering must produce *identical* descs for the same logical struct in every TU. In particular, a typedef'd anonymous struct (`typedef struct { .. } Alias;`) takes `Alias` as its tag — per-unit `anon_N` counters would otherwise split one shared-header type into several TypeIds after merge.
 - **Field summaries are keyed by declaration, not by desc**: nested aggregates are recorded structurally, so one declaration can still intern under several ids that differ only in how completely a nested member's tag was known — `IDriverLoader` reached through `HdfDriverLoader.super` vs named directly. `TypeTable::tag_identity` (from a descriptor: `tag_declaration`) maps a named, non-anonymous struct/union to its tag's richest id; the pointer lookups (`struct_type_for_loc`, `struct_type_from_type_id`) and `ensure_field_summary_loc` all use it, the latter remapping the field **by name** into that declaration, so a store through one snapshot meets a load through the other (#127 review: HDF's `driverLoader->GetDriver` / `->ReclaimDriver`), including a snapshot that lacks a member another configuration compiled in. A member the declaration's richest layout lacks keeps the snapshot's own summary; an anonymous aggregate (`anon_N`, a per-unit counter) is its own identity. The mapping is memoized per `(type, field)` (`Pag::declared_member`).
@@ -373,6 +377,43 @@ consumers; these positions share the same member address. This is an
 aggregate-to-first-member rule, not an
 arbitrary cast or byte-offset alias model; see
 [Conditional value limitations](IR.md#conditional-value-limitations).
+
+### Isolated local callback fields
+
+The PAG checks the merged IR for automatic struct objects accessed directly
+or through a function-local alias formed by taking the object's address. Each
+eligible projection resolves a declared function-pointer member by its number
+and name. Each projected address is used only by explicit loads and stores.
+The check covers flow facts, call arguments and receivers, returns, and
+whole-object copies whose member transfers are omitted by lowering.
+Lowering records their sources and known destinations, including braced
+initializers and assignments, arguments, returns, captures, thrown objects,
+and values yielded by GNU statement expressions. Recovered function bodies
+can omit such uses, so their locals keep the existing summaries too.
+Escaping addresses, aliases with other producers, and uncertain layouts
+also keep the summary behavior.
+
+An aggregate initialized by C `_Generic` reads through the summary when
+lowering omits the member copy. For copy-source tracking, a small integer
+literal or a cast to a recognized scalar type can identify the selected
+association. When the selection is uncertain, all association results can
+contribute to the summary.
+
+A callable-field assignment such as `dst.run = src.run` reads the source
+cell before storing to the destination cell. The two cells can retain their
+object identities. Access through a C++ data-member pointer still uses the
+field summary. The referent of a parenthesized reference declaration recovered
+as a block prototype also uses the summary when lowering omits its binding.
+Braced transfers, by-value exception handlers, and unmodeled aggregate range
+initializers may therefore combine callbacks from objects of the same type.
+
+For an eligible object, the solver starts with its storage address and lazily
+interns each projected member on that object. These projections carry addresses.
+Loads and stores transfer values through the concrete cell, with the usual weak
+updates for repeated writes. Two local structures with different callbacks in
+the same member therefore keep separate callees and separate memory-access facts.
+Heap objects, globals and statics, nested projections, and merged configurations
+with unioned layouts continue to use the existing abstraction.
 
 ## Arrays and function-pointer tables
 
@@ -709,16 +750,16 @@ from each cell to the load's destination: the kinds a slice shows.
 - **Which cells.** Every location in the pointer's points-to set except
   function and string-literal locations: a load through a function pointer
   yields the function itself, not memory. The pointer a field access yields
-  (a `gep` destination) also holds the contents of the cells it designates,
+  (a `gep` destination) can also hold the contents of the cells it designates,
   so that later uses of the field lvalue see stores recorded against the
   cell. Its accesses are instead the cells the `gep` designates, which the
   solver records as its `gep` step points the destination at them: the
-  field's cell in each object the base points to, the field's summary, and
-  the summary the solver falls back to for the base variable's declared type
+  field's cell in each object the base points to, any associated summary, and
+  any summary the solver falls back to for the base variable's declared type
   (its positional member, which need not carry the field's name; see "Field
   sensitivity"). A field holding another field's address (`s->p = &o->x`) is
   therefore not an access of `o->x` when `s->p` is read or written. A store
-  into a field cell also writes the field's summary, as the solver does. A
+  into a field cell also writes its summary when one exists. A
   field cell lives in its parent's storage, so a local's field cell carries
   the local's function (`flow_nodes.fn_id`).
 - **Fan-out cap.** An access keeps at most 16 cells (`MEMORY_ACCESS_CAP`).

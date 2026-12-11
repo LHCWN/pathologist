@@ -650,6 +650,9 @@ pub struct Program {
     /// position on, and an actual serves every formal from its position on
     /// (docs/POINTERS.md, "Variadic parameter packs"). Kept for analysis.
     pub pack_vars: FxHashSet<crate::VarId>,
+    /// Variables with possible whole-object transfers whose member effects
+    /// are absent from the flow constraints, including recovered bodies.
+    pub implicit_copy_vars: FxHashSet<crate::VarId>,
     pub flow: Vec<crate::FlowConstraint>,
     /// Source operation sites, independent of solver constraints.
     pub flow_origins: FxHashMap<crate::FlowConstraint, Vec<(crate::Span, Arc<str>)>>,
@@ -796,6 +799,7 @@ impl Program {
     /// consume these facts. Retain them until the last of those consumers finishes.
     pub fn release_flow(&mut self) {
         self.flow = Vec::new();
+        self.implicit_copy_vars = FxHashSet::default();
         self.flow_origins = FxHashMap::default();
         self.source_expressions = SourceExpressions::default();
         for site in &mut self.symbols.call_sites {

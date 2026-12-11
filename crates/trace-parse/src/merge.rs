@@ -36,6 +36,8 @@ pub struct UnitIndex {
     pub reference_vars: FxHashSet<VarId>,
     /// Variables standing for a parameter pack ([`Program::pack_vars`]).
     pub pack_vars: FxHashSet<VarId>,
+    /// Variables with unmodeled whole-object transfers ([`Program::implicit_copy_vars`]).
+    pub implicit_copy_vars: FxHashSet<VarId>,
     pub address_references: FxHashSet<VarId>,
     pub var_qualifications: FxHashMap<VarId, trace_ir::CvQualification>,
     pub member_receiver_specializations: FxHashMap<VarId, Arc<str>>,
@@ -1255,6 +1257,11 @@ fn merge_unit(
     );
     program.pack_vars.extend(
         unit.pack_vars
+            .iter()
+            .filter_map(|id| var_map.get(id).copied()),
+    );
+    program.implicit_copy_vars.extend(
+        unit.implicit_copy_vars
             .iter()
             .filter_map(|id| var_map.get(id).copied()),
     );
