@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use common::{default_opts, fixture, fn_name, has_any_edge, has_edge, must_not_have_edge};
 use trace_analysis::{analyze, AnalysisResult, ResolutionKind};
+use trace_cxx::build_program;
 use trace_ir::{FnId, Linkage, Program, TypeDesc};
-use trace_parse::build_program;
 
 fn direct_targets(program: &Program, analysis: &AnalysisResult, caller: &str) -> Vec<String> {
     analysis
@@ -10755,7 +10755,7 @@ void read() { PTR = &OBJ; void *raw = PTR.get(); }
         )
         .unwrap();
         for jobs in [1, 4] {
-            let p = trace_parse::build_program_with_jobs(root, &default_opts(root), jobs).unwrap();
+            let p = trace_cxx::build_program_with_jobs(root, &default_opts(root), jobs).unwrap();
             assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
             let (pag, a) = trace_analysis::analyze_with_options(
                 &p,
@@ -11199,7 +11199,7 @@ fn pointer_get_later_and_shared_header_definitions_keep_ordinary_returns() {
                 if dependency {
                     opts = opts.with_dep(lib);
                 }
-                let p = trace_parse::build_program_with_jobs(root, &opts, 2).unwrap();
+                let p = trace_cxx::build_program_with_jobs(root, &opts, 2).unwrap();
                 assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
                 let summarized = shared_header && dependency;
                 assert_eq!(
@@ -11267,7 +11267,7 @@ fn pointer_get_dependency_declarations_and_visible_bodies() {
             if dependency {
                 opts = opts.with_dep(lib);
             }
-            let p = trace_parse::build_program_with_jobs(root, &opts, 2).unwrap();
+            let p = trace_cxx::build_program_with_jobs(root, &opts, 2).unwrap();
             assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
             let (pag, a) = trace_analysis::analyze_with_options(
                 &p,
@@ -17711,7 +17711,7 @@ fn cpp_singleton_return_facts_survive_header_merge() {
             }
             for jobs in [1, 8] {
                 let program =
-                    trace_parse::build_program_with_jobs(tmp.path(), &opts, jobs).expect("build");
+                    trace_cxx::build_program_with_jobs(tmp.path(), &opts, jobs).expect("build");
                 let (_pag, analysis) = analyze(&program);
                 for caller in ["use_sptr", "use_shared"] {
                     assert_eq!(

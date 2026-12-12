@@ -908,7 +908,7 @@ children's, so an argument's calls precede the call they are passed to.
   `chosen` and `other` are `exclusive`, each `may_precede` `after`, and
   `selector` is `unknown` to every other call.
 - <a id="unevaluated-operands"></a>**Unevaluated operands.** Lowering
-  (`unevaluated_operand` in `trace-parse/src/lower.rs`) tags the calls of an
+  (`unevaluated_operand` in `trace-cxx/src/lower.rs`) tags the calls of an
   operand the language never evaluates `CallSite::unevaluated`: the operand
   of `noexcept(e)`, the requirements of a `requires` expression, the
   controlling expression of `_Generic`, and the operand of `sizeof`,

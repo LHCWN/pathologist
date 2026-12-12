@@ -1,6 +1,8 @@
 # SQLite schema
 
-Schema version: **v9** (readers also support v7 and v8)
+C/C++ schema version **v9** (readers also support v7 and v8)
+
+See [ECMA SQLite snapshots](ECMA.md#sqlite-snapshots) for the standalone JavaScript, TypeScript and ArkTS schema and the mixed-language catalog.
 
 Export creates secondary indexes after bulk insertion, within the same
 transaction and before publishing the database. Primary keys and uniqueness

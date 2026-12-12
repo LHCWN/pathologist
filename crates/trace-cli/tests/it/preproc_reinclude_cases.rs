@@ -8,7 +8,7 @@ use crate::common;
 
 use common::*;
 use trace_analysis::analyze;
-use trace_parse::build_program;
+use trace_cxx::build_program;
 
 fn names(program: &trace_ir::Program) -> Vec<String> {
     let mut v: Vec<String> = program

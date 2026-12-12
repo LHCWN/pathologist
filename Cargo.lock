@@ -886,9 +886,9 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "trace-analysis",
+ "trace-cxx",
  "trace-db",
  "trace-ir",
- "trace-parse",
  "trace-preproc",
 ]
 
@@ -905,11 +905,33 @@ dependencies = [
  "serde_json",
  "tempfile",
  "trace-analysis",
+ "trace-cxx",
  "trace-db",
+ "trace-ecma",
  "trace-ir",
- "trace-parse",
+ "trace-pipeline",
  "trace-preproc",
  "tree-sitter",
+ "walkdir",
+]
+
+[[package]]
+name = "trace-cxx"
+version = "0.2.0"
+dependencies = [
+ "hashbrown 0.17.1",
+ "indexmap",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "trace-ir",
+ "trace-preproc",
+ "tree-sitter",
+ "tree-sitter-c",
+ "tree-sitter-cpp",
  "walkdir",
 ]
 
@@ -928,8 +950,21 @@ dependencies = [
  "tempfile",
  "thiserror",
  "trace-analysis",
+ "trace-ecma",
  "trace-ir",
  "trace-preproc",
+]
+
+[[package]]
+name = "trace-ecma"
+version = "0.2.0"
+dependencies = [
+ "rustc-hash",
+ "tempfile",
+ "trace-ir",
+ "tree-sitter",
+ "tree-sitter-arkts",
+ "walkdir",
 ]
 
 [[package]]
@@ -954,9 +989,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "trace-analysis",
+ "trace-cxx",
  "trace-db",
  "trace-ir",
- "trace-parse",
  "trace-preproc",
  "url",
 ]
@@ -979,23 +1014,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "trace-parse"
+name = "trace-pipeline"
 version = "0.2.0"
 dependencies = [
- "hashbrown 0.17.1",
- "indexmap",
- "rayon",
- "rustc-hash",
- "serde",
- "serde_json",
  "tempfile",
- "thiserror",
+ "trace-analysis",
+ "trace-cxx",
+ "trace-ecma",
  "trace-ir",
  "trace-preproc",
  "tree-sitter",
- "tree-sitter-c",
- "tree-sitter-cpp",
- "walkdir",
 ]
 
 [[package]]
@@ -1020,6 +1048,16 @@ dependencies = [
  "regex-syntax",
  "serde_json",
  "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-arkts"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3f34bb5f7037c2e13d4d2e42d6828f3cc0899666e77d4c6a0594348900fd629"
+dependencies = [
+ "cc",
  "tree-sitter-language",
 ]
 

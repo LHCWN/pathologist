@@ -3,8 +3,8 @@ use crate::common;
 use common::*;
 use rusqlite::Connection;
 use trace_analysis::analyze;
+use trace_cxx::build_program;
 use trace_db::{call_edges, find_functions_at, CallEdgeFilter};
-use trace_parse::build_program;
 
 #[test]
 fn macro_body_calls_export_spelling_and_expansion_positions() {

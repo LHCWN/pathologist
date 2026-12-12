@@ -1,0 +1,611 @@
+use std::process::Command;
+
+use rusqlite::Connection;
+
+fn trace() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_trace"))
+}
+
+#[test]
+fn ecma_only_analysis_writes_a_queryable_database() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.ts"),
+        "export function helper(): void {}\nexport function main(): void { helper(); }\n",
+    )
+    .unwrap();
+    let db = dir.path().join("ecma.db");
+    let output = trace()
+        .arg("analyze")
+        .arg(dir.path())
+        .args(["--languages", "ecma", "-o"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "trace analyze failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let conn = Connection::open(db).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM modules", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(
+        conn.query_row("SELECT COUNT(*) FROM functions", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap()
+            >= 2
+    );
+    assert!(
+        conn.query_row("SELECT COUNT(*) FROM call_edges", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap()
+            >= 1
+    );
+}
+
+#[test]
+fn ecma_recovers_invalid_utf8_and_honors_local_input_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let external_api = dir.path().join("api");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&external_api).unwrap();
+    std::fs::write(
+        project.join("legacy.js"),
+        b"const label = '\xe9';\nexport function legacy() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("main.ts"),
+        "import { legacy } from './legacy.js'; export function run() { legacy(); }",
+    )
+    .unwrap();
+    std::fs::write(project.join("native.cpp"), "void native() {}\n").unwrap();
+    std::fs::write(
+        external_api.join("types.ts"),
+        "export function external() {}\n",
+    )
+    .unwrap();
+
+    let db = dir.path().join("trace.db");
+    let output = trace()
+        .arg("analyze")
+        .arg(&project)
+        .args(["--languages", "ecma", "--require-local-inputs", "-o"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let conn = Connection::open(db).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM diagnostics WHERE message LIKE 'invalid UTF-8%' AND line=1",
+            [],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(conn.query_row("SELECT count(*) FROM call_edges e JOIN functions f ON f.id=e.callee_fn_id WHERE f.qualified_name='legacy' AND f.is_defined=1", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
+    for languages in ["ecma", "all"] {
+        let output = trace()
+            .arg("analyze")
+            .arg(&project)
+            .args([
+                "--languages",
+                languages,
+                "--require-local-inputs",
+                "--ecma-api-root",
+            ])
+            .arg(&external_api)
+            .arg("--bundle")
+            .arg(dir.path().join("rejected"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("ECMA API root is outside the target tree"));
+    }
+}
+
+#[test]
+fn mixed_analysis_writes_a_three_database_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.c"),
+        "int helper(void) { return 1; }\nint main(void) { return helper(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.ts"),
+        "export function ecmaMain(): void {}\n",
+    )
+    .unwrap();
+    let bundle = dir.path().join("bundle");
+    let output = trace()
+        .arg("analyze")
+        .arg(dir.path())
+        .args(["--languages", "cxx,ecma", "--bundle"])
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "trace analyze failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(bundle.join("trace.meta.db").is_file());
+    assert!(bundle.join("trace.cxx.db").is_file());
+    assert!(bundle.join("trace.ecma.db").is_file());
+
+    let meta = Connection::open(bundle.join("trace.meta.db")).unwrap();
+    assert_eq!(
+        meta.query_row("SELECT COUNT(*) FROM databases", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    let cxx = Connection::open(bundle.join("trace.cxx.db")).unwrap();
+    assert!(
+        cxx.query_row("SELECT COUNT(*) FROM functions", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap()
+            >= 2
+    );
+    let ecma = Connection::open(bundle.join("trace.ecma.db")).unwrap();
+    assert_eq!(
+        ecma.query_row("SELECT COUNT(*) FROM modules", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn ecma_catalog_records_api_imports_and_preserves_native_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let sdk = dir.path().join("api");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&sdk).unwrap();
+    std::fs::write(
+        sdk.join("@ohos.router.d.ts"),
+        "export declare function push(path: string): void;
+export interface Options {}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("main.ets"),
+        r#"
+        import { push, type Options } from '@ohos.router';
+        export native function nativeCall(): void;
+        function native() {}
+        class Service {
+            native run(): void;
+        }
+        function main() {
+            native();
+            nativeCall();
+            push('route');
+            new Service().run();
+        }
+    "#,
+    )
+    .unwrap();
+    let db = dir.path().join("ecma.db");
+    let run = || {
+        trace()
+            .arg("analyze")
+            .arg(&project)
+            .args(["--languages", "ecma", "--ecma-api-root"])
+            .arg(&sdk)
+            .arg("-o")
+            .arg(&db)
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(conn.query_row(
+        "SELECT COUNT(*) FROM imports i JOIN modules m ON i.resolved_module_id=m.id WHERE m.is_external=1",
+        [], |row| row.get::<_, i64>(0)
+    ).unwrap(), 2);
+    assert_eq!(
+        conn.query_row("SELECT SUM(is_type_only) FROM imports", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM functions WHERE is_native AND name IN ('nativeCall', 'run')",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM call_edges e JOIN functions f ON f.id=e.callee_fn_id WHERE name='native' AND NOT is_native AND is_defined", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM call_edges e JOIN functions f ON f.id=e.callee_fn_id WHERE name='push' AND kind != 'external'", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    let identity = trace_db::database_identity(&conn).unwrap();
+    drop(conn);
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        trace_db::database_identity(&Connection::open(db).unwrap()).unwrap(),
+        identity
+    );
+}
+
+#[test]
+fn ani_bundle_connects_an_arkts_call_to_cpp_and_records_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ani_bridge");
+    let output = trace()
+        .arg("analyze")
+        .arg(source)
+        .args(["--languages", "cxx,ecma", "--link-ani", "--bundle"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let conn = Connection::open(dir.path().join("trace.meta.db")).unwrap();
+    conn.execute(
+        "ATTACH DATABASE ?1 AS arkts",
+        [dir.path().join("trace.ecma.db").to_str().unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "ATTACH DATABASE ?1 AS cpp",
+        [dir.path().join("trace.cxx.db").to_str().unwrap()],
+    )
+    .unwrap();
+    let path: (String, String, String, String) = conn.query_row(
+        "SELECT entry.qualified_name, native.qualified_name, impl.name, helper.name
+         FROM language_bridges b
+         JOIN arkts.functions native ON native.id = b.caller_fn_id AND native.symbol_key = b.caller_symbol_key
+         JOIN arkts.call_edges incoming ON incoming.callee_fn_id = native.id
+         JOIN arkts.functions entry ON entry.id = incoming.caller_fn_id
+         JOIN cpp.raw_functions impl ON impl.id = b.callee_fn_id
+         JOIN cpp.raw_call_edges outgoing ON outgoing.caller_fn_id = impl.id
+         JOIN cpp.raw_functions helper ON helper.id = outgoing.callee_fn_id
+         WHERE b.kind = 'ani' AND b.resolution = 'language_bridge' AND b.call_site_id = ?1",
+        [trace_ir::SYNTHETIC_CALL_SITE.0],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(
+        path,
+        (
+            "demo.run".into(),
+            "demo.nativeEcho".into(),
+            "Echo".into(),
+            "adjust".into()
+        )
+    );
+    let provenance: (String, String, String, u32) = conn
+        .query_row(
+            "SELECT file_path, owner, signature, line FROM bridge_sites",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert!(provenance.0.ends_with("native.cpp"));
+    assert_eq!(
+        (&*provenance.1, &*provenance.2, provenance.3),
+        ("demo", "i:i", 34)
+    );
+}
+
+#[test]
+fn ani_requires_an_active_binding_with_a_unique_owner_and_implementation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    let bundle = dir.path().join("bundle");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("demo.ets"),
+        include_str!("../../../../tests/fixtures/ani_bridge/demo.ets"),
+    )
+    .unwrap();
+    let source = include_str!("../../../../tests/fixtures/ani_bridge/native.cpp")
+        .replace(
+            "int RegisterDemo(ani_env *env) {",
+            r#"constexpr const char *OWNER = "demo";
+int RegisterDemo(ani_env *env) {"#,
+        )
+        .replace(r#"FindNamespace("demo","#, "FindNamespace(OWNER,");
+    let other = r#"
+        static int Other(ani_env *, int value) { return value; }
+        int RegisterOther(ani_env *env) {
+            ani_namespace *ns = nullptr;
+            env->FindNamespace("other", &ns);
+            NativeTable functions = {
+                ani_native_function{"nativeEcho", "i:i", reinterpret_cast<void *>(Other)},
+            };
+            return env->Namespace_BindNativeFunctions(ns, functions.data(), functions.size());
+        }
+    "#;
+    let conflict = other
+        .replace(r#""other""#, r#""demo""#)
+        .replace("RegisterOther", "RegisterConflict");
+    let run = |active| {
+        std::fs::write(
+            root.join("native.cpp"),
+            format!(
+                "{source}
+{other}
+#if {active}
+{conflict}
+#endif
+"
+            ),
+        )
+        .unwrap();
+        let output = trace()
+            .arg("analyze")
+            .arg(&root)
+            .args(["--languages", "cxx,ecma", "--link-ani", "--bundle"])
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let conn = Connection::open(bundle.join("trace.meta.db")).unwrap();
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM language_bridges),
+                    (SELECT COUNT(*) FROM bridge_diagnostics WHERE message LIKE 'conflicting ANI registrations%')",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).unwrap()
+    };
+    assert_eq!(run(0), (1, 0));
+    assert_eq!(run(1), (0, 1));
+}
+
+#[test]
+fn ani_uses_the_configured_registration_scope_and_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("demo.ets"),
+        include_str!("../../../../tests/fixtures/ani_bridge/demo.ets"),
+    )
+    .unwrap();
+    let base = include_str!("../../../../tests/fixtures/ani_bridge/native.cpp");
+    let run = |before_table: &str, before_bind: &str, define: Option<&str>| {
+        let cpp = base
+            .replace(
+                "    NativeTable functions",
+                &format!("{before_table}    NativeTable functions"),
+            )
+            .replace(
+                "    return env->Namespace_Bind",
+                &format!("{before_bind}\n    return env->Namespace_Bind"),
+            );
+        std::fs::write(source.join("native.cpp"), cpp).unwrap();
+        let bundle = dir.path().join("bundle");
+        let mut command = trace();
+        command
+            .arg("analyze")
+            .arg(&source)
+            .args(["--languages", "all", "--link-ani", "--bundle"])
+            .arg(&bundle);
+        if let Some(define) = define {
+            command.args(["-D", define]);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let db = Connection::open(bundle.join("trace.meta.db")).unwrap();
+        db.query_row("SELECT count(*) FROM language_bridges", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(run("    auto Echo = &adjust;\n", "", None), 0);
+    assert_eq!(
+        run(
+            "",
+            r#"    ani_env *other = env; other->FindNamespace("other", &ns);"#,
+            None
+        ),
+        0
+    );
+    let write = "#if CHANGE_BINDING\n    functions.item.address = nullptr;\n#endif";
+    assert_eq!(run("", write, None), 1);
+    assert_eq!(
+        run(
+            "    /* comment\n       ending on the declaration line */ ",
+            write,
+            None
+        ),
+        1
+    );
+    assert_eq!(run("", write, Some("CHANGE_BINDING=1")), 0);
+    std::fs::write(
+        source.join("compile_commands.json"),
+        serde_json::to_vec(&serde_json::json!([{
+            "directory": source,
+            "file": "native.cpp",
+            "arguments": ["clang++", "-DCHANGE_BINDING=1", "-c", "native.cpp"]
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(run("", write, None), 0);
+}
+
+#[test]
+fn mixed_bundle_links_ani_and_napi_with_registration_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("bundle");
+    for (name, source) in [
+        (
+            "demo.ets",
+            include_str!("../../../../tests/fixtures/ani_bridge/demo.ets"),
+        ),
+        (
+            "ani.cpp",
+            include_str!("../../../../tests/fixtures/ani_bridge/native.cpp"),
+        ),
+        (
+            "napi.js",
+            include_str!("../../../../tests/fixtures/napi_bridge/demo.js"),
+        ),
+        (
+            "napi.cpp",
+            include_str!("../../../../tests/fixtures/napi_bridge/native.cpp"),
+        ),
+        (
+            "napi_impl.cpp",
+            "struct napi_module;\n\
+             struct napi_property_descriptor;\n\
+             void napi_module_register(napi_module *) {}\n\
+             int napi_define_properties(void *, void *, unsigned, const napi_property_descriptor *) { return 0; }\n",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    for flags in [
+        &["--languages", "all", "--link-ani", "--link-napi"][..],
+        &["--ecma-all", "--languages", "all", "--link-ani"][..],
+        &["--ecma-all"][..],
+    ] {
+        let output = trace()
+            .arg("analyze")
+            .arg(dir.path())
+            .args(flags)
+            .arg("--bundle")
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let db = Connection::open(bundle.join("trace.meta.db")).unwrap();
+    for (file, alias) in [("trace.ecma.db", "ecma"), ("trace.cxx.db", "cpp")] {
+        db.execute(
+            &format!("ATTACH ?1 AS {alias}"),
+            [bundle.join(file).to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let passes: String = db
+        .query_row(
+            "SELECT json_extract(options_json, '$.bridge_passes') FROM analysis_run",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(passes, r#"["ani","napi"]"#);
+    let mut stmt = db
+        .prepare(
+            "SELECT f.name, target.name, s.owner, s.file_path, s.line
+         FROM language_bridges b
+         JOIN ecma.functions f ON f.id=b.caller_fn_id
+         JOIN cpp.raw_functions target ON target.id=b.callee_fn_id
+         JOIN bridge_sites s ON s.bridge_id=b.id
+         WHERE b.kind='napi' AND b.resolution='language_bridge' AND b.call_site_id=4294967295
+         AND EXISTS (SELECT 1 FROM ecma.call_edges e WHERE e.callee_fn_id=f.id)
+         ORDER BY f.name",
+        )
+        .unwrap();
+    let rows: Vec<(String, String, u32)> = stmt
+        .query_map([], |row| {
+            let owner: String = row.get(2)?;
+            let path: String = row.get(3)?;
+            assert_eq!(owner, "trace_demo");
+            assert!(std::path::Path::new(&path).ends_with("napi.cpp"));
+            Ok((row.get(0)?, row.get(1)?, row.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "@ohos.trace_demo#default.echo".into(),
+                "demo::Echo".into(),
+                46
+            ),
+            ("@ohos.trace_demo#echo".into(), "demo::Echo".into(), 46),
+            ("@ohos.trace_demo#ping".into(), "demo::Ping".into(), 37),
+        ]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM language_bridges WHERE kind='ani'",
+            [],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM bridge_diagnostics", [], |row| row
+            .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    drop(stmt);
+    drop(db);
+    let snapshot = || {
+        ["trace.meta.db", "trace.cxx.db", "trace.ecma.db"]
+            .map(|name| std::fs::read(bundle.join(name)).unwrap())
+    };
+    let before = snapshot();
+    let output = trace()
+        .arg("analyze")
+        .arg(dir.path())
+        .args(["--languages", "ecma", "--bundle"])
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("bundle members would change"));
+    assert_eq!(snapshot(), before);
+}

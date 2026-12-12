@@ -20,6 +20,7 @@ mod cpp_visibility_linkage;
 mod cross_tu_tests;
 mod dep_root_tests;
 mod dlsym_cases;
+mod ecma_cases;
 mod execution_contexts;
 mod explore_tests;
 mod flow_origin_sites;

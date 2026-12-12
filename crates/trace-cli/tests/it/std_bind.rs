@@ -382,7 +382,7 @@ fn jthread_reserves_the_first_placeholder_for_its_stop_token() {
     assert_eq!(indirect_at(p, a, "StopWork", "cb"), ["ReviewHit"]);
 
     let root = fixture("std_bind");
-    let mut program = trace_parse::build_program(&root, &default_opts(&root)).expect("build");
+    let mut program = trace_cxx::build_program(&root, &default_opts(&root)).expect("build");
     let token = local_variable(&program, "StopWork", "token");
     program.symbols.variable_mut(token).type_id = program.types.unknown();
     let (_, analysis) = trace_analysis::analyze(&program);

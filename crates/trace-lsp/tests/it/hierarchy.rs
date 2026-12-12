@@ -48,7 +48,7 @@ impl Fixture {
     }
 
     fn program(&self) -> Program {
-        trace_parse::build_program(
+        trace_cxx::build_program(
             &self.root,
             &trace_preproc::PreprocessOptions::new().with_include(self.root.clone()),
         )
@@ -726,7 +726,7 @@ fn dependency_declarations_remain_navigable() {
     let options = trace_preproc::PreprocessOptions::new()
         .with_include(fixture.root.clone())
         .with_dep(local_path(&dependency));
-    let program = trace_parse::build_program(&fixture.root, &options).unwrap();
+    let program = trace_cxx::build_program(&fixture.root, &options).unwrap();
     fixture.export(&program, false);
     let mut server = fixture.server();
     let caller = item(&mut server, &fixture.functions("dep_user")[0]);

@@ -4,7 +4,7 @@ use crate::common;
 
 use common::*;
 use trace_analysis::{analyze, analyze_with_options, AnalyzeOptions, ResolutionKind};
-use trace_parse::build_program;
+use trace_cxx::build_program;
 
 fn program() -> trace_ir::Program {
     let root = fixture("dlsym");

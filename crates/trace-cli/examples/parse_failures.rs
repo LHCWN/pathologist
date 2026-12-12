@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use trace_parse::{
+use trace_cxx::{
     collect_unrecovered_parse_errors, discover_source_files, has_parse_errors, node_text,
     parse_source_with_lang, IncludeGraph, IndexSourceCache, SourceLang,
 };
@@ -58,7 +58,7 @@ fn run(mut args: impl Iterator<Item = String>, output: &mut impl Write) -> Resul
     let eff_opts = eff_opts.for_indexing().with_inline_include_bodies(false);
     let cpp_tus: HashSet<PathBuf> = files
         .iter()
-        .filter(|p| trace_parse::is_cpp_path(p))
+        .filter(|p| trace_cxx::is_cpp_path(p))
         .map(|p| include_graph.intern_path(p))
         .collect();
 
@@ -157,7 +157,7 @@ fn load_parse_failures_from_db(db: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn index_lang(path: &Path, cpp_tus: &HashSet<PathBuf>, graph: &IncludeGraph) -> SourceLang {
-    if trace_parse::is_cpp_path(path) || trace_parse::is_cpp_header_path(path) {
+    if trace_cxx::is_cpp_path(path) || trace_cxx::is_cpp_header_path(path) {
         return SourceLang::Cpp;
     }
     if path.extension().and_then(|e| e.to_str()) == Some("h") {

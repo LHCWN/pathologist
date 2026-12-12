@@ -136,7 +136,7 @@ void caller(C *p) {
         {"directory":root.path(),"output":"one","arguments":["c++","common.o","one.o","-o","one"]},
         {"directory":root.path(),"output":"two","arguments":["c++","common.o","two.o","-o","two"]}
     ]).to_string()).unwrap();
-    let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+    let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
     assert_eq!(program.link_targets.len(), 2);
     assert!(program.symbols.has_target_scopes());
     assert!(!program.diagnostics.iter().any(|d| d.stage == "parse"));
@@ -227,7 +227,7 @@ void caller(C *c) {
 }
 "#,
     )]);
-    let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+    let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
     assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
     let (pag, analysis) = trace_analysis::analyze_with_options(
         &program,
@@ -340,7 +340,7 @@ void arrow(int *p = (ptr->*&C::get)()) {}
     ]);
     for jobs in [1, 3] {
         let program =
-            trace_parse::build_program_with_jobs(root.path(), &default_opts(root.path()), jobs)
+            trace_cxx::build_program_with_jobs(root.path(), &default_opts(root.path()), jobs)
                 .unwrap();
         assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
         let (pag, analysis) = trace_analysis::analyze_with_options(
@@ -562,7 +562,7 @@ void put(void **p, void *v) { *p = v; }
 void stored(void) { F f; void *a = (void *)good; put((void **)&f, a); f(1); }
 "#;
         let root = scratch(&[(&format!("main.{extension}"), source)]);
-        let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+        let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
         let (_, analysis) = trace_analysis::analyze(&program);
         for caller in ["call", "stored"] {
             assert!(
@@ -853,7 +853,7 @@ void local(void) { Entry e = (Entry)thread_main3; e(0); }
 void control(void) { create(thread_main_int); }
 "#,
         )]);
-        let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+        let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
         assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
         let (_, analysis) = trace_analysis::analyze(&program);
         for (caller, target) in [
@@ -929,7 +929,7 @@ void use(struct S *p) { p->cb(); }
 void source(void) { use((struct S *)zero); use((struct S *)one); use((struct S *)two); }
 "#,
         )]);
-        let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+        let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
         assert!(
             !program.diagnostics.iter().any(|d| d.stage == "parse"),
             "{:?}",
@@ -962,7 +962,7 @@ void use_one(struct T *p) { p->cb(1); }
 void source(void) { use_zero((struct S *)zero); use_zero((struct S *)one); use_one((struct T *)zero_t); use_one((struct T *)one_t); }
 "#,
     )]);
-    let mut program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+    let mut program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
     assert!(!program.diagnostics.iter().any(|d| d.stage == "parse"));
     // Model the declaration-only form retained without lowered parameter
     // variables: signature metadata still knows the explicit arity.
@@ -1081,7 +1081,7 @@ fn declaration_macro_recovery_preserves_member_pointer_operator_edges() {
         ("good.cpp", "struct V { int operator->*(int); }; int ov(V v) { return 1 + v->*0; }"),
         ("withmacro.cpp", "struct W { int operator->*(int); }; FFI_EXPORT int ov2(W w) { return 1 + w->*0; } struct S { DECLARE_SINGLETON(S) public: int ov3(W w) { return 1 + w->*0; } };"),
     ]);
-    let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+    let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
     assert_eq!(
         program
             .diagnostics
@@ -1131,7 +1131,7 @@ struct PlainHolder { int *plain[2]; int y; };
 struct StrideHolder { Holder stride[3]; };
 "#,
     )]);
-    let program = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+    let program = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
     assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
     let (pag, analysis) = trace_analysis::analyze(&program);
     let db = root.path().join("layout.db");

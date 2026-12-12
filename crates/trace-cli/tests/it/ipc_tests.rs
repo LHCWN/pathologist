@@ -5,7 +5,7 @@ use crate::common;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use trace_analysis::{analyze, analyze_with_options, AnalyzeOptions, ResolutionKind};
-use trace_parse::build_program;
+use trace_cxx::build_program;
 use trace_preproc::PreprocessOptions;
 
 fn fixture(name: &str) -> PathBuf {
@@ -222,7 +222,7 @@ fn check_summary_partition(case: PartitionCase) -> Vec<PartitionEdge> {
     }
     let mut opts = PreprocessOptions::new().with_include(root.to_path_buf());
     opts.test_partition = policy;
-    let program = trace_parse::build_program_with_jobs(root, &opts, jobs).unwrap();
+    let program = trace_cxx::build_program_with_jobs(root, &opts, jobs).unwrap();
     assert_eq!(program.symbols.has_target_scopes(), images);
     let (_, analysis) = common::analyze_with_datashare_summary(&program);
     let functions = &program.symbols.functions;

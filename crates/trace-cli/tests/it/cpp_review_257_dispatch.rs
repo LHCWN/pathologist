@@ -32,7 +32,7 @@ fn selected_free_arrow_star_returns_survive_cross_tu_merge() {
         ("main.cpp", "#include \"api.hpp\"\nvoid caller(P p){(p->*X{})();}"),
     ]);
     for jobs in [1, 4] {
-        let p = trace_parse::build_program_with_jobs(root.path(), &default_opts(root.path()), jobs)
+        let p = trace_cxx::build_program_with_jobs(root.path(), &default_opts(root.path()), jobs)
             .unwrap();
         let (_, a) = trace_analysis::analyze(&p);
         assert!(has_any_edge(&p, &a, "caller", "alpha"));
@@ -56,7 +56,7 @@ fn member_pointer_qualifiers_survive_typedef_and_header_merge() {
             "#include \"api.hpp\"\nvoid caller(const C &c){H h; h.pm=&C::f; (c.*h.pm)();}",
         ),
     ]);
-    let p = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+    let p = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
     assert!(
         !p.diagnostics.iter().any(|d| d.stage == "parse"),
         "{:?}",
@@ -79,7 +79,7 @@ fn member_pointer_qualifiers_survive_typedef_and_header_merge() {
 #[test]
 fn virtual_member_pointer_results_stay_with_the_dispatching_site() {
     let root = scratch(&[("main.cpp", "int left,right; struct A { virtual int *get(){return &left;} }; struct L final:A { int *get() override{return &left;} }; struct R final:A { int *get() override{return &right;} }; void caller(L &l,R &r){auto pm=&A::get; int *one=(l.*pm)(); int *two=(r.*pm)();}")]);
-    let p = trace_parse::build_program(root.path(), &default_opts(root.path())).unwrap();
+    let p = trace_cxx::build_program(root.path(), &default_opts(root.path())).unwrap();
     let (pag, a) = trace_analysis::analyze_with_options(
         &p,
         trace_analysis::AnalyzeOptions {

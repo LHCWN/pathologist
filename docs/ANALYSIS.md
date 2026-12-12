@@ -429,7 +429,7 @@ identity only changes the key they are stored under.
 `StorageClass::Global` — the one storage class that denotes a linker-visible
 symbol. Internal-linkage variables are registered `FileStatic`: a file
 `static`, a namespace `static`, a variable of an anonymous namespace
-(`storage_for` in `trace-parse/src/lower.rs`), and a static data member of a
+(`storage_for` in `trace-cxx/src/lower.rs`), and a static data member of a
 class declared in one. The exception is a C++ `const`/`constexpr` variable at
 file or namespace scope, which has internal linkage but stays `Global` (see
 the imprecision under "Link targets and weak symbols" below). So an anonymous
@@ -482,7 +482,7 @@ before an external global). That is the scope walk's precedence too, so the
 two paths never disagree. Inside a class or namespace, an unqualified name
 not bound by a local takes the traversal (`ptr` inside `namespace a`
 reads `a::ptr` before `::ptr`; `member` inside `Holder`'s member functions
-reads `Holder::member`). `lookup_var` in `trace-parse/src/lower.rs` is that one
+reads `Holder::member`). `lookup_var` in `trace-cxx/src/lower.rs` is that one
 lookup, and every expression position reaches it through `lookup_var_node`
 for an `identifier` or `qualified_identifier`: values, assignment targets,
 arguments (`&a::ptr` passes the cell as `&x` does; see [Argument flow](POINTERS.md#argument-flow)), returns
@@ -565,7 +565,7 @@ and a union's, since a C++ union is a class) has
 one shared storage for the whole program, not a per-instance slot, so it is
 registered as a canonical `Variable` — the same identity mechanism a
 namespace-scope global uses — instead of being swept into the class's
-instance-field layout (`trace-parse/src/lower.rs`, `lower_struct_specifier`'s
+instance-field layout (`trace-cxx/src/lower.rs`, `lower_struct_specifier`'s
 field loop routes a `static` member to `register_static_data_member` and
 `continue`s past the `fields.push` an ordinary field takes). Its canonical
 name is `{class}::{member}` (`Holder::member`, `nest::Box::member`), keyed the
@@ -583,7 +583,7 @@ in-class keys equal to their out-of-class definitions' keys.
 A member access that names a static data member (`h.m`, `p->m`, `this->m`,
 or `d.m` for a member of `d`'s base class) is that member's variable, the
 same storage `Holder::m` names. It is not an instance field.
-`static_member_access` in `trace-parse/src/lower.rs` types the receiver and
+`static_member_access` in `trace-cxx/src/lower.rs` types the receiver and
 probes `{class}::{member}`, then each base class. The value, store,
 address-of and argument positions ask it before they take the field path.
 An instance field never pays for receiver typing: the leaf pre-filter
@@ -612,7 +612,7 @@ initializer.
 member declared with a function pointer declarator (`void (*handler)(int, uint32_t);`,
 with or without an in-class initializer `= nullptr`, array dimensions, or multiple
 pointer levels) declares a data field, not a member function. `member_decl_is_function`
-in `trace-parse/src/lower.rs` rejects function pointer declarators
+in `trace-cxx/src/lower.rs` rejects function pointer declarators
 (`is_function_pointer_declarator`, `declarator_is_pointer_to_fn`), preventing them
 from entering member prototype registration and `program.symbols.functions`.
 Instead, they are indexed into the struct's field layout with `TypeDesc::FnPtr`.

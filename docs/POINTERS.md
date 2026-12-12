@@ -529,7 +529,7 @@ passes any number. Neither is a position, so the analysis treats a pack as
 **one variable that stands for every element** and wires it both ways. This
 section is the authoritative statement of the rule; lowering
 (`lower_parameters`, `collect_call_arg_nodes`, `mark_pack_actuals`,
-`trace-parse/src/lower.rs`), the solver (`wire_actuals`, `recorded_position`,
+`trace-cxx/src/lower.rs`), the solver (`wire_actuals`, `recorded_position`,
 `trace-analysis/src/solver.rs`), tests (`tests/fixtures/cpp_variadic_packs`,
 `cpp_bind_packaged_task`) and reports link here. No new flow constraint kind
 is added: the wiring is the ordinary actual-to-formal copy of

@@ -7,8 +7,8 @@ use crate::common;
 
 use common::*;
 use trace_analysis::{analyze, ResolutionKind};
+use trace_cxx::{build_program, build_program_with_jobs};
 use trace_ir::Linkage;
-use trace_parse::{build_program, build_program_with_jobs};
 
 /// `struct Widget *WidgetGet(void);` is declared in a header and defined in
 /// another TU. Lowering used to register a *variable* named `WidgetGet` for

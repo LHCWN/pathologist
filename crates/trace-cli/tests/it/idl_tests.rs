@@ -5,8 +5,8 @@ use crate::common;
 use common::{fixture, fn_name, has_any_edge, has_edge, unix_paths};
 use std::path::Path;
 use trace_analysis::{analyze, analyze_with_options, AnalyzeOptions, ResolutionKind};
+use trace_cxx::build_program_with_jobs;
 use trace_ir::Program;
-use trace_parse::build_program_with_jobs;
 use trace_preproc::PreprocessOptions;
 
 fn build(root: &Path, opts: PreprocessOptions) -> Program {

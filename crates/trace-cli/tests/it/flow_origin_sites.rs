@@ -5,8 +5,8 @@
 //! `tests/fixtures/flow_origin_sites/`.
 
 use crate::common::*;
+use trace_cxx::build_program;
 use trace_db::open_db;
-use trace_parse::build_program;
 
 /// Where one exported operation says it happens: enclosing function name,
 /// file name (last path component), line and column.

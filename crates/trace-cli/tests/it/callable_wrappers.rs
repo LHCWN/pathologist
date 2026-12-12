@@ -87,7 +87,7 @@ void Caller() { Wrap(Target); }
 
 fn wrap_with(context: &str) -> (Program, AnalysisResult) {
     let dir = scratch(&[("wrap.cpp", WRAP)]);
-    let program = trace_parse::build_program(dir.path(), &default_opts(dir.path())).expect("build");
+    let program = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).expect("build");
     let analysis = analyze_with_models(
         &program,
         &format!(

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use trace_analysis::{analyze_with_options, AnalyzeOptions, FnModelSet};
+use trace_cxx::build_program_for_analysis_with_models;
 use trace_db::{export_to_sqlite, ExportOptions};
-use trace_parse::build_program_for_analysis_with_models;
 use trace_preproc::PreprocessOptions;
 
 /// Rust-owned copy of the C options, so no borrowed C pointer outlives the
