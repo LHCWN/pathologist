@@ -20,6 +20,288 @@ fn direct_call_exact_edge() {
     ));
 }
 
+#[test]
+fn local_callback_fields_keep_object_identity_and_escaping_tables_keep_flow() {
+    let root = fixture("local_callback_fields");
+    let program = build_program(&root, &default_opts(&root)).expect("build");
+    let (pag, analysis) = trace_analysis::analyze_with_options(
+        &program,
+        trace_analysis::AnalyzeOptions {
+            retain_points_to: true,
+            ..Default::default()
+        },
+    );
+    assert!(analysis.solve.converged);
+    for (caller, spelling, expected) in [
+        ("separate", "first.run", &["alpha"][..]),
+        ("separate", "second.run", &["beta"][..]),
+        ("through_alias", "address->run", &["added", "alpha"][..]),
+        ("through_alias", "second.run", &["beta"][..]),
+        ("separate_cpp", "first.run", &["first_callback"][..]),
+        ("separate_cpp", "second.run", &["second_callback"][..]),
+    ] {
+        let mut targets: Vec<_> = analysis
+            .call_edges
+            .iter()
+            .filter(|edge| edge.resolution == ResolutionKind::Indirect)
+            .filter(|edge| fn_name(&program, edge.caller) == caller)
+            .filter(|edge| {
+                program
+                    .symbols
+                    .call_site_by_id(edge.call_site)
+                    .unwrap()
+                    .callee_name
+                    .as_ref()
+                    == spelling
+            })
+            .map(|edge| fn_name(&program, edge.callee))
+            .collect();
+        targets.sort_unstable();
+        assert_eq!(targets, expected, "{caller}: {spelling}");
+    }
+    for (caller, callback) in [
+        ("escapes", "registered"),
+        ("invoke_parameter", "registered"),
+        ("invoke_copy", "copied_callback"),
+    ] {
+        assert!(has_edge(
+            &program,
+            &analysis,
+            caller,
+            callback,
+            ResolutionKind::Indirect
+        ));
+    }
+    assert!(pag
+        .locations
+        .iter()
+        .any(|loc| loc.kind == trace_analysis::LocKind::FieldSummary));
+    let fields: Vec<_> = pag
+        .locations
+        .iter()
+        .filter(|loc| {
+            loc.kind == trace_analysis::LocKind::Field
+                && loc.fn_id.is_some_and(|f| {
+                    matches!(fn_name(&program, f).as_str(), "separate" | "through_alias")
+                })
+        })
+        .collect();
+    assert_eq!(fields.len(), 4);
+    assert!(fields
+        .iter()
+        .all(|loc| pag.summary_for_field_loc(loc.id).is_none()));
+
+    for constraint in &pag.constraints {
+        if constraint.kind != trace_analysis::ConstraintKind::Gep {
+            continue;
+        }
+        let trace_analysis::PagNodeKind::Var(var) = pag.nodes[constraint.dst.0 as usize].kind
+        else {
+            continue;
+        };
+        if program
+            .symbols
+            .variable(var)
+            .fn_id
+            .is_some_and(|f| matches!(fn_name(&program, f).as_str(), "separate" | "through_alias"))
+        {
+            let pointees = &analysis.points_to[&constraint.dst];
+            assert_eq!(pointees.len(), 1);
+            assert!(pointees
+                .iter()
+                .all(|id| fields.iter().any(|loc| loc.id == *id)));
+        }
+    }
+}
+
+#[test]
+fn local_callback_field_writes_through_references_reach_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("table.h"),
+        r#"
+#pragma once
+struct Table { void (*run)(); };
+void original();
+void install(Table &table);
+inline void reference_in_header() {
+    Table first{original};
+    Table &alias(first);
+    install(alias);
+    first.run();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("caller.cpp"),
+        r#"
+#include "table.h"
+void reference_in_source() {
+    Table first{original};
+    Table &alias = first;
+    install(alias);
+    first.run();
+    reference_in_header();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("installer.cpp"),
+        r#"
+#include "table.h"
+void original() {}
+static void installed() {}
+void install(Table &table) { table.run = installed; }
+"#,
+    )
+    .unwrap();
+    let program = build_program(root, &default_opts(root)).expect("build");
+    let (_, analysis) = analyze(&program);
+    assert!(analysis.solve.converged);
+    for caller in ["reference_in_source", "reference_in_header"] {
+        assert!(
+            has_edge(
+                &program,
+                &analysis,
+                caller,
+                "installed",
+                ResolutionKind::Indirect
+            ),
+            "{caller}: the write through the reference must reach first.run()"
+        );
+    }
+}
+
+#[test]
+fn aggregate_callback_copies_keep_their_indirect_targets() {
+    let root = fixture("aggregate_callback_copies");
+    let program = build_program(&root, &default_opts(&root)).expect("build");
+    let (_, analysis) = analyze(&program);
+    assert!(analysis.solve.converged);
+
+    let missing: Vec<_> = [
+        ("copy_into_array", "array_callback"),
+        ("copy_through_alias", "designated_callback"),
+        ("invoke_heap_copy", "heap_callback"),
+        ("copy_into_local", "local_callback"),
+        ("copy_call_result", "result_callback"),
+        ("copy_with_parentheses", "paren_callback"),
+        ("invoke_temporary", "temporary_callback"),
+        ("copy_through_temporary", "temporary_initializer_callback"),
+        ("invoke_braced_argument", "argument_callback"),
+        ("invoke_braced_return", "return_callback"),
+        ("copy_braced_assignment", "assignment_callback"),
+        (
+            "copy_braced_assignment_through_alias",
+            "aliased_assignment_callback",
+        ),
+        ("invoke_capture", "capture_callback"),
+        ("invoke_typed_capture", "typed_capture_callback"),
+        ("copy_through_exception", "exception_callback"),
+        ("invoke_statement_result", "statement_callback"),
+        ("call_member_pointer", "from_member_pointer"),
+        ("pointer_braces", "from_pointer_braces"),
+        ("pointer_array", "from_pointer_array"),
+        ("copy_call_dereference", "from_dereference"),
+        ("rebind_pointer", "before_rebinding"),
+        ("rebind_pointer", "after_rebinding"),
+        ("invoke_field_argument", "from_field_argument"),
+        ("copy_statement_value", "from_statement_value"),
+        ("copy_assignment_value", "from_assignment_value"),
+        ("invoke_generic", "from_generic"),
+        ("copy_compound_array_element", "from_compound_array"),
+        ("catch_by_value", "from_value_catch"),
+        ("copy_braced_range", "from_braced_range"),
+    ]
+    .into_iter()
+    .filter(|&(caller, callback)| {
+        !has_edge(
+            &program,
+            &analysis,
+            caller,
+            callback,
+            ResolutionKind::Indirect,
+        )
+    })
+    .collect();
+    assert!(missing.is_empty(), "missing indirect targets: {missing:?}");
+
+    for (caller, expected) in [
+        ("copy_c_field", vec!["from_c_field"]),
+        ("copy_cpp_field", vec!["from_cpp_field"]),
+        ("copy_generic_result", vec!["from_generic_result"]),
+        (
+            "unselected_generic_keeps_isolation",
+            vec!["generic_first", "generic_second"],
+        ),
+        (
+            "shadowed_c_tables",
+            vec!["inner_callback", "outer_callback"],
+        ),
+        (
+            "copy_into_conditional",
+            vec!["from_conditional_store", "from_conditional_store"],
+        ),
+    ] {
+        let mut targets: Vec<_> = analysis
+            .call_edges
+            .iter()
+            .filter(|edge| {
+                edge.resolution == ResolutionKind::Indirect
+                    && fn_name(&program, edge.caller) == caller
+            })
+            .map(|edge| (edge.call_site, fn_name(&program, edge.callee)))
+            .collect();
+        targets.sort_unstable();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|(_, target)| target.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn local_callback_field_slice_starts_at_one_cell() {
+    let root = fixture("local_callback_fields");
+    let text = std::fs::read_to_string(root.join("main.c")).unwrap();
+    let (line, col) = text
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| {
+            text.find("first.run()")
+                .map(|col| (line as i64 + 1, col as i64 + 7))
+        })
+        .unwrap();
+    let db = cli_analyze(&root, &[]);
+    let connection = open_db(&db).unwrap();
+    let start = trace_db::resolve_slice_start(
+        &connection,
+        "local_callback_fields/main.c",
+        line,
+        col,
+        Some("run"),
+    )
+    .unwrap();
+    assert_eq!(start.nodes.len(), 1);
+    let slice =
+        trace_db::value_slice(&connection, &start, &trace_db::SliceOptions::default()).unwrap();
+    let cell = slice.nodes.iter().find(|n| n.id == start.nodes[0]).unwrap();
+    assert_eq!(cell.label, "run of first");
+    assert_eq!(cell.loc_kind.as_deref(), Some("field"));
+    assert!(slice
+        .edges
+        .iter()
+        .any(|edge| edge.to == cell.id && edge.kind == "mem_write"));
+    assert!(slice.nodes.iter().all(|n| n.label != "run of second"));
+}
+
 /// A namespace-static `Client -> Connection -> Operations` initializer chain
 /// installs `save_payload` in a function-pointer field.
 #[test]
