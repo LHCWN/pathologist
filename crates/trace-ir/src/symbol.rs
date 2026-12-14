@@ -1,4 +1,6 @@
-use crate::{CallName, CallSiteId, FileId, FnId, Span, TypeId, VarId, SYNTHETIC_CALL_SITE};
+use crate::{
+    CallName, CallSiteId, FileId, FnId, Language, Span, TypeId, VarId, SYNTHETIC_CALL_SITE,
+};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -1890,6 +1892,9 @@ pub struct FileInfo {
     /// declarations only, and its entities export with `is_dep = 1` (#60).
     /// Decided once, when the path is interned.
     pub is_dep: bool,
+    /// Source language. C/C++ indexing leaves the default; ECMA frontends set
+    /// the JavaScript/TypeScript/ArkTS variant.
+    pub language: Language,
 }
 
 /// What [`SymbolTable::register_function`] did with a function.
@@ -2095,6 +2100,11 @@ impl SymbolTable {
     /// ([`crate::is_test_path`]) compares lexically, so a symlinked or
     /// relative spelling would be a separate, misclassified file.
     pub fn add_file(&mut self, path: PathBuf) -> FileId {
+        self.add_file_with_language(path, Language::Cpp)
+    }
+
+    /// Add a file with an explicit source language.
+    pub fn add_file_with_language(&mut self, path: PathBuf, language: Language) -> FileId {
         let id = FileId(self.files.len() as u32);
         if self
             .inference_root
@@ -2104,21 +2114,44 @@ impl SymbolTable {
             self.inferred_test_files.insert(id);
         }
         let is_dep = self.canonical_path_is_dep(&path);
-        self.files.push(FileInfo { id, path, is_dep });
+        self.files.push(FileInfo {
+            id,
+            path,
+            is_dep,
+            language,
+        });
         id
     }
 
     /// Intern a file by path: repeated origins (the same header reached
     /// through many TUs) map to one [`FileId`].
     pub fn add_file_interned(&mut self, path: impl AsRef<Path>) -> FileId {
+        self.add_file_interned_with_language(path, Language::Cpp)
+    }
+
+    /// Intern a file with an explicit source language.
+    pub fn add_file_interned_with_language(
+        &mut self,
+        path: impl AsRef<Path>,
+        language: Language,
+    ) -> FileId {
         let path = path.as_ref();
         if let Some(&id) = self.file_by_path.get(path) {
             return id;
         }
         let path = path.to_path_buf();
-        let id = self.add_file(path.clone());
+        let id = self.add_file_with_language(path.clone(), language);
         self.file_by_path.insert(path, id);
         id
+    }
+
+    /// Override a file's language after interning.
+    pub fn set_file_language(&mut self, id: FileId, language: Language) {
+        if let Some(file) = self.files.get_mut(id.0 as usize) {
+            if file.id == id {
+                file.language = language;
+            }
+        }
     }
 
     pub fn file_by_path(&self, path: &Path) -> Option<FileId> {
@@ -2927,7 +2960,7 @@ impl SymbolTable {
                 // qualified name, and folding them together lets the
                 // second overwrite the survivor's span and parameters
                 // and evict the first body's facts -- the same hazard
-                // `base_definitions` guards in trace-parse's merge. A
+                // `base_definitions` guards in trace-cxx's merge. A
                 // pair of definitions therefore keeps the exact id
                 // comparison.
                 let by_shape = types.filter(|_| !(existing.is_defined && func.is_defined));
@@ -4736,6 +4769,13 @@ impl SymbolTable {
     pub fn function(&self, id: FnId) -> &Function {
         self.function_by_id(id)
             .unwrap_or_else(|| panic!("unknown function id {}", id.0))
+    }
+
+    /// Mutable access to a registered function, for frontends that add locals
+    /// after registering the declaration.
+    pub fn function_mut(&mut self, id: FnId) -> Option<&mut Function> {
+        let slot = self.fn_slot(id)?;
+        self.functions.get_mut(slot)
     }
 
     pub fn has_this_param(&self, fid: FnId) -> bool {

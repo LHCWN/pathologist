@@ -3,7 +3,7 @@ use crate::common;
 use common::*;
 use rusqlite::Connection;
 use trace_analysis::{analyze, ResolutionKind};
-use trace_parse::build_program;
+use trace_cxx::build_program;
 use trace_preproc::PreprocessOptions;
 
 #[test]

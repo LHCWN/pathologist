@@ -1,7 +1,7 @@
 //! System include bundles share IR while retaining configuration and scope.
 use std::fs;
 use trace_analysis::analyze;
-use trace_parse::build_program_with_jobs;
+use trace_cxx::build_program_with_jobs;
 use trace_preproc::PreprocessOptions;
 
 #[test]

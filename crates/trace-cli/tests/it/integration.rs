@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 use trace_analysis::analyze;
+use trace_cxx::build_program;
 use trace_db::{export_to_sqlite, open_db, ExportOptions, SCHEMA_VERSION};
-use trace_parse::build_program;
 use trace_preproc::PreprocessOptions;
 
 fn fixture(name: &str) -> PathBuf {

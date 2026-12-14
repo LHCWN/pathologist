@@ -42,7 +42,7 @@ This is the first preprocessing change worth benchmarking, especially because di
 
 ### 2. Bound compilation-database IR accumulation
 
-**Where:** `crates/trace-parse/src/configured.rs`, `build`.
+**Where:** `crates/trace-cxx/src/configured.rs`, `build`.
 
 The compilation-database path collects `Vec<ConfiguredUnits>` for all sources, then collects all their `UnitIndex` values into another vector before merging the entire configuration family. Moving those vectors does not duplicate their contents, but every lowered TU and configuration stays alive until the family merge. Orphan headers also use an all-header collection in the parallel branch.
 
@@ -67,7 +67,7 @@ Deferred indexes reduced reload time by approximately 19.4%. This is evidence fo
 
 ### 4. Reduce repeated header declaration and type merging
 
-**Where:** `crates/trace-parse/src/lower.rs`, `lower_prepared_source`; `crates/trace-parse/src/merge.rs`, `merge_types`.
+**Where:** `crates/trace-cxx/src/lower.rs`, `lower_prepared_source`; `crates/trace-cxx/src/merge.rs`, `merge_types`.
 
 Shared header IR avoids repeated body parsing, but each consumer still merges header symbols/types into a fresh per-TU `Program`. `merge_types` walks the source type table, merges aggregate declarations/layouts, and registers aliases. The completed TU is then remapped into the final program. This repeats work and creates temporary declarations for common headers.
 
@@ -88,7 +88,7 @@ These may matter much more on callback-heavy corpora such as HDF than on camera.
 
 ### 6. Make parsing memory limits independent of CPU count
 
-**Where:** `crates/trace-parse/src/lower.rs`, `index_in_window`, `index_pool`; `crates/trace-cli/src/main.rs`, worker default.
+**Where:** `crates/trace-cxx/src/lower.rs`, `index_in_window`, `index_pool`; `crates/trace-cli/src/main.rs`, worker default.
 
 With settled source text, the ordinary indexing window reserves estimated bytes
 before a worker takes a unit and releases the reservation after merge. The budget is

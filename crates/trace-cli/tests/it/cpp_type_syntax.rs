@@ -11,8 +11,8 @@ use crate::common;
 use common::{analysis_rows, cli_analyze, export_program, export_program_full, scratch, text_rows};
 use std::path::Path;
 use trace_analysis::analyze;
+use trace_cxx::build_program_with_jobs;
 use trace_ir::{Program, TypeDesc};
-use trace_parse::build_program_with_jobs;
 use trace_preproc::PreprocessOptions;
 
 const DEP_API: &str = "// Declaration-only dependency.\n\

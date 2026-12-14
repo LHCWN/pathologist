@@ -571,6 +571,6 @@ counters. Compare exact analysis rows with `compare_databases` from
 | CLI flag | `crates/trace-cli/src/main.rs` |
 | Option/API, `CanonicalSystemPrelude` | `crates/trace-preproc/src/options.rs` |
 | Closure seeding and covered-include skip | `crates/trace-preproc/src/preprocessor.rs` (`apply_canonical_prelude`, `canonical_base_key`, `process_file`) |
-| Preamble generation, prelude run, lowering thread, final merge | `crates/trace-parse/src/lower.rs` |
+| Preamble generation, prelude run, lowering thread, final merge | `crates/trace-cxx/src/lower.rs` |
 | Regression tests | `canonical_prelude_seeds_every_run_and_skips_only_the_headers_it_read` (preprocessor), `canonical_system_tests` (`lower.rs`), `canonical_mode_lowers_project_headers_like_default_indexing` and `canonical_scratch_names_do_not_change_exported_analysis` (`system_header_units.rs`) |
 | User docs | `README.md`, `docs/PREPROCESSOR.md`, `docs/EVAL_REPORT.md`, `CHANGELOG.md` |

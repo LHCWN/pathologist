@@ -3,7 +3,7 @@ use crate::common;
 
 use common::{default_opts, fixture, has_edge, must_not_have_edge};
 use trace_analysis::{analyze, ResolutionKind};
-use trace_parse::build_program;
+use trace_cxx::build_program;
 
 #[test]
 fn shared_header_macros_replay_in_each_units_language() {

@@ -30,7 +30,7 @@ DEFAULT_FLOORS = {
     "trace-ir": 96.0,
     "trace-lsp": 94.0,
     "trace-merge": 92.0,
-    "trace-parse": 94.0,
+    "trace-cxx": 94.0,
     "trace-preproc": 94.0,
 }
 DEFAULT_TOTAL_FLOOR = 94.0

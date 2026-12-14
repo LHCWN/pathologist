@@ -16,7 +16,7 @@ fn with_models() -> &'static (Program, AnalysisResult) {
     static CACHE: std::sync::OnceLock<(Program, AnalysisResult)> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
         let root = fixture("execution_contexts");
-        let program = trace_parse::build_program(&root, &default_opts(&root)).expect("build");
+        let program = trace_cxx::build_program(&root, &default_opts(&root)).expect("build");
         let toml = std::fs::read_to_string(root.join("models.toml")).unwrap();
         let analysis = analyze_with_models(&program, &toml);
         (program, analysis)
@@ -280,7 +280,7 @@ void register_handler(void (*h)(void));
 void Setup(void) { register_handler(Handler); }
 "#,
     )]);
-    let p = trace_parse::build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let p = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).unwrap();
     let a = analyze_with_models(
         &p,
         "[[model]]\nname = \"register_handler\"\n\
@@ -317,7 +317,7 @@ void Setup(void) {
 }
 "#,
     )]);
-    let p = trace_parse::build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let p = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).unwrap();
     let a = analyze_with_models(
         &p,
         "[[model]]\nname = \"register_handler\"\n\
@@ -359,7 +359,7 @@ struct Pool : Executor { void Post(void (*job)(void)) override; };
 "#,
         ),
     ]);
-    let p = trace_parse::build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let p = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).unwrap();
     let a = analyze_with_models(
         &p,
         "[[model]]\nname = \"Pool::Post\"\n\
@@ -385,7 +385,7 @@ fn a_loop_only_a_variant_compiles_marks_the_merged_start_site() {
         ),
         ("BUILD.gn", "defines = [ \"MANY\" ]\n"),
     ]);
-    let base = trace_parse::build_program(dir.path(), &default_opts(dir.path())).unwrap();
+    let base = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).unwrap();
     let a = analyze(&base).1;
     assert_eq!(
         context(&base, &a, "Worker").multi_instance,
@@ -395,7 +395,7 @@ fn a_loop_only_a_variant_compiles_marks_the_merged_start_site() {
     let opts = default_opts(dir.path())
         .with_explore(true)
         .with_explore_budget(4);
-    let explored = trace_parse::build_program(dir.path(), &opts).unwrap();
+    let explored = trace_cxx::build_program(dir.path(), &opts).unwrap();
     assert_eq!(explored.variants_merged, 1);
     let a = analyze(&explored).1;
     assert_eq!(

@@ -307,7 +307,7 @@ Rules and API migration contracts are documented in [Type storage and TypeFields
 3. **`MacroOp` and `IncludeExpansion` representation (`trace-preproc`)**:
    - `MacroOp` representation changed to `Define(Arc<str>, Arc<MacroDef>)` and `Undef(Arc<str>)`, cutting size from 64 B to 24 B (−62.5%). `MacroTable` stores definitions as `Arc<MacroDef>`, eliminating heap string allocations and deep definition copies during directive logging, cache-frame capture, and replay. When no cache frames are open during translation unit preprocessing, macro op construction is skipped entirely.
    - `IncludeExpansion` collections (`ops`, `diagnostics`, `guards`, `nested_variants`, `inlined`, `covers`) converted from `Arc<Vec<T>>` to direct `Arc<[T]>` slices, eliminating unused vector capacity and indirection across cached include expansions.
-4. **Lifecycle reclamation and AST pruning (`trace-parse`, `trace-analysis`)**:
+4. **Lifecycle reclamation and AST pruning (`trace-cxx`, `trace-analysis`)**:
    - Parse trees and transient expression caches dropped immediately upon AST lowering completion (`ctx.tree = None`).
    - Filesystem directory listing cache (`DIR_LISTINGS`) cleared alongside thread-local path caches post-preprocessing.
    - `UnitIndex.held_headers` shares `expansion.inlined` as `Arc<[PathBuf]>` without copying path vectors.

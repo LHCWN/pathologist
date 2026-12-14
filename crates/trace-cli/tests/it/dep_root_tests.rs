@@ -6,8 +6,8 @@ use crate::common;
 use common::{callees_of, fixture, fn_name, has_any_edge, TempDb};
 use std::process::Command;
 use trace_analysis::{analyze, ResolutionKind};
+use trace_cxx::build_program_with_jobs;
 use trace_db::{export_to_sqlite, open_db, CallEdgeFilter, ExportOptions};
-use trace_parse::build_program_with_jobs;
 use trace_preproc::PreprocessOptions;
 
 #[test]

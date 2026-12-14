@@ -7,12 +7,12 @@ use std::path::PathBuf;
 use common::TempDb;
 use std::process::Command;
 use trace_analysis::analyze;
+use trace_cxx::build_program;
 use trace_db::{
     call_edges, call_graph, dataflow_graph, export_to_sqlite, find_functions_at,
     find_functions_by_name, open_db, require_function_at, require_symbols_at, CallEdgeFilter,
     Direction, ExportOptions, QueryGraph, SymbolRef,
 };
-use trace_parse::build_program;
 use trace_preproc::PreprocessOptions;
 
 fn fixture(name: &str) -> PathBuf {

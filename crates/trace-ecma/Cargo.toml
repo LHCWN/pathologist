@@ -1,0 +1,14 @@
+[package]
+name = "trace-ecma"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+trace-ir = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-arkts = { workspace = true }
+walkdir = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

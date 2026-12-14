@@ -8,8 +8,8 @@ use std::sync::Arc;
 use trace_analysis::{
     analyze, analyze_with_options, AnalysisResult, AnalyzeOptions, ResolutionKind,
 };
+use trace_cxx::build_program;
 use trace_ir::{FlowConstraint, Program};
-use trace_parse::build_program;
 use trace_preproc::preprocess_file;
 
 fn has_any_edge(program: &Program, analysis: &AnalysisResult, caller: &str, callee: &str) -> bool {

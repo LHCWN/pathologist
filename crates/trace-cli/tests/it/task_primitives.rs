@@ -627,7 +627,7 @@ fn every_effect_of_a_member_model_applies_where_its_invoke_does() {
          void Use(AppExecFwk::EventHandler &h) { int *r = h.PostTask(Job); }\n\
          void Sub(Mine &m) { int *s = m.PostTask(Other); }\n",
     )]);
-    let program = trace_parse::build_program(dir.path(), &default_opts(dir.path())).expect("build");
+    let program = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).expect("build");
     let model = "OHOS::AppExecFwk::EventHandler::PostTask";
     let (pag, a) = analyze_with_models_and_pag(
         &program,
@@ -665,7 +665,7 @@ fn a_nearer_model_without_the_effect_does_not_hide_a_farther_one() {
          void Job() {}\n\
          void Use(Leaf &leaf) { leaf.Post(Job); }\n",
     )]);
-    let program = trace_parse::build_program(dir.path(), &default_opts(dir.path())).expect("build");
+    let program = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).expect("build");
     let a = analyze_with_models(
         &program,
         "[[model]]\nname = \"Mid::Post\"\neffects = [{ kind = \"entry\", context = \"thread\" }]\n\
@@ -701,7 +701,7 @@ fn equally_near_base_models_are_chosen_by_model_name_not_base_order() {
             ),
         )]);
         let program =
-            trace_parse::build_program(dir.path(), &default_opts(dir.path())).expect("build");
+            trace_cxx::build_program(dir.path(), &default_opts(dir.path())).expect("build");
         let a = analyze_with_models(
             &program,
             "[[model]]\nname = \"Z::Post\"\n\
@@ -731,7 +731,7 @@ fn a_nearer_base_model_wins_over_a_first_named_farther_one() {
          void Job() {}\n\
          void Use(Leaf &leaf) { leaf.Post(Job); }\n",
     )]);
-    let program = trace_parse::build_program(dir.path(), &default_opts(dir.path())).expect("build");
+    let program = trace_cxx::build_program(dir.path(), &default_opts(dir.path())).expect("build");
     let a = analyze_with_models(
         &program,
         "[[model]]\nname = \"A::Post\"\n\

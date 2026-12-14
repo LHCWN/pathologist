@@ -788,6 +788,11 @@ pub struct PreprocessOptions {
     /// without re-evaluating its conditionals, so the record is complete
     /// only for a run that expands every include itself.
     pub record_conditionals: bool,
+    /// Optional consumer of the source and origin map actually used by an
+    /// indexer. Preprocessing options and cache identity are independent of
+    /// this observer.
+    pub source_observer: Option<std::sync::Arc<dyn IndexedSourceObserver>>,
+
     /// Dependency roots whose headers contribute declarations but whose
     /// sources are excluded from translation unit discovery (#60).
     pub dep_roots: Vec<PathBuf>,
@@ -801,6 +806,16 @@ pub struct PreprocessOptions {
     pub ignored_macros: Vec<String>,
     /// Record per-function call-order graphs while lowering (`--sequencing`).
     pub call_sequencing: bool,
+}
+
+/// Observe one prepared source as it enters indexing.
+pub trait IndexedSourceObserver: std::fmt::Debug + Send + Sync {
+    fn observe(
+        &self,
+        unit: &std::path::Path,
+        text: &std::sync::Arc<str>,
+        line_map: &std::sync::Arc<crate::LineMap>,
+    );
 }
 
 impl Default for PreprocessOptions {
@@ -852,6 +867,7 @@ impl Default for PreprocessOptions {
             max_expansion_variants: 8,
             max_file_expansions: 64,
             record_conditionals: false,
+            source_observer: None,
             dep_roots: Vec::new(),
             explore: false,
             explore_budget: 4,

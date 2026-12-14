@@ -15,7 +15,7 @@ fn check(
     let opts = PreprocessOptions::new()
         .with_include(dir.path().to_path_buf())
         .with_define("__cplusplus", standard);
-    let program = trace_parse::build_program_with_jobs(dir.path(), &opts, 1).unwrap();
+    let program = trace_cxx::build_program_with_jobs(dir.path(), &opts, 1).unwrap();
     let (_, result) = analyze(&program);
     test(&program, &result);
 }
@@ -130,7 +130,7 @@ fn unknown_union_copy_survives_merge() {
         "union External { int n; External(const External&) {} };",
     )
     .unwrap();
-    let p = trace_parse::build_program(dir.path(), &PreprocessOptions::new()).unwrap();
+    let p = trace_cxx::build_program(dir.path(), &PreprocessOptions::new()).unwrap();
     let (_, a) = analyze(&p);
     call(&p, &a, "External::External");
 }
@@ -138,7 +138,7 @@ fn unknown_union_copy_survives_merge() {
 #[test]
 fn subobjects_and_default_initializers_survive_cached_headers() {
     let root = common::fixture("cpp_constructor_subobjects");
-    let p = trace_parse::build_program(&root, &common::default_opts(&root)).unwrap();
+    let p = trace_cxx::build_program(&root, &common::default_opts(&root)).unwrap();
     let (_, a) = analyze(&p);
     for (owner, ctor) in [
         ("DefaultOwner", "Leaf"),
@@ -240,7 +240,7 @@ fn cached_header_lowering_respects_each_units_standard() {
     .unwrap();
     for jobs in [1, 8] {
         let p =
-            trace_parse::build_program_with_jobs(root, &common::default_opts(root), jobs).unwrap();
+            trace_cxx::build_program_with_jobs(root, &common::default_opts(root), jobs).unwrap();
         let (_, a) = analyze(&p);
         callbacks(&p, &a, "Leaf::Leaf", &["Handler"]);
     }
@@ -296,7 +296,7 @@ fn parenthesized_reference_member_binds_without_copying() {
 #[test]
 fn new_constructor_facts_survive_cached_header_imports() {
     let root = common::fixture("cpp_constructor_subobjects");
-    let p = trace_parse::build_program(&root, &common::default_opts(&root)).unwrap();
+    let p = trace_cxx::build_program(&root, &common::default_opts(&root)).unwrap();
     let (_, a) = analyze(&p);
     for (owner, callee) in [
         ("BoundOwner", "Leaf"),

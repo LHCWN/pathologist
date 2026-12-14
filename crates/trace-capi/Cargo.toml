@@ -14,7 +14,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 trace-ir.workspace = true
 trace-preproc.workspace = true
-trace-parse.workspace = true
+trace-cxx.workspace = true
 trace-analysis.workspace = true
 trace-db.workspace = true
 anyhow.workspace = true

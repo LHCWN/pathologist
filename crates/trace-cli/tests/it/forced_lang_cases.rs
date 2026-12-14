@@ -5,7 +5,7 @@ use crate::common;
 
 use common::{default_opts, fixture, has_edge, must_not_have_edge};
 use trace_analysis::{analyze, ResolutionKind};
-use trace_parse::build_program;
+use trace_cxx::build_program;
 use trace_preproc::Language;
 
 fn parse_error_files(program: &trace_ir::Program) -> Vec<String> {

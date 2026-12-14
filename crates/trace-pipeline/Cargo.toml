@@ -1,0 +1,15 @@
+[package]
+name = "trace-pipeline"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+trace-ir = { workspace = true }
+trace-preproc = { workspace = true }
+trace-cxx = { workspace = true }
+trace-ecma = { workspace = true }
+trace-analysis = { workspace = true }
+tree-sitter = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
