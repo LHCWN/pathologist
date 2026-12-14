@@ -7,6 +7,40 @@ fn trace() -> Command {
 }
 
 #[test]
+fn merge_rejects_incomplete_or_conflicting_mixed_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let incomplete = ["--cxx", "native.db", "--ecma", "ecma.db"];
+    let mut complete = incomplete.to_vec();
+    complete.extend(["--bundle", "bundle"]);
+    for (args, extra, diagnostic) in [
+        (
+            &incomplete[..],
+            &[][..],
+            "required arguments were not provided",
+        ),
+        (
+            &["--ecma", "ecma.db"],
+            &["native.db"],
+            "required arguments were not provided",
+        ),
+        (&complete, &["-o", "native-out.db"], "cannot be used with"),
+        (&complete, &["other.db"], "cannot be used with"),
+    ] {
+        let output = trace()
+            .current_dir(dir.path())
+            .arg("merge")
+            .args(args)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn ecma_only_analysis_writes_a_queryable_database() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -608,4 +642,271 @@ fn mixed_bundle_links_ani_and_napi_with_registration_provenance() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("bundle members would change"));
     assert_eq!(snapshot(), before);
+}
+
+#[test]
+fn runtime_bridge_facts_link_independent_snapshots_after_sources_move() {
+    check_runtime_snapshots(false);
+}
+
+#[test]
+fn missing_node_header_preserves_modeled_registration_offline() {
+    check_runtime_snapshots(true);
+}
+
+fn check_runtime_snapshots(model: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = dir.path().join("src");
+    let native = sources.join("native");
+    let managed = sources.join("managed");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(&managed).unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/runtime_bridge_facts");
+    let mut source = std::fs::read_to_string(fixture.join("native/runtime.cpp")).unwrap();
+    if model {
+        source.truncate(
+            source
+                .find("extern \"C\" napi_value napi_register_module_v1")
+                .unwrap(),
+        );
+        source.push_str("#include <node_api.h>\nNAPI_MODULE(IGNORED, Init)\n");
+    }
+    std::fs::write(native.join("runtime.cpp"), &source).unwrap();
+    for filename in ["Intl.ats", "use.ets", "load.ts"] {
+        std::fs::copy(
+            fixture.join("managed").join(filename),
+            managed.join(filename),
+        )
+        .unwrap();
+    }
+    let compile = sources.join("compile_commands.json");
+    std::fs::write(
+        &compile,
+        serde_json::json!([{
+            "directory": native,
+            "file": "runtime.cpp",
+            "arguments": ["c++", "-std=c++17", "-c", "runtime.cpp", "-o", "runtime.o"],
+        }, {
+            "directory": native,
+            "arguments": ["c++", "-shared", "runtime.o", "-o", "libets_interop_js_napi.so"],
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |cmd: &mut std::process::Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mixed = dir.path().join("mixed");
+    run(trace()
+        .arg("analyze")
+        .arg(&sources)
+        .arg("--ecma-all")
+        .arg("--bundle")
+        .arg(&mixed));
+    let cxx_db = dir.path().join("cxx.db");
+    run(trace()
+        .arg("analyze")
+        .arg(&native)
+        .arg("--compile-commands")
+        .arg(&compile)
+        .arg("--emit-bridge-facts")
+        .arg("-o")
+        .arg(&cxx_db));
+    let ecma_db = dir.path().join("ecma.db");
+    run(trace()
+        .arg("analyze")
+        .arg(&managed)
+        .args(["--languages", "ecma", "--emit-bridge-facts", "-o"])
+        .arg(&ecma_db));
+    let ecma = Connection::open(&ecma_db).unwrap();
+    assert_eq!(
+        ecma.query_row(
+            "SELECT count(*) FROM imports WHERE resolved_module_id IS NOT NULL",
+            [],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        ecma.query_row(
+            "SELECT count(*) FROM diagnostics WHERE message LIKE 'ECMA parser recovered%'",
+            [],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0
+    );
+    drop(ecma);
+
+    std::fs::rename(&sources, dir.path().join("src-hidden")).unwrap();
+    let swapped = dir.path().join("swapped");
+    let invalid = trace()
+        .args(["merge", "--cxx"])
+        .arg(&ecma_db)
+        .arg("--ecma")
+        .arg(&cxx_db)
+        .arg("--bundle")
+        .arg(&swapped)
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("read native bridge facts"));
+    assert!(!swapped.exists());
+    let offline = dir.path().join("offline");
+    run(trace()
+        .arg("merge")
+        .arg("--cxx")
+        .arg(&cxx_db)
+        .arg("--ecma")
+        .arg(&ecma_db)
+        .arg("--bundle")
+        .arg(&offline));
+
+    let bridges = |bundle: &std::path::Path| {
+        let catalog = Connection::open(bundle.join("trace.meta.db")).unwrap();
+        catalog
+            .execute(
+                "ATTACH ?1 AS cxx",
+                [bundle.join("trace.cxx.db").to_str().unwrap()],
+            )
+            .unwrap();
+        catalog
+            .execute(
+                "ATTACH ?1 AS ecma",
+                [bundle.join("trace.ecma.db").to_str().unwrap()],
+            )
+            .unwrap();
+        let modeled: Vec<String> = catalog
+            .prepare(
+                "SELECT message FROM bridge_diagnostics WHERE message LIKE '%node-module-v1:%'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(modeled.len(), usize::from(model));
+        if model {
+            assert!(
+                modeled[0].contains(&format!("runtime.cpp:{}:", source.lines().count())),
+                "{modeled:?}"
+            );
+            let line: usize = catalog
+                .query_row(
+                    "SELECT line FROM bridge_sites WHERE owner='ets_interop_js_napi'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(source
+                .lines()
+                .nth(line - 1)
+                .unwrap()
+                .contains("createRuntime"));
+        }
+        let mut query = catalog
+            .prepare(
+                "SELECT b.kind, f.qualified_name, t.name, s.owner, s.signature
+             FROM language_bridges b JOIN bridge_sites s ON s.bridge_id=b.id
+             JOIN ecma.functions f ON f.id=b.caller_fn_id
+             JOIN cxx.raw_functions t ON t.id=b.callee_fn_id
+             ORDER BY b.kind, f.qualified_name",
+            )
+            .unwrap();
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let incoming: Vec<String> = catalog.prepare(
+            "SELECT f.name FROM language_bridges b JOIN ecma.call_edges e ON e.callee_fn_id=b.caller_fn_id
+             JOIN ecma.functions f ON f.id=e.caller_fn_id WHERE b.kind='napi' ORDER BY f.name",
+        ).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(incoming, ["runNapi"]);
+        rows
+    };
+    let actual = bridges(&offline);
+    assert_eq!(actual, bridges(&mixed));
+    assert_eq!(
+        actual,
+        [
+            (
+                "ani".into(),
+                "Intl.DisplayNames.ofNative".into(),
+                "DisplayName".into(),
+                "std.core.Intl.DisplayNames".into(),
+                Some("i:i".into())
+            ),
+            (
+                "ani".into(),
+                "nativeTestFunction".into(),
+                "NativeTestFunc".into(),
+                "std.core.Intl".into(),
+                Some("l:l".into())
+            ),
+            (
+                "napi".into(),
+                "@ohos.ets_interop_js_napi#createRuntime".into(),
+                "CreateRuntimeViaAni".into(),
+                "ets_interop_js_napi".into(),
+                None
+            ),
+        ]
+    );
+}
+
+#[test]
+fn ecma_registered_bodies_see_later_module_initializers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.ts"),
+        "import {instance} from './z'; export function run() { instance.test(); }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("z.ts"),
+        "class Worker { test() {} } export let instance; instance = new Worker();",
+    )
+    .unwrap();
+    let db = dir.path().join("ecma.db");
+    let output = trace()
+        .arg("analyze")
+        .arg(dir.path())
+        .args(["--languages", "ecma", "-o"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let conn = Connection::open(db).unwrap();
+    let callee: String = conn
+        .query_row(
+            "SELECT callee.qualified_name FROM call_edges e
+         JOIN functions caller ON caller.id=e.caller_fn_id
+         JOIN functions callee ON callee.id=e.callee_fn_id
+         WHERE caller.name='run'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(callee, "Worker.test");
 }

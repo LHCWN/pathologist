@@ -318,7 +318,7 @@ still the callee of an `ipc` edge.
   `ipc_handler` and with no model: the request comes from another process.
   Rows are ordered by call site, modelled callee, parameter, callback, kind
   and model, then by entry, kind and model, so the export is the same at any
-  `--jobs`, and `trace-merge` orders merged rows the same way
+  `--jobs`, and `trace merge` orders merged rows the same way
   ([Invariants and linking rules](ANALYSIS.md#invariants-and-linking-rules)).
 - **Which receiver.** A member call site records the variable it is made on
   when the receiver is one by name (`CallSite::receiver`): `q` in
@@ -501,7 +501,7 @@ name = "memcpy"
 effects = []
 
 # Opt-in DataShare fallback for unavailable framework implementations.
-# Prefer separate indexing and trace-merge when framework sources are available.
+# Prefer separate indexing and trace merge when framework sources are available.
 [[model]]
 name = "OHOS::DataShare::DataShareHelper::OpenFile"
 effects = [ { kind = "ipc", target = "OHOS::DataShare::DataShareStub::OpenFile" } ]
@@ -976,7 +976,7 @@ calling proxy method as a sender even when the helper body is unavailable.
 Other helper names are intentionally not recognized: sender status does not
 propagate through calls to arbitrary transport wrappers.
 The same predicate records IPC senders in exported linking facts, so
-`trace-merge` can reconstruct pairs indexed in separate repositories.
+`trace merge` can reconstruct pairs indexed in separate repositories.
 Proxy-side databases indexed before `SendTransactCmd` support must be
 re-indexed to export those senders; the linking-facts format remains compatible
 and merging an older database does not warn about missing senders.
@@ -1017,7 +1017,7 @@ lowering adds the first template argument as that edge for the recognized
 binder wrappers (`IRemoteStub`, `IRemoteProxy`, `IProxyBroker`, trailing policy
 arguments ignored, without the arbitrary-template override evidence), so a handler body's
 unqualified interface call resolves to the interface member and virtual
-dispatch reaches the service; `trace-merge` can also recover the call edge
+dispatch reaches the service; `trace merge` can also recover the call edge
 from the exported base fact, but only the earlier edge preserves the call's
 dispatch and value flow. The IPC fallback above still recovers the interface
 for stubs whose wrapper argument remains unavailable.
@@ -1082,7 +1082,7 @@ passes configured models to PAG construction.
 
 Provider inheritance is resolved separately for each image and concrete receiver,
 then unioned by defining `FnId`; final metadata in an independent service image
-cannot suppress another provider. During `trace-merge`, retained IPC edges follow
+cannot suppress another provider. During `trace merge`, retained IPC edges follow
 the same bindings as incoming calls to their sender, including unresolved
 declarations. If callers reach both a declaration and definitions, each retains
 the bridge. Single-input merges preserve bridges without requiring a sender
@@ -1133,7 +1133,7 @@ Choose the workflow according to the implementation evidence available:
 
 | Available input | Workflow |
 |---|---|
-| Application and framework/service implementation sources | Analyze each repository independently and use `trace-merge` to recover the source-backed member and proxy/stub route. Generate the inputs without the DataShare summary. |
+| Application and framework/service implementation sources | Analyze each repository independently and use `trace merge` to recover the source-backed member and proxy/stub route. Generate the inputs without the DataShare summary. |
 | Dependency/SDK headers only | Use `--include` and `--dep` for declarations, inheritance and receiver types. Dependency bodies do not contribute calls; analyze a framework's implementation separately when its sources become available. |
 | Known framework behavior, but unavailable implementation | Load an explicit `--models` summary during `trace analyze`, with its target implementations present in the indexed sources. This supplies a conservative boundary shortcut. |
 
@@ -1150,7 +1150,7 @@ shows how to load it. An empty same-name model disables the configured fallback;
 
 For source-backed cross-project navigation, follow the
 [README analyze/merge/query example](../README.md#cross-project-analysis-with-framework-sources).
-Merged outputs retain summary edges from their inputs: the merger does not
+Merged outputs retain summary edges from their inputs: the linker does not
 remove a shortcut after another input supplies framework sources. Re-analyze
 any inputs previously produced with the DataShare fallback, omitting that rule,
 then merge the new databases to follow the indexed framework route.

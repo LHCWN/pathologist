@@ -18,7 +18,7 @@ use std::rc::Rc;
 use trace_ir::{EdgeKind, FileId, FunctionCfg, Gap, GapKind, Span};
 
 /// `analysis_run.options_json.call_sequencing`: `true` from
-/// `trace analyze --sequencing`, `"partial"` from a trace-merge of inputs
+/// `trace analyze --sequencing`, `"partial"` from a merge of inputs
 /// only some of which were sequenced. What `inspect sequence` reports it
 /// read: every function's graph (`complete`), or only some (`partial`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl SequencingMarker {
         }
     }
 
-    /// The marker of a trace-merge output: complete only when every input
+    /// The marker of a merged C/C++ database: complete only when every input
     /// is, absent only when none is sequenced.
     pub fn merged(inputs: &[Self]) -> Self {
         if inputs.iter().all(|&s| s == Self::Complete) {

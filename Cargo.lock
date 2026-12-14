@@ -997,11 +997,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "trace-merge"
+name = "trace-pipeline"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "clap",
  "rusqlite",
  "rustc-hash",
  "serde",
@@ -1009,17 +1008,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "trace-analysis",
- "trace-db",
- "trace-ir",
-]
-
-[[package]]
-name = "trace-pipeline"
-version = "0.2.0"
-dependencies = [
- "tempfile",
- "trace-analysis",
  "trace-cxx",
+ "trace-db",
  "trace-ecma",
  "trace-ir",
  "trace-preproc",

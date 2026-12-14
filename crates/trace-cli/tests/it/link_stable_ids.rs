@@ -1,9 +1,10 @@
+use super::common::link_native_snapshots;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
-use trace_merge::{merge_databases, MergeOptions, WarningKind};
+use trace_pipeline::LinkWarningKind;
 
 /// Three legacy analysis exports. The first two share declarations and an
 /// image-owned header body; C adds a competing api and resolves absent().
@@ -137,14 +138,7 @@ fn edges(path: &Path) -> Edges {
 }
 
 fn merge(inputs: &[PathBuf], output: &Path) -> Edges {
-    let report = merge_databases(
-        inputs,
-        &MergeOptions {
-            output: output.into(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(inputs, output).unwrap();
     let out = edges(output);
     assert_eq!(
         out.values().map(BTreeMap::len).sum::<usize>(),
@@ -304,17 +298,14 @@ fn original_database_copies_and_renames_keep_ids_and_deduplicate_by_content() {
         );
 
         let output = tmp.path().join("duplicates.db");
-        let report = merge_databases(
+        let report = link_native_snapshots(
             &[
                 inputs[0].clone(),
                 copies[0].clone(),
                 inputs[1].clone(),
                 inputs[2].clone(),
             ],
-            &MergeOptions {
-                output: output.clone(),
-                verbose: false,
-            },
+            &output,
         )
         .unwrap();
         assert_eq!(report.input_dbs.len(), 3);
@@ -322,7 +313,7 @@ fn original_database_copies_and_renames_keep_ids_and_deduplicate_by_content() {
             report
                 .warnings
                 .iter()
-                .filter(|w| w.kind == WarningKind::DuplicateInput)
+                .filter(|w| w.kind == LinkWarningKind::DuplicateInput)
                 .count(),
             1
         );
@@ -363,19 +354,12 @@ fn different_contents_with_the_same_repository_metadata_are_distinct_inputs() {
     .unwrap();
     assert_ne!(original, trace_db::record_database_identity(&conn).unwrap());
     let output = tmp.path().join("variants.db");
-    let report = merge_databases(
-        &[inputs[0].clone(), variant],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&[inputs[0].clone(), variant], &output).unwrap();
     assert_eq!(report.input_dbs.len(), 2);
     assert!(!report
         .warnings
         .iter()
-        .any(|w| w.kind == WarningKind::DuplicateInput));
+        .any(|w| w.kind == LinkWarningKind::DuplicateInput));
     edges(&output);
 }
 
@@ -423,7 +407,7 @@ void start(void) { pthread_t t; pthread_create(&t, 0, worker, 0); }
             fs::write(repo.join(file), command.to_string()).unwrap();
         }
         let db = tmp.path().join(format!("{name}.db"));
-        super::merge_test::analyze_repo_with(&repo, &db, &["--sequencing".as_ref()]);
+        super::link_native::analyze_repo_with(&repo, &db, &["--sequencing".as_ref()]);
         inputs.push(db);
     }
     let ab_path = tmp.path().join("ab.db");
@@ -550,19 +534,9 @@ fn overlapping_inputs_preserve_synthetic_and_positionless_endpoints() {
         .unwrap();
     let ab_path = tmp.path().join("ab.db");
     let expected = merge(&inputs[..2], &ab_path);
-    // Earlier stable-ID metadata did not include target identities. Such an
-    // input still canonicalizes its inherited function and call-site endpoints.
-    let earlier = tmp.path().join("earlier.db");
-    fs::copy(&ab_path, &earlier).unwrap();
-    let conn = Connection::open(&earlier).unwrap();
-    conn.execute_batch("DROP TABLE merge_target_identities")
-        .unwrap();
-    trace_db::record_database_identity(&conn).unwrap();
     for overlapping in [
         vec![inputs[0].clone(), ab_path.clone()],
         vec![ab_path.clone(), inputs[0].clone()],
-        vec![inputs[0].clone(), earlier.clone()],
-        vec![earlier, inputs[0].clone()],
     ] {
         let output = tmp.path().join("nested.db");
         assert_eq!(merge(&overlapping, &output), expected);
@@ -599,6 +573,8 @@ fn damaged_identity_metadata_is_rejected_without_replacing_output() {
     let tmp = tempdir().unwrap();
     let inputs = inputs(tmp.path());
     for damage in [
+        "DROP TABLE merge_target_identities",
+        "UPDATE analysis_run SET options_json=json_set(options_json,'$.call_edge_identity_version',1)",
         "DROP TABLE merge_call_site_identities",
         "DELETE FROM merge_function_identities WHERE function_id=1",
         "DELETE FROM merge_target_identities WHERE target_id=1",
@@ -613,7 +589,7 @@ fn damaged_identity_metadata_is_rejected_without_replacing_output() {
         Connection::open(&merged).unwrap().execute_batch(damage).unwrap();
         let output = tmp.path().join("output.db");
         fs::write(&output, b"previous output").unwrap();
-        let result = merge_databases(&[merged], &MergeOptions { output: output.clone(), verbose: false });
+        let result = link_native_snapshots(&[merged], &output);
         assert!(result.is_err(), "accepted {damage}");
         assert_eq!(fs::read(output).unwrap(), b"previous output");
     }
@@ -627,7 +603,7 @@ fn reconstructed_member_and_ipc_edges_keep_ids_across_overlap_and_staging() {
         .into_iter()
         .map(|part| {
             let db = tmp.path().join(format!("{part}.db"));
-            super::merge_test::analyze_repo_with(&fixture.join(part), &db, &[]);
+            super::link_native::analyze_repo_with(&fixture.join(part), &db, &[]);
             db
         })
         .collect();

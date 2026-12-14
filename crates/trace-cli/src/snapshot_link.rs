@@ -1,48 +1,71 @@
 use anyhow::Result;
-use clap::Parser;
 use std::io::Write;
 use std::path::PathBuf;
-use trace_merge::{merge_databases, MergeOptions, MergeReport, WarningKind};
+use trace_pipeline::{LinkWarningKind, NativeLinkReport, SnapshotLink, SnapshotLinkReport};
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "trace-merge",
-    version = env!("CARGO_PKG_VERSION"),
-    about = "Merge multiple trace analysis databases and reconstruct cross-repository callgraph"
-)]
-struct Cli {
-    /// Input SQLite databases from `trace analyze`.
-    #[arg(required = true)]
+pub(crate) fn run(
     inputs: Vec<PathBuf>,
-
-    /// Output merged SQLite database path [default: unified.db].
-    #[arg(short, long, default_value = "unified.db")]
-    output: PathBuf,
-
-    /// Print detailed information about all cross-repo diagnostics.
-    #[arg(short, long)]
+    output: Option<PathBuf>,
+    cxx: Option<PathBuf>,
+    ecma: Option<PathBuf>,
+    bundle: Option<PathBuf>,
     verbose: bool,
+) -> Result<()> {
+    if let (Some(cxx), Some(ecma), Some(bundle)) = (cxx, ecma, bundle) {
+        let report = SnapshotLink::Mixed {
+            cxx: &cxx,
+            ecma: &ecma,
+            output: &bundle,
+            version: crate::build_info::TRACE_VERSION,
+        }
+        .run()?;
+        let SnapshotLinkReport::Mixed {
+            paths,
+            registration_sites,
+            coverage: [ani, napi],
+            diagnostics,
+        } = report
+        else {
+            unreachable!("mixed link plan produces a mixed report");
+        };
+        eprintln!("ANI: {ani}\nNAPI: {napi}");
+        eprintln!(
+            "linked {registration_sites} registration sites, {} diagnostics (bundle: {})",
+            diagnostics.len(),
+            paths.meta.display()
+        );
+        if verbose {
+            for message in diagnostics {
+                eprintln!("  {message}");
+            }
+        }
+        return Ok(());
+    }
+
+    let output = output.unwrap_or_else(|| PathBuf::from("unified.db"));
+    eprintln!(
+        "trace merge: merging {} database(s) into {}...",
+        inputs.len(),
+        output.display()
+    );
+    let report = SnapshotLink::Native {
+        inputs: &inputs,
+        output: &output,
+    }
+    .run()?;
+    let SnapshotLinkReport::Native(report) = report else {
+        unreachable!("native link plan produces a native report");
+    };
+    render_native_report(report, &output, verbose)
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-
-    eprintln!(
-        "trace-merge: merging {} database(s) into {}...",
-        cli.inputs.len(),
-        cli.output.display()
-    );
-
-    let report = merge_databases(
-        &cli.inputs,
-        &MergeOptions {
-            output: cli.output.clone(),
-            verbose: cli.verbose,
-        },
-    )?;
-
+fn render_native_report(
+    report: NativeLinkReport,
+    output: &std::path::Path,
+    verbose: bool,
+) -> Result<()> {
     let mut stderr = std::io::stderr().lock();
-    render_warnings(&report, cli.verbose, &mut stderr)?;
+    render_warnings(&report, verbose, &mut stderr)?;
     drop(stderr);
 
     eprintln!(
@@ -51,7 +74,7 @@ fn main() -> Result<()> {
          ({} files, {} functions [{} defined, {} decls], {} call edges \
          [{} cross-repo resolved, {} unresolved external, {} ambiguous, {} IPC bridges and {} member calls reconstructed])",
         report.input_dbs.len(),
-        cli.output.display(),
+        output.display(),
         report.files_total,
         report.functions_total,
         report.functions_defined,
@@ -67,10 +90,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Print merge diagnostics to `out`, grouped by kind. Collision details are
+/// Print link diagnostics to `out`, grouped by kind. Collision details are
 /// always shown; unresolved/weak details need `--verbose`.
 fn render_warnings(
-    report: &MergeReport,
+    report: &NativeLinkReport,
     verbose: bool,
     out: &mut impl Write,
 ) -> std::io::Result<()> {
@@ -88,13 +111,13 @@ fn render_warnings(
 
     for w in &report.warnings {
         match w.kind {
-            WarningKind::MultipleDefinitions => collisions.push(w),
-            WarningKind::UnresolvedExternal => unresolved.push(w),
-            WarningKind::WeakOverride => weak_overrides.push(w),
-            WarningKind::DuplicateInput => duplicates.push(w),
-            WarningKind::MissingExecutionContexts => without_contexts.push(w),
-            WarningKind::MissingSequencing => without_sequencing.push(w),
-            WarningKind::MissingLinkingFacts => without_linking.push(w),
+            LinkWarningKind::MultipleDefinitions => collisions.push(w),
+            LinkWarningKind::UnresolvedExternal => unresolved.push(w),
+            LinkWarningKind::WeakOverride => weak_overrides.push(w),
+            LinkWarningKind::DuplicateInput => duplicates.push(w),
+            LinkWarningKind::MissingExecutionContexts => without_contexts.push(w),
+            LinkWarningKind::MissingSequencing => without_sequencing.push(w),
+            LinkWarningKind::MissingLinkingFacts => without_linking.push(w),
         }
     }
 
@@ -154,10 +177,10 @@ fn render_warnings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trace_merge::{MergeReport, MergeWarning};
+    use trace_pipeline::{NativeLinkReport, NativeLinkWarning};
 
-    fn warning(kind: WarningKind, message: &str) -> MergeWarning {
-        MergeWarning {
+    fn warning(kind: LinkWarningKind, message: &str) -> NativeLinkWarning {
+        NativeLinkWarning {
             kind,
             message: message.to_string(),
             symbol: None,
@@ -166,23 +189,23 @@ mod tests {
         }
     }
 
-    fn mixed_report() -> MergeReport {
-        MergeReport {
+    fn mixed_report() -> NativeLinkReport {
+        NativeLinkReport {
             warnings: vec![
-                warning(WarningKind::MultipleDefinitions, "collision one"),
-                warning(WarningKind::MultipleDefinitions, "collision two"),
-                warning(WarningKind::UnresolvedExternal, "missing callee"),
-                warning(WarningKind::WeakOverride, "weak wins"),
-                warning(WarningKind::DuplicateInput, "same input twice"),
-                warning(WarningKind::MissingExecutionContexts, "old export"),
-                warning(WarningKind::MissingSequencing, "no sequencing"),
-                warning(WarningKind::MissingLinkingFacts, "no linking facts"),
+                warning(LinkWarningKind::MultipleDefinitions, "collision one"),
+                warning(LinkWarningKind::MultipleDefinitions, "collision two"),
+                warning(LinkWarningKind::UnresolvedExternal, "missing callee"),
+                warning(LinkWarningKind::WeakOverride, "weak wins"),
+                warning(LinkWarningKind::DuplicateInput, "same input twice"),
+                warning(LinkWarningKind::MissingExecutionContexts, "old export"),
+                warning(LinkWarningKind::MissingSequencing, "no sequencing"),
+                warning(LinkWarningKind::MissingLinkingFacts, "no linking facts"),
             ],
-            ..MergeReport::default()
+            ..NativeLinkReport::default()
         }
     }
 
-    fn rendered(report: &MergeReport, verbose: bool) -> String {
+    fn rendered(report: &NativeLinkReport, verbose: bool) -> String {
         let mut out = Vec::new();
         render_warnings(report, verbose, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -221,6 +244,6 @@ mod tests {
 
     #[test]
     fn no_warnings_render_nothing() {
-        assert_eq!(rendered(&MergeReport::default(), false), "");
+        assert_eq!(rendered(&NativeLinkReport::default(), false), "");
     }
 }

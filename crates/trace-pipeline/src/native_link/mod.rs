@@ -1,4 +1,4 @@
-//! Cross-repository database merge and callgraph reconstruction.
+//! Cross-repository snapshot linking and call graph reconstruction.
 //!
 //! Merges independent per-repository SQLite databases produced by `trace analyze`
 //! into a single unified database. Cross-repository call edges are reconstructed by
@@ -19,13 +19,13 @@ use trace_db::{MultiInstance, SequencingMarker, INDEXES_V8, SCHEMA_VERSION, TABL
 mod linking;
 
 mod identity;
-use identity::Identity;
+use identity::{Domain, Identity};
 
 /// Call-order graph ids read from an input at a time.
 const CFG_READ_CHUNK: i64 = 1024;
 
 // Use the same projections for capability checks and ingestion. Additive v7
-// flow metadata is optional here because the merger only preserves call graphs.
+// flow metadata is optional here because the native linker only preserves call graphs.
 const READ_FILES: &str = "SELECT id, path, sha256, is_dep FROM files ORDER BY id";
 const READ_TARGETS: &str = "SELECT id, name, output FROM link_targets ORDER BY id";
 const READ_TARGET_SOURCES: &str =
@@ -47,14 +47,9 @@ const READ_DIAGNOSTICS: &str =
 // contributes no rows; a table that is present must have these columns.
 const READ_EXECUTION_CONTEXTS: &str = "SELECT kind, entry_fn_id, call_site_id, api_fn_id, param_index, model, multi_instance, self_concurrent \
              FROM execution_contexts ORDER BY id";
-#[derive(Debug, Clone)]
-pub struct MergeOptions {
-    pub output: PathBuf,
-    pub verbose: bool,
-}
 
 #[derive(Debug, Clone, Default)]
-pub struct MergeReport {
+pub struct NativeLinkReport {
     pub input_dbs: Vec<PathBuf>,
     pub files_total: usize,
     pub files_deduped: usize,
@@ -69,12 +64,12 @@ pub struct MergeReport {
     pub ambiguous_calls: usize,
     pub ipc_bridges_added: usize,
     pub member_calls_added: usize,
-    pub warnings: Vec<MergeWarning>,
+    pub warnings: Vec<NativeLinkWarning>,
 }
 
 #[derive(Debug, Clone)]
-pub struct MergeWarning {
-    pub kind: WarningKind,
+pub struct NativeLinkWarning {
+    pub kind: LinkWarningKind,
     pub message: String,
     pub symbol: Option<String>,
     pub file_id: Option<i64>,
@@ -82,7 +77,7 @@ pub struct MergeWarning {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WarningKind {
+pub enum LinkWarningKind {
     MultipleDefinitions,
     UnresolvedExternal,
     WeakOverride,
@@ -186,7 +181,7 @@ fn require_reads(conn: &Connection, path: &Path, reads: &[(&str, &str)]) -> Resu
     for (table, query) in reads {
         conn.prepare(query).map_err(|error| {
             anyhow::anyhow!(
-                "missing trace-merge capability in {} ({table}): {error}; re-analyze the input with the current trace version",
+                "missing snapshot linking capability in {} ({table}): {error}; re-analyze the input with the current trace version",
                 path.display()
             )
         })?;
@@ -238,16 +233,16 @@ impl DbFunction {
 
     fn identity(&self, origin: Option<&FunctionOrigin>, path: &str, input: Identity) -> Identity {
         let Some((_, line, name, signature)) = origin else {
-            return input.local("trace-merge-local-function-v1", self.id);
+            return input.local(Domain::LocalFunction, self.id);
         };
         // Match source deduplication exactly: declarations ignore images;
         // definitions retain the original input's target ownership.
         let target = (self.is_defined != 0)
             .then_some(self.target_id)
             .flatten()
-            .map(|id| input.local("trace-merge-target-v1", id));
+            .map(|id| input.local(Domain::Target, id));
         Identity::hash(
-            "trace-merge-source-function-v1",
+            Domain::SourceFunction,
             &[
                 path.as_bytes(),
                 &line.to_be_bytes(),
@@ -879,7 +874,7 @@ fn resolve_definition_pool(
     db_idx: usize,
     resolved_resolution: String,
     primaries: &[FxHashSet<String>],
-    report: &mut MergeReport,
+    report: &mut NativeLinkReport,
 ) -> (Vec<i64>, String) {
     let same_origin = same_definition_origin(pool, primaries);
     let resolution = if same_origin {
@@ -900,15 +895,15 @@ fn resolve_definition_pool(
 }
 
 /// Merge multiple per-repository SQLite databases into a unified database.
-pub fn merge_databases<P: AsRef<Path>>(
+pub(super) fn link_native_snapshots<P: AsRef<Path>>(
     input_paths: &[P],
-    options: &MergeOptions,
-) -> Result<MergeReport> {
+    output: &Path,
+) -> Result<NativeLinkReport> {
     if input_paths.is_empty() {
-        bail!("no input databases specified; at least one database required for merge");
+        bail!("no input databases specified; at least one database required for linking");
     }
 
-    let mut report = MergeReport::default();
+    let mut report = NativeLinkReport::default();
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut input_identities = Vec::new();
     let mut seen_inputs: FxHashSet<PathBuf> = FxHashSet::default();
@@ -919,8 +914,8 @@ pub fn merge_databases<P: AsRef<Path>>(
             .canonicalize()
             .with_context(|| format!("failed to access input database {}", path.display()))?;
         if !seen_inputs.insert(canon.clone()) {
-            report.warnings.push(MergeWarning {
-                kind: WarningKind::DuplicateInput,
+            report.warnings.push(NativeLinkWarning {
+                kind: LinkWarningKind::DuplicateInput,
                 message: format!("duplicate input database ignored: {}", path.display()),
                 symbol: None,
                 file_id: None,
@@ -931,12 +926,12 @@ pub fn merge_databases<P: AsRef<Path>>(
         inputs.push(path.to_path_buf());
     }
 
-    if options.output.exists() {
-        if let Ok(out_canon) = options.output.canonicalize() {
+    if output.exists() {
+        if let Ok(out_canon) = output.canonicalize() {
             if seen_inputs.contains(&out_canon) {
                 bail!(
                     "output database '{}' matches an input database; cannot overwrite an active input database",
-                    options.output.display()
+                    output.display()
                 );
             }
         }
@@ -998,14 +993,14 @@ pub fn merge_databases<P: AsRef<Path>>(
                 ("diagnostics", READ_DIAGNOSTICS),
             ],
         )?;
-        let metadata = identity::read_metadata(&conn).with_context(|| {
+        let linked = trace_db::has_link_identities(&conn).with_context(|| {
             format!("invalid stable call-edge identities in {}", path.display())
         })?;
         let database_identity = trace_db::database_identity(&conn)
             .with_context(|| format!("invalid database identity in {}", path.display()))?;
         if !seen_identities.insert(database_identity) {
-            report.warnings.push(MergeWarning {
-                kind: WarningKind::DuplicateInput,
+            report.warnings.push(NativeLinkWarning {
+                kind: LinkWarningKind::DuplicateInput,
                 message: format!("duplicate database identity ignored: {}", path.display()),
                 symbol: None,
                 file_id: None,
@@ -1014,7 +1009,7 @@ pub fn merge_databases<P: AsRef<Path>>(
             continue;
         }
         input_identities.push(Identity::input(database_identity));
-        input_has_identities.push(metadata.has_identities);
+        input_has_identities.push(linked);
         let has_contexts = trace_db::table_exists(&conn, "execution_contexts")?;
         if has_contexts {
             require_reads(
@@ -1039,14 +1034,14 @@ pub fn merge_databases<P: AsRef<Path>>(
         inputs.push(path.clone());
         let mut facts = trace_db::read_linking_facts(&conn)
             .with_context(|| format!("invalid linking facts in {}", path.display()))?;
-        if !metadata.merged {
+        if !linked {
             if let Some(facts) = &mut facts {
                 linking::scope_origins(facts, Identity::input(database_identity));
             }
         }
         if facts.as_ref().is_none_or(|facts| !facts.complete) {
-            report.warnings.push(MergeWarning {
-                kind: WarningKind::MissingLinkingFacts,
+            report.warnings.push(NativeLinkWarning {
+                kind: LinkWarningKind::MissingLinkingFacts,
                 message: format!("{} lacks complete linking facts; re-analyze the original inputs for full cross-repository member/IPC reconstruction", path.display()),
                 symbol: None, file_id: None, line: 0,
             });
@@ -1107,9 +1102,7 @@ pub fn merge_databases<P: AsRef<Path>>(
     let mut unified_target_dependencies: Vec<(i64, i64)> = Vec::new();
 
     for (db_idx, conn) in conns.iter().enumerate() {
-        // Earlier stable-ID outputs only stored functions/sites. Preserve
-        // their endpoint identities too, with an input-local target fallback.
-        let inherited_identities = trace_db::table_exists(conn, "merge_target_identities")?
+        let inherited_identities = input_has_identities[db_idx]
             .then(|| identity::read(conn, "merge_target_identities", "target_id"))
             .transpose()?;
         let mut stmt = conn.prepare(READ_TARGETS)?;
@@ -1123,9 +1116,7 @@ pub fn merge_databases<P: AsRef<Path>>(
         for r in rows {
             let target = r?;
             let target_identity = identity::inherited(inherited_identities.as_ref(), target.id)?
-                .unwrap_or_else(|| {
-                    input_identities[db_idx].local("trace-merge-target-v1", target.id)
-                });
+                .unwrap_or_else(|| input_identities[db_idx].local(Domain::Target, target.id));
             if let Some(&existing_id) = target_by_identity.get(&target_identity) {
                 target_remap[db_idx].insert(target.id, existing_id);
                 continue;
@@ -1458,8 +1449,8 @@ pub fn merge_databases<P: AsRef<Path>>(
                         )
                     })
                     .collect();
-                report.warnings.push(MergeWarning {
-                    kind: WarningKind::MultipleDefinitions,
+                report.warnings.push(NativeLinkWarning {
+                    kind: LinkWarningKind::MultipleDefinitions,
                     message: format!(
                         "multiple strong definitions for symbol '{}': found in:\n  {}",
                         sig,
@@ -1489,8 +1480,8 @@ pub fn merge_databases<P: AsRef<Path>>(
                             )
                         })
                         .collect();
-                    report.warnings.push(MergeWarning {
-                        kind: WarningKind::WeakOverride,
+                    report.warnings.push(NativeLinkWarning {
+                        kind: LinkWarningKind::WeakOverride,
                         message: format!(
                             "weak definition for symbol '{}' ({}) overridden by strong definition in {}:{}",
                             sig,
@@ -1543,9 +1534,7 @@ pub fn merge_databases<P: AsRef<Path>>(
         for r in rows {
             let cs = r?;
             let site_identity = identity::inherited(inherited_identities.as_ref(), cs.id)?
-                .unwrap_or_else(|| {
-                    input_identities[db_idx].local("trace-merge-call-site-v1", cs.id)
-                });
+                .unwrap_or_else(|| input_identities[db_idx].local(Domain::CallSite, cs.id));
             if let Some(&existing_id) = site_by_identity.get(&site_identity) {
                 cs_remap[db_idx].insert(cs.id, existing_id);
                 mapped_sites.push((existing_id - 1) as usize);
@@ -1842,8 +1831,8 @@ pub fn merge_databases<P: AsRef<Path>>(
     unresolved_sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
 
     for (sym, count) in unresolved_sorted {
-        report.warnings.push(MergeWarning {
-            kind: WarningKind::UnresolvedExternal,
+        report.warnings.push(NativeLinkWarning {
+            kind: LinkWarningKind::UnresolvedExternal,
             message: format!(
                 "external symbol '{}' has {} unresolved call(s) (no definition in any merged database)",
                 sym, count
@@ -1866,8 +1855,8 @@ pub fn merge_databases<P: AsRef<Path>>(
     let mut carried_contexts: Vec<DbExecutionContext> = Vec::new();
     for (db_idx, conn) in conns.iter().enumerate() {
         if !has_contexts_table[db_idx] {
-            report.warnings.push(MergeWarning {
-                kind: WarningKind::MissingExecutionContexts,
+            report.warnings.push(NativeLinkWarning {
+                kind: LinkWarningKind::MissingExecutionContexts,
                 message: format!(
                     "input {} has no execution_contexts table; its execution contexts are not carried over (re-analyze it with the current trace version to include them)",
                     inputs[db_idx].display()
@@ -1999,8 +1988,8 @@ pub fn merge_databases<P: AsRef<Path>>(
     for (db_idx, conn) in conns.iter().enumerate() {
         if input_sequencing[db_idx] == SequencingMarker::Absent {
             if any_sequenced {
-                report.warnings.push(MergeWarning {
-                    kind: WarningKind::MissingSequencing,
+                report.warnings.push(NativeLinkWarning {
+                    kind: LinkWarningKind::MissingSequencing,
                     message: format!(
                         "input {} was analysed without --sequencing; its functions have no call-order graph (re-analyze it with `trace analyze --sequencing` to include them)",
                         inputs[db_idx].display()
@@ -2098,13 +2087,13 @@ pub fn merge_databases<P: AsRef<Path>>(
     // Add merge-stage diagnostics.
     for w in &report.warnings {
         let severity = match w.kind {
-            WarningKind::MultipleDefinitions => "warning",
-            WarningKind::UnresolvedExternal => "info",
-            WarningKind::WeakOverride => "info",
-            WarningKind::DuplicateInput => "warning",
-            WarningKind::MissingExecutionContexts => "info",
-            WarningKind::MissingSequencing => "info",
-            WarningKind::MissingLinkingFacts => "info",
+            LinkWarningKind::MultipleDefinitions => "warning",
+            LinkWarningKind::UnresolvedExternal => "info",
+            LinkWarningKind::WeakOverride => "info",
+            LinkWarningKind::DuplicateInput => "warning",
+            LinkWarningKind::MissingExecutionContexts => "info",
+            LinkWarningKind::MissingSequencing => "info",
+            LinkWarningKind::MissingLinkingFacts => "info",
         };
         let new_diag_id = (unified_diagnostics.len() + 1) as i64;
         unified_diagnostics.push(DbDiagnostic {
@@ -2113,14 +2102,13 @@ pub fn merge_databases<P: AsRef<Path>>(
             file_id: w.file_id,
             line: w.line,
             message: w.message.clone(),
-            stage: "merge".to_string(),
+            stage: trace_db::NATIVE_LINK_STAGE.to_string(),
         });
     }
 
     drop(conns);
     // 7. Write to Merged Output SQLite Database
-    let parent = options
-        .output
+    let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -2129,7 +2117,7 @@ pub fn merge_databases<P: AsRef<Path>>(
     // Keep the unique staging file beside the destination for atomic publication
     // and automatic cleanup on every error path.
     let mut staging = tempfile::Builder::new();
-    staging.prefix(".trace-merge-");
+    staging.prefix(".trace-link-");
     // Preserve SQLite's umask-filtered 0644 creation mode used before;
     // tempfile otherwise creates private (0600) files that stay private on publish.
     #[cfg(unix)]
@@ -2149,7 +2137,7 @@ pub fn merge_databases<P: AsRef<Path>>(
         out_conn.execute_batch("PRAGMA cache_size = -65536;")?;
         out_conn.execute_batch("BEGIN IMMEDIATE;")?;
         out_conn.execute_batch(TABLES_V8)?;
-        out_conn.execute_batch(identity::TABLES)?;
+        out_conn.execute_batch(trace_db::NATIVE_LINK_TABLES)?;
         let mut strings = trace_db::TextPool::new(&out_conn)?;
         if any_sequenced {
             strings.seed_sequencing()?;
@@ -2157,8 +2145,8 @@ pub fn merge_databases<P: AsRef<Path>>(
 
         // Record analysis_run for the merge
         let options_json = serde_json::json!({
-            "stage": "merge",
-            "merged_databases": inputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "stage": trace_db::NATIVE_LINK_STAGE,
+            "input_databases": inputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "cross_repo_calls_resolved": report.cross_repo_calls_resolved,
             "external_calls_unresolved": report.external_calls_unresolved,
             "ambiguous_calls": report.ambiguous_calls,
@@ -2166,7 +2154,7 @@ pub fn merge_databases<P: AsRef<Path>>(
             "member_calls_added": report.member_calls_added,
             "warnings_count": report.warnings.len(),
             "call_sequencing": SequencingMarker::merged(&input_sequencing).to_json(),
-            "call_edge_identity_version": 1,
+            "call_edge_identity_version": trace_db::CALL_EDGE_IDENTITY_VERSION,
         })
         .to_string();
 
@@ -2353,14 +2341,9 @@ pub fn merge_databases<P: AsRef<Path>>(
         out_conn.execute_batch("COMMIT;")?;
     }
 
-    temp.persist(&options.output)
+    temp.persist(output)
         .map_err(|e| e.error)
-        .with_context(|| {
-            format!(
-                "failed to publish merged database {}",
-                options.output.display()
-            )
-        })?;
+        .with_context(|| format!("failed to publish merged database {}", output.display()))?;
 
     Ok(report)
 }
@@ -2404,7 +2387,7 @@ mod tests {
                 0,
                 "direct".into(),
                 &[],
-                &mut MergeReport::default(),
+                &mut NativeLinkReport::default(),
             );
             assert_eq!(ids, expected);
             assert_eq!(resolution, "direct");

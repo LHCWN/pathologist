@@ -4,7 +4,12 @@
 
 **trace** is a static analysis tool for C/C++ codebases, with a separate ECMA (JavaScript/TypeScript/ArkTS) frontend. It runs a custom C/C++ preprocessor, parses C/C++ translation units and ECMA modules with [tree-sitter](https://tree-sitter.github.io/), performs Andersen-style field-sensitive pointer analysis, and exports call graphs and interprocedural argument-flow facts to SQLite.
 
-Typical uses:
+Use `trace analyze` to index sources, `trace merge` to connect saved snapshots,
+and `trace inspect` to explore C/C++ results. A mixed bundle keeps each
+language graph in its own database and records ANI/NAPI connections in
+`trace.meta.db`. [Architecture](docs/SYSTEM_ARCHITECTURE.md) · [Migration](docs/PIPELINE_MIGRATION.md)
+
+Typical uses
 
 - Find **direct and indirect** call targets (function pointers, C++ member pointers, vtables, struct op tables). Member-pointer parsing, const/ref and variadic signatures, and value flow are described in [C++ parse-input normalization](docs/CXX.md#c-parse-input-normalization).
 - Trace **argument flow** from call-site actuals to callee formals.
@@ -34,10 +39,6 @@ cargo build -p trace-cli --release --features mimalloc
 # Or build C API library (staticlib and cdylib)
 cargo build -p trace-capi --release
 # library: target/release/libtrace_capi.{so,dylib,dll,a}
-
-# Or build cross-repository merger binary
-cargo build -p trace-merge --release
-# binary: target/release/trace-merge
 ```
 
 Ability-runtime benchmark build options and measurements are in the
@@ -68,7 +69,7 @@ trace analyze /path/to/project -o /tmp/project.db --jobs 8
 ```
 
 For call chains across application, framework and service repositories, use
-[separate analysis followed by `trace-merge`](#cross-project-analysis-with-framework-sources).
+[separate analysis followed by `trace merge`](#cross-project-analysis-with-framework-sources).
 If an implementation is unavailable, see [missing-framework fallbacks](#missing-framework-fallbacks).
 
 ## Editor call hierarchy
@@ -105,7 +106,7 @@ report; see [conditional coverage reporting](docs/CONDITIONAL_COVERAGE.md).
 
 ### `trace analyze`
 
-Analyze C/C++ (`.c`, `.cpp`, `.cc`, `.cxx`) and/or ECMA (`.ets`, `.ts`, `.js`)
+Analyze C/C++ (`.c`, `.cpp`, `.cc`, `.cxx`) and/or ECMA (`.ets`, `.ats`, `.ts`, `.js`)
 sources under `TARGET` and write results to SQLite.
 
 ```text
@@ -121,6 +122,7 @@ trace analyze [OPTIONS] <TARGET>
 | `--bundle <DIR>` | Write the catalog and one database per selected language into `DIR`. |
 | `--link-ani` | Link ArkTS native declarations to C++ ANI registrations in a mixed bundle. See the [ANI demo](docs/ECMA.md#ani-linking-demo). |
 | `--link-napi` | Link ECMA calls to registered OpenHarmony NAPI functions in a mixed bundle. See the [NAPI demo](docs/ECMA.md#napi-linking-demo). |
+| `--emit-bridge-facts` | Include versioned ANI and NAPI endpoint evidence in a standalone language database. |
 | `--ecma-api-root <DIR>` | Index an additional ECMA API directory. Repeat to add more roots. |
 | `--include <PATH>` | Add a preprocessor `#include` search path. Repeatable. |
 | `-D <NAME>` | Define preprocessor macro `NAME=1`. Repeatable. |
@@ -151,7 +153,7 @@ trace analyze [OPTIONS] <TARGET>
 
 OpenHarmony IPC bridging recognizes proxy operations that send through
 `SendTransactCmd` helpers as well as direct `SendRequest` calls, including
-separately indexed proxy/stub repositories combined with `trace-merge`.
+separately indexed proxy/stub repositories combined with `trace merge`.
 Re-index older proxy-side databases to export the newly recognized senders.
 See the [IPC matching rules](docs/MODELS.md#openharmony-ipc-bridges) and
 [ability-runtime verification](docs/EVAL_REPORT.md#ipc-sends-through-sendtransactcmd--2026-11-06).
@@ -278,7 +280,7 @@ instead.
 | `--to <FN>` | Filter edges where the **callee** name equals `FN` or ends with `::FN`. Same escaping as `--from`. |
 | `--file <SUBSTR>` | Filter ordinary edges by call-site or callee file; synthetic edges by caller or callee definition file. `/` and `\` are interchangeable. |
 | `--callgraph-filter <FILE>` | JSON file listing regex patterns over function names; edges whose caller and callee both fail to match are hidden. |
-| `--exclude-deps` | Hide call edges whose caller or callee comes from a dependency root (`is_dep = 1`). Requires a v4 or later database. |
+| `--exclude-deps` | Hide call edges whose caller or callee comes from a dependency root (`is_dep = 1`). Requires dependency flags in the input database. |
 
 Both filters may be combined. Output format:
 
@@ -712,6 +714,10 @@ Analysis is **may-analysis** (sound over-approximation): if a call target is pos
 
 `trace analyze ./project --languages ecma -o js.db` indexes JavaScript, TypeScript and ArkTS and writes their intra-language call graph. Add `--ecma-api-root ./sdk/api` to index an API directory. A mixed run uses `--languages cxx,ecma --bundle DIR` and writes separate language databases with a catalog. See [ECMA analysis and roadmap](docs/ECMA.md).
 
+To link independently analyzed snapshots, enable `--emit-bridge-facts` on
+each standalone run, then use `trace merge --cxx native.db --ecma managed.db
+--bundle linked`. See [independent snapshots](docs/ECMA.md#link-independent-snapshots).
+
 Header-function identity and visibility follow the
 [shared header function rules](docs/ANALYSIS.md#shared-header-functions).
 Measured changes are recorded in the [evaluation report](docs/EVAL_REPORT.md).
@@ -739,36 +745,56 @@ queries them directly.
 
 So unresolved indirect sites (e.g. `sbuf->impl->readBuffer` before a fix) still appear in `call_sites` even with zero `call_edges`.
 
-### `trace-merge`
+### `trace merge`
 
-Merge multiple per-repository SQLite databases into a unified database, reconstructing the cross-repository callgraph without running static analysis or dataflow solvers during the merge stage.
+Link previously analyzed SQLite snapshots. Positional C/C++ inputs produce a
+unified cross-repository call graph. A C/C++ and ECMA pair with runtime endpoint
+evidence produces a mixed bundle. See the [snapshot linking architecture](docs/SYSTEM_ARCHITECTURE.md#snapshot-linking)
+and [CLI and SQLite migration guide](docs/PIPELINE_MIGRATION.md#breaking-changes-from-the-previous-native-linker).
+
+Install the `trace` binary from `trace-cli` and invoke its `merge` subcommand
+in scripts that previously used the standalone linker. Existing native linked
+graphs remain readable for graph queries. Rebuild legacy stages from their
+original analysis snapshots before linking them again.
 
 ```text
-trace-merge [OPTIONS] <INPUT_DBS>... [-o <OUTPUT_DB>]
+trace merge <INPUT_DBS>... [-o <OUTPUT_DB>] [-v]
+trace merge --cxx <NATIVE_DB> --ecma <ECMA_DB> --bundle <DIR> [-v]
 ```
 
 | Option | Description |
 |--------|-------------|
-| `<INPUT_DBS>...` | Paths to per-repository SQLite databases generated by `trace analyze`. |
+| `<INPUT_DBS>...` | Native analysis snapshots or native graphs with version-2 edge identities. |
+| `--cxx`, `--ecma` | A native and an ECMA analysis snapshot created with `--emit-bridge-facts`. |
+| `--bundle <DIR>` | Publish both members and the mixed catalog. |
 | `-o`, `--output <PATH>` | Target unified SQLite database path. Default: `unified.db`. |
-| `-v`, `--verbose` | Print detailed diagnostics for all unresolved external functions and weak overrides. By default, collision warnings and summary counts are printed. |
+| `-v`, `--verbose` | Show unresolved external and weak-override details in native mode. In mixed mode, print bridge diagnostics in addition to coverage summaries. |
 
-**How it works**:
+Mixed linking runs both ANI and NAPI. Pass all three named options together.
+Use positional inputs with `-o` for a native graph. For mixed inputs see the [bridge evidence and bundle workflow](docs/ECMA.md#link-independent-snapshots).
+NAPI analysis automatically models C++ `NAPI_MODULE` when `node_api.h` is
+missing. A unique GN shared-library hint can identify the module in a source
+checkout. [Bridge coverage and diagnostics](docs/ECMA.md#bridge-coverage)
+explain the counts. Run `python3 scripts/check_runtime_bridges.py ~/arkcompiler_runtime_core`
+after a debug CLI build for a seven-file check without an SDK or compilation database.
+
+**Native graph linking**
+
 - Ingests and remaps files, link targets, functions, call sites, call edges, and execution contexts across input databases (an input exported before `execution_contexts` existed contributes none and is named in a `MissingExecutionContexts` diagnostic).
-- Keeps `call_edges.id` stable when unchanged input databases are added or reordered. IDs are nonnegative 63-bit integers; the first merge with this version replaces previous sequential IDs. Merger-only metadata preserves original target, function and call-site identities through later merges. Overlapping inputs such as `A + merge(A, B)` unify those rows before deduplicating edges, preserving call chains, execution contexts and sequencing. Other row IDs remain local to each output; see the [identity contract and scope](docs/ANALYSIS.md#stable-merged-call-edge-ids) and [metadata schema](docs/SQLITE_SCHEMA.md#merged-identity-metadata).
+- Keeps `call_edges.id` stable when unchanged input databases are added or reordered. The version-2 format assigns new 63-bit IDs. Rebuild earlier linked graphs from the original analysis databases and refresh cached edge references. [Migration steps](docs/PIPELINE_MIGRATION.md#move-existing-workflows) Linker-only metadata preserves original target, function and call-site identities through later merges. Overlapping inputs such as `A + merge(A, B)` unify those rows before deduplicating edges, preserving call chains, execution contexts and sequencing. Other row IDs remain local to each output; see the [identity contract and scope](docs/ANALYSIS.md#stable-merged-call-edge-ids) and [metadata schema](docs/SQLITE_SCHEMA.md#merged-identity-metadata).
 - Identifies input snapshots by a SHA-256 content digest stored in `database_identity`, computing it read-only for older databases. Moving, renaming or copying a database preserves its merged edge IDs; copies with the same identity contribute once. See [database identity](docs/SQLITE_SCHEMA.md#database-identity).
-- Carries the call-order graphs of inputs analysed with `--sequencing`, remapped; a shared header body keeps one graph per distinct body, as `trace analyze` keeps configuration variants. `options_json.call_sequencing` is `true` when every input was sequenced, `false` when none was and `"partial"` otherwise, which `trace inspect sequence` reports; see the [merger schema contract](docs/SQLITE_SCHEMA.md#merger-inputs-and-output).
-- Shared header declarations deduplicate across link images; definitions retain each image's ownership and outgoing calls. Project-file ownership (`is_dep = 0` in any input) propagates to all copies; see [database merger header copies](docs/ANALYSIS.md#database-merger-header-copies).
+- Carries the call-order graphs of inputs analysed with `--sequencing`, remapped; a shared header body keeps one graph per distinct body, as `trace analyze` keeps configuration variants. `options_json.call_sequencing` is `true` when every input was sequenced, `false` when none was and `"partial"` otherwise, which `trace inspect sequence` reports; see the [linker schema contract](docs/SQLITE_SCHEMA.md#native-linker-inputs-and-output).
+- Shared header declarations deduplicate across link images; definitions retain each image's ownership and outgoing calls. Project-file ownership (`is_dep = 0` in any input) propagates to all copies; see [database linker header copies](docs/ANALYSIS.md#database-linker-header-copies).
 - Re-links `external` call edges (`functions.is_defined = 0` or `call_edges.resolution = 'external'`) against matching exported definitions (`is_defined = 1`, `linkage = 'external'`) from other repositories, updating edge resolution to `direct` or `ambiguous`, while preserving original non-direct resolutions (`indirect` and `ipc`).
 - **May-analysis over-approximation**: External calls retain edges to every selected definition, including each image's copy of a shared header body. Distinct source origins make the call ambiguous; shared-origin copies retain a resolved classification. Deduplicates call edges per call site to eliminate duplicate edges.
-- Keeps internal-linkage (`static`) functions file-scoped and preserves resolved definitions in known link images; see [merge linking rules](docs/ANALYSIS.md#invariants-and-linking-rules) for weak-symbol precedence and ambiguous matches.
-- Uses normalized parameter types, known C++ reference bindings, and allocator template identity in `functions.signature` to disambiguate overloads. Recorded nominal class template arguments are available for matching even when the explicit class specialization is absent. The ` <specialized-fixed<args>>` and ` <specialized-pack<args>>` markers preserve known primary provenance, concrete type and integral-literal defaults, and known empty packs. Cross-version matching respects recorded integral argument types and keeps template candidates for unmarked allocator declarations. When template arguments remain unresolved, a recorded specialization can be a candidate while the merger keeps an ambiguous edge to the original target. A matching strong definition takes precedence over weak incomplete candidates when the caller's fixed-arity specialization is fully recorded. Equivalent legacy padding participates in definition selection and diagnostics. Shared-header copies remain reachable across exporter versions, including legacy empty-pack copies identified by source position. See [function signature storage](docs/SQLITE_SCHEMA.md#functions) for matching and strength rules.
+- Keeps internal-linkage (`static`) functions file-scoped and preserves resolved definitions in known link images; see [native linking rules](docs/ANALYSIS.md#invariants-and-linking-rules) for weak-symbol precedence and ambiguous matches.
+- Uses normalized parameter types, known C++ reference bindings, and allocator template identity in `functions.signature` to disambiguate overloads. Recorded nominal class template arguments are available for matching even when the explicit class specialization is absent. The ` <specialized-fixed<args>>` and ` <specialized-pack<args>>` markers preserve known primary provenance, concrete type and integral-literal defaults, and known empty packs. Cross-version matching respects recorded integral argument types and keeps template candidates for unmarked allocator declarations. When template arguments remain unresolved, a recorded specialization can be a candidate while the linker keeps an ambiguous edge to the original target. A matching strong definition takes precedence over weak incomplete candidates when the caller's fixed-arity specialization is fully recorded. Equivalent legacy padding participates in definition selection and diagnostics. Shared-header copies remain reachable across exporter versions, including legacy empty-pack copies identified by source position. See [function signature storage](docs/SQLITE_SCHEMA.md#functions) for matching and strength rules.
 - Prevents accidental overwriting of any input database when specifying `-o`.
 - Opens inputs read-only and publishes through a unique temporary file beside the output. Failed merges clean up staging files and preserve the existing destination.
-- Merger output supports call graphs, call chains, and editor call hierarchy. It omits variables, arg-flow, points-to, and all PAG/provenance tables; call-site variable bindings remain NULL. Dataflow inspection requires an original analysis database or a new analysis of the combined source tree; see the [merger schema contract](docs/SQLITE_SCHEMA.md#merger-inputs-and-output).
-- The completion summary reports reconstructed IPC bridges and member calls. Even a single-input merge can recover inherited member calls absent from the source analysis; see [merge linking rules](docs/ANALYSIS.md#invariants-and-linking-rules).
-- Existing indirect and IPC edges are retained. New exports carry deduplicated declaration facts so the merger can recover cross-repository virtual overrides and IPC proxy/stub pairs without running pointer analysis. Names, type shapes and dispatch queries are shared through relational linking tables. Version-3 facts also preserve provider-specific final boundaries and guessed parameter types; version-1 JSON and version-2 tables remain readable. Inputs without linking facts produce an incomplete-reconstruction diagnostic; merged outputs retain facts for later merges. See [merge linking rules](docs/ANALYSIS.md#invariants-and-linking-rules) and the [optional metadata schema](docs/SQLITE_SCHEMA.md#merger-inputs-and-output). New targets that require cross-project pointer propagation remain outside the merge contract.
-- Identifies and reports merge problems:
+- Linker output supports call graphs, call chains, and editor call hierarchy. It leaves the variable, arg-flow, points-to and PAG/provenance tables empty; call-site variable bindings remain NULL. Dataflow inspection requires an original analysis database or a new analysis of the combined source tree; see the [linker schema contract](docs/SQLITE_SCHEMA.md#native-linker-inputs-and-output).
+- The completion summary reports reconstructed IPC bridges and member calls. Even a single-input merge can recover inherited member calls absent from the source analysis; see [native linking rules](docs/ANALYSIS.md#invariants-and-linking-rules).
+- Existing indirect and IPC edges are retained. New exports carry deduplicated declaration facts so the linker can recover cross-repository virtual overrides and IPC proxy/stub pairs without running pointer analysis. Names, type shapes and dispatch queries are shared through relational linking tables. Version-3 facts also preserve provider-specific final boundaries and guessed parameter types; version-1 JSON and version-2 tables remain readable. Inputs without linking facts produce an incomplete-reconstruction diagnostic; merged outputs retain facts for later merges. See [native linking rules](docs/ANALYSIS.md#invariants-and-linking-rules) and the [optional metadata schema](docs/SQLITE_SCHEMA.md#native-linker-inputs-and-output). New targets that require cross-project pointer propagation remain outside the native linking contract.
+- Identifies and reports link diagnostics:
   - **Collisions**: Multiple strong definitions of the same symbol and signature from distinct source origins across different repositories (`MultipleDefinitions`).
   - **Unresolved externals**: External function calls that remain unresolved in all merged repositories (`UnresolvedExternal`).
   - **Weak symbol overrides**: Weak definitions superseded by strong definitions across repositories (`WeakOverride`, scoped to cross-repository overrides).
@@ -777,7 +803,7 @@ trace-merge [OPTIONS] <INPUT_DBS>... [-o <OUTPUT_DB>]
 
 #### Cross-project analysis with framework sources
 
-**Prefer separate indexing and `trace-merge` when the framework/service
+**Prefer separate indexing and `trace merge` when the framework/service
 implementation is available.** Each repository contributes its function bodies,
 and the combined declaration facts recover possible cross-project member and
 IPC paths. The DataShare `OpenFile` rule is opt-in and is unnecessary for this
@@ -787,7 +813,7 @@ edges already present in an input database.
 For example, with media-library and DataShare source checkouts:
 
 ```bash
-cargo build --release -p trace-cli -p trace-merge
+cargo build --release -p trace-cli
 
 # Index each repository's implementations, without the DataShare summary.
 target/release/trace analyze /path/to/multimedia_media_library \
@@ -796,7 +822,7 @@ target/release/trace analyze /path/to/distributeddatamgr_data_share \
   --jobs 8 --ignore-logging -o /tmp/datashare.db
 
 # Reconstruct calls and IPC bridges from the combined source facts.
-target/release/trace-merge /tmp/media.db /tmp/datashare.db -o /tmp/combined.db
+target/release/trace merge /tmp/media.db /tmp/datashare.db -o /tmp/combined.db
 
 # Include enough depth for the helper/controller/proxy/stub route.
 target/release/trace inspect /tmp/combined.db callchain \
@@ -807,13 +833,13 @@ target/release/trace inspect /tmp/combined.db callchain \
 These commands work on bare checkouts. Supply each project's matching
 `--compile-commands` and `--include` paths when available to improve declaration
 and receiver resolution. Add further projects by analyzing them into their own
-databases and passing those databases to `trace-merge` too.
+databases and passing those databases to `trace merge` too.
 
 A framework whose implementation you want to navigate needs its own analysis
 database. `--dep` supplies declarations from external headers; its function
 bodies and source files are excluded from that analysis. Merged databases
 support call-graph navigation; keep the original analysis databases for
-argument/value-flow queries. See the [merge contract](docs/SQLITE_SCHEMA.md#merger-inputs-and-output).
+argument/value-flow queries. See the [native linking contract](docs/SQLITE_SCHEMA.md#native-linker-inputs-and-output).
 
 #### Missing-framework fallbacks
 
@@ -880,9 +906,9 @@ indexes before that export phase. See the
 [call-site schema](docs/SQLITE_SCHEMA.md#call_sites) for bindings and index rules.
 
 SQLite export also builds a function-range index for operation ownership lookup
-during source-level dataflow inspection; see the [inspection index rules](docs/SQLITE_SCHEMA.md#source-level-presentation-metadata-v7).
+during source-level dataflow inspection; see the [inspection index rules](docs/SQLITE_SCHEMA.md#source-level-presentation-metadata-v7-and-later).
 
-Schema version: **v9**; readers also support v7 and v8. Public relations are lambda-free, with complete analysis retained in `raw_*`; see the [projection contract](docs/SQLITE_SCHEMA.md#lambda-free-call-graph-views). Repeated names, call and operation expressions, and graph text are stored once in a shared dictionary; the existing query columns are exposed through read-only views (see [compact text storage](docs/SQLITE_SCHEMA.md#compact-text-storage)). Each version is an additive compatibility family. Readers check required structures and database origin rather than infer available capabilities from the number alone; see the [version and capability contract](docs/SQLITE_SCHEMA.md#version-and-capability-contract). Optional `flow_call_origins` and `flow_call_expressions` metadata improves exact occurrence attribution and call text; older v7 analysis exports retain fallback behavior. Re-analysis supplies new metadata and selective-query indexes. `trace-merge` accepts v7, v8 and v9 inputs with the required call-graph columns, rejects v6 or missing required structures before writing output, and produces a call-graph database without PAG/provenance data. Foreign keys are declared in DDL; exports temporarily disable FK enforcement for bulk load speed. Macro-body calls use their definition spelling in `call_sites.file_id/line/col`; nullable `expansion_file_id/expansion_line/expansion_col` retain the outermost invocation. `flow_nodes` stores empty labels/details for variable nodes to save space; the `flow_nodes_text` view reconstructs them for direct queries. `flow_edges` rows carry no position: `flow_origins` records where each edge's operation is written (original file, line and column, one row per statement), and the enclosing function follows from that position (see [Where a value moves](docs/POINTERS.md#where-a-value-moves)). `flow_memory_access` records which memory cells each load and store reaches (its sites are that load's or store's `flow_origins` rows), or that none are recorded ([Memory access edges](docs/POINTERS.md#memory-access-edges)); an earlier v7 export has no such table and `trace-merge` output leaves it empty. `execution_contexts` lists where threads, tasks and IPC requests start running code — one row per resolved callback of an `invoke` model that starts one (not `std::bind` or `std::packaged_task`, which only wrap a callable; `pthread_create`, `std::thread`, `ffrt::submit`, `EventHandler::PostTask`, `HdfWorkInit`, ...), with the model's name and the receiver variable it was submitted on when named, and one per entry no call site starts (an override of `Thread::Run`, `EventHandler::ProcessEvent` or `DeathRecipient::OnRemoteDied`; an IPC stub handler) — with its kind (`thread`, `pool_task`, `serial_task`, `ipc_handler`, `unknown`) and multi-instance evidence (`loop`, `cycle`, `parent`, `unknown`; see [Execution contexts](docs/MODELS.md#execution-contexts)); an earlier v7 export has no such table. The `cfg_*` tables hold the per-function call-order graphs `trace analyze --sequencing` records (empty otherwise; `analysis_run.options_json.call_sequencing` says which), read by `trace inspect sequence`; see [call sequencing tables](docs/SQLITE_SCHEMA.md#call-sequencing-tables).
+Schema version: **v9**; readers also support v7 and v8. Public relations are lambda-free, with complete analysis retained in `raw_*`; see the [projection contract](docs/SQLITE_SCHEMA.md#lambda-free-call-graph-views). Repeated names, call and operation expressions, and graph text are stored once in a shared dictionary; the existing query columns are exposed through read-only views (see [compact text storage](docs/SQLITE_SCHEMA.md#compact-text-storage)). Each version is an additive compatibility family. Readers check required structures and database origin rather than infer available capabilities from the number alone; see the [version and capability contract](docs/SQLITE_SCHEMA.md#version-and-capability-contract). Optional `flow_call_origins` and `flow_call_expressions` metadata improves exact occurrence attribution and call text; older v7 analysis exports retain fallback behavior. Re-analysis supplies new metadata and selective-query indexes. Native `trace merge` accepts v7, v8 and v9 inputs with the required call-graph columns, rejects v6 or missing required structures before writing output, and produces a call-graph database without PAG/provenance data. Foreign keys are declared in DDL; exports temporarily disable FK enforcement for bulk load speed. Macro-body calls use their definition spelling in `call_sites.file_id/line/col`; nullable `expansion_file_id/expansion_line/expansion_col` retain the outermost invocation. `flow_nodes` stores empty labels/details for variable nodes to save space; the `flow_nodes_text` view reconstructs them for direct queries. `flow_edges` rows carry no position: `flow_origins` records where each edge's operation is written (original file, line and column, one row per statement), and the enclosing function follows from that position (see [Where a value moves](docs/POINTERS.md#where-a-value-moves)). `flow_memory_access` records which memory cells each load and store reaches (its sites are that load's or store's `flow_origins` rows), or that none are recorded ([Memory access edges](docs/POINTERS.md#memory-access-edges)); an earlier v7 export has no such table and a merged C/C++ database leaves it empty. `execution_contexts` lists where threads, tasks and IPC requests start running code — one row per resolved callback of an `invoke` model that starts one (not `std::bind` or `std::packaged_task`, which only wrap a callable; `pthread_create`, `std::thread`, `ffrt::submit`, `EventHandler::PostTask`, `HdfWorkInit`, ...), with the model's name and the receiver variable it was submitted on when named, and one per entry no call site starts (an override of `Thread::Run`, `EventHandler::ProcessEvent` or `DeathRecipient::OnRemoteDied`; an IPC stub handler) — with its kind (`thread`, `pool_task`, `serial_task`, `ipc_handler`, `unknown`) and multi-instance evidence (`loop`, `cycle`, `parent`, `unknown`; see [Execution contexts](docs/MODELS.md#execution-contexts)); an earlier v7 export has no such table. The `cfg_*` tables hold the per-function call-order graphs `trace analyze --sequencing` records (empty otherwise; `analysis_run.options_json.call_sequencing` says which), read by `trace inspect sequence`; see [call sequencing tables](docs/SQLITE_SCHEMA.md#call-sequencing-tables).
 
 ### Entity relationship (overview)
 
@@ -1003,20 +1029,20 @@ crates/
   trace-preproc/   Custom C preprocessor (#include, #define, conditionals)
   trace-cxx/       C/C++ frontend (one of several): parsing, IR lowering, TU merge
   trace-ecma/      JavaScript/TypeScript/ArkTS satellite frontend
-  trace-pipeline/  Configurable frontend/analysis/bridge composition
+  trace-pipeline/  Source plans, per-language results, native and mixed snapshot linking
   trace-ir/        Shared IR (types, symbols, flow constraints, source languages)
   trace-analysis/  PAG construction, Andersen solver, call graph
   trace-db/        SQLite schema and export
   trace-capi/      C ABI wrapper library (`libtrace_capi`) and C header (`trace.h`)
-  trace-cli/       `trace` binary (`analyze`, `inspect`)
-  trace-merge/     Cross-repository database merger & callgraph reconstruction (`trace-merge`)
+  trace-cli/       `trace` binary (`analyze`, `merge`, `inspect`)
+  trace-lsp/       Read-only C/C++ call hierarchy
 docs/              Design docs (architecture, analysis, ECMA frontend, preprocessor, schema)
 tests/fixtures/    Integration test corpora
 ```
 
 ## Limitations
 
-- **ECMA satellite frontend** - `.ets` / `.ts` / `.js` indexing, intra-language call graph, module/class/namespace resolution, closures, ECMA database export and CLI language/bundle selection are implemented. Mixed bundles can enable the ANI and NAPI registration passes with `--link-ani` and `--link-napi`. LSP/inspect bundle readers, `trace-merge` ECMA support and full ArkUI builder-tree lowering are planned. See [docs/ECMA.md](docs/ECMA.md).
+- **ECMA satellite frontend** - `.ets` / `.ats` / `.ts` / `.js` indexing, intra-language call graph, module/class/namespace resolution, closures, ECMA database export and CLI language/bundle selection are implemented. Mixed bundles can enable the ANI and NAPI registration passes with `--link-ani` and `--link-napi`. LSP and inspect bundle readers and full ArkUI builder-tree lowering are planned. See [docs/ECMA.md](docs/ECMA.md).
 - **C++ first step** — namespaces (qualified variables and static data members included; see [Canonical variable identity](docs/ANALYSIS.md#canonical-variable-identity)), overloads (arity), classes/virtual dispatch (including virtual bases), `final` class/method devirtualization, ctors/dtors (constructors also for objects built by `std::make_shared` / `std::make_unique` / `sptr<T>::MakeSptr`; see [Factory construction](docs/CXX.md#factory-construction); member-initializer construction retains aggregate subobjects, constant and unknown array bounds, default initialization after inherited construction, cv/ref constructor distinctions and implicit copy/move subobject calls, following constructor declarations and reference-binding rules under [Ctors / dtors](docs/CXX.md#c-support-first-step)), implicit `this->method()`, smart-pointer unwrap through a declared `operator->` (`shared_ptr`, and OHOS `sptr`/`RefPtr` or HDI `AutoPtr` alike, the wrapper keeping its own members for `.`) or, for a wrapper whose body is not in the tree, through its single class argument, bodyless `std::shared_ptr<T>::get()` / `std::unique_ptr<T>::get()` pointee aliases (see [Smart-pointer unwrap](docs/IR.md#smart-pointer-unwrap)), `auto` locals typed from declared return types and smart-pointer factories (including parenthesized single-expression initializers such as `auto self(shared_from_this());`, see [C++ parse-input normalization](docs/CXX.md#c-parse-input-normalization)), and callables (`std::function`, lambdas, `operator()`) are modeled; type-based overload ranking and templates beyond name-stripping are not (see [C++ support](docs/CXX.md)). Next slices from hiview: [docs/CPP_ROADMAP.md](docs/CPP_ROADMAP.md).
 - **May-analysis** — indirect calls can list multiple targets; absence of an edge does not prove unreachability.
 - **IDL subset** — service IDL and HDI omitted-return methods are supported for C++ IPC declarations. Imported type layouts and generator options are not reconstructed; unsupported syntax and generated-header collisions remain visible as diagnostics. See [IDL-generated interfaces](docs/CXX.md#idl-generated-interfaces) for the supported mappings and limits.

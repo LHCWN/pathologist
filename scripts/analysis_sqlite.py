@@ -1,4 +1,4 @@
-"""Logical analysis relations shared by v7/v8 measurement and comparison tools."""
+"""Logical analysis relations shared by v7–v9 measurement and comparison tools."""
 
 RUN_METADATA = frozenset({"created_at", "trace_version", "schema_version"})
 
@@ -41,6 +41,6 @@ def relation_query(conn, relation):
     """
     name = quote_identifier(relation)
     columns = [r[1] for r in conn.execute(f"PRAGMA table_info({name})")
-               if not (relation == "analysis_run" and r[1] in RUN_METADATA)]
+               if not (relation in {"analysis_run", "raw_analysis_run"} and r[1] in RUN_METADATA)]
     fields = ",".join(quote_identifier(c) for c in columns)
     return columns, f"SELECT {fields} FROM {name} ORDER BY {fields}"

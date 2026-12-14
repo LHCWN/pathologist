@@ -9,17 +9,19 @@ use std::path::PathBuf;
 use std::time::Instant;
 use trace_analysis::{AnalyzeOptions, ResolutionKind};
 use trace_db::{
-    basename, export_bundle, export_ecma_to_sqlite, export_linked_bundle, export_to_sqlite,
-    open_db, BundleBridge, BundleExportOptions, BundleLinks, EcmaExportOptions, ExportOptions,
+    basename, export_bundle, export_ecma_with_bridge_facts, export_linked_bundle,
+    export_to_sqlite_with_bridge_facts, open_db, BundleExportOptions, BundleLinks,
+    EcmaExportOptions, ExportOptions, NativeBridgeEvidence,
 };
 use trace_pipeline::{
-    AnalysisRecord, AnalysisSpec, BridgeKind, BridgeSpec, EcmaAnalysisOptions,
+    AnalysisSpec, BridgeKind, BridgeSpec, CxxAnalysis, EcmaAnalysisOptions, EcmaBridgeFacts,
     LanguageId as SelectedLanguage, Pipeline, PipelineConfig,
 };
 use trace_preproc::PreprocessOptions;
 
 mod build_info;
 mod missing_headers;
+mod snapshot_link;
 
 #[cfg(test)]
 #[path = "../build_support.rs"]
@@ -69,6 +71,9 @@ enum Commands {
         /// Link ECMA calls to C/C++ exports registered through OpenHarmony NAPI.
         #[arg(long)]
         link_napi: bool,
+        /// Embed runtime endpoint evidence in a standalone language database.
+        #[arg(long, conflicts_with = "bundle")]
+        emit_bridge_facts: bool,
         /// Index an additional ECMA API directory (repeatable).
         #[arg(long = "ecma-api-root", value_name = "DIR")]
         ecma_api_roots: Vec<PathBuf>,
@@ -167,6 +172,27 @@ enum Commands {
         /// non-deterministic across runs with different machine load.
         #[arg(long)]
         solve_budget_secs: Option<u64>,
+    },
+    /// Link independently analyzed snapshots into a native graph or mixed bundle.
+    Merge {
+        /// C/C++ SQLite snapshots to link into one cross-repository graph.
+        #[arg(required_unless_present = "cxx")]
+        inputs: Vec<PathBuf>,
+        /// Output native graph for positional inputs [default: unified.db].
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// C/C++ database produced with --emit-bridge-facts.
+        #[arg(long, requires_all = ["ecma", "bundle"], conflicts_with_all = ["inputs", "output"])]
+        cxx: Option<PathBuf>,
+        /// ECMA database produced with --emit-bridge-facts.
+        #[arg(long, requires = "cxx")]
+        ecma: Option<PathBuf>,
+        /// Publish both snapshots and their catalog in this directory.
+        #[arg(long, requires = "cxx")]
+        bundle: Option<PathBuf>,
+        /// Print detailed linking diagnostics.
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Inspect an existing analysis database.
     Inspect {
@@ -488,6 +514,7 @@ fn main() -> Result<()> {
             ecma_all,
             link_ani,
             link_napi,
+            emit_bridge_facts,
             ecma_api_roots,
             includes,
             apply_include_candidates,
@@ -524,6 +551,7 @@ fn main() -> Result<()> {
             ecma_all,
             link_ani,
             link_napi,
+            emit_bridge_facts,
             ecma_api_roots,
             includes,
             apply_include_candidates,
@@ -553,6 +581,14 @@ fn main() -> Result<()> {
             solve_budget_pops,
             solve_budget_secs,
         ),
+        Commands::Merge {
+            inputs,
+            output,
+            cxx,
+            ecma,
+            bundle,
+            verbose,
+        } => snapshot_link::run(inputs, output, cxx, ecma, bundle, verbose),
         Commands::Inspect { db, command } => run_inspect(db, command),
     }
 }
@@ -601,8 +637,10 @@ fn report_ecma(
     pipeline: &Pipeline,
 ) -> Result<(trace_ecma::EcmaOutput, trace_analysis::AnalysisResult)> {
     let start = Instant::now();
-    let (output, record) = pipeline.run_ecma(target)?;
-    let analysis = record.result;
+    let trace_pipeline::EcmaAnalysis {
+        output,
+        result: analysis,
+    } = pipeline.solve_ecma(target)?;
     eprintln!(
         "ecma: {:.1}s ({} modules, {} functions, {} edges)",
         start.elapsed().as_secs_f64(),
@@ -628,6 +666,7 @@ fn run_analyze(
     ecma_all: bool,
     link_ani: bool,
     link_napi: bool,
+    emit_bridge_facts: bool,
     ecma_api_roots: Vec<PathBuf>,
     includes: Vec<PathBuf>,
     apply_include_candidates: bool,
@@ -707,6 +746,7 @@ fn run_analyze(
             })
             .map(BridgeSpec::new),
     );
+    config.collect_bridge_facts = emit_bridge_facts;
     if let Some(jobs) = jobs {
         config = config.with_jobs(jobs);
     }
@@ -740,7 +780,10 @@ fn run_analyze(
             )?
             .meta
         } else {
-            export_ecma_to_sqlite(
+            let facts = emit_bridge_facts
+                .then(|| serde_json::to_string(&EcmaBridgeFacts::collect(&ecma)))
+                .transpose()?;
+            export_ecma_with_bridge_facts(
                 &ecma.program,
                 &ecma.facts,
                 &analysis,
@@ -748,6 +791,7 @@ fn run_analyze(
                     output: &output,
                     trace_version: build_info::TRACE_VERSION,
                 },
+                facts.as_deref(),
             )?;
             output
         };
@@ -965,11 +1009,10 @@ fn run_analyze(
     eprint!("{}", missing_headers::summary(program, system_includes));
 
     let t1 = Instant::now();
-    let AnalysisRecord {
+    let CxxAnalysis {
         pag,
         result: analysis,
-        ..
-    } = pipeline.analyze_primary(program)?;
+    } = pipeline.solve_cxx(&primary)?;
     if !analysis.solve.converged {
         eprintln!(
             "warning: solver stopped before convergence ({} pops of {}{}), results are partial — \
@@ -1000,41 +1043,18 @@ fn run_analyze(
 
     if let Some(bundle) = bundle.as_deref() {
         let (ecma_output, ecma_analysis) = report_ecma(&target, &pipeline)?;
-        let links = pipeline.link_bridges(&primary, &ecma_output.program, &ecma_output.facts)?;
+        let links = pipeline.link_bridges(&primary, &ecma_output)?;
         let ani = links.ani;
         let napi = links.napi;
-        let mut bridges: Vec<_> = ani
-            .bridges
-            .iter()
-            .map(|bridge| BundleBridge {
-                kind: "ani",
-                caller: bridge.arkts,
-                callee: bridge.cxx,
-                caller_key: &bridge.arkts_key,
-                callee_key: &bridge.cxx_key,
-                registration: bridge.registration,
-                owner: &bridge.owner,
-                signature: bridge.signature.as_deref(),
-            })
-            .collect();
-        bridges.extend(napi.bridges.iter().map(|bridge| BundleBridge {
-            kind: "napi",
-            caller: bridge.ecma,
-            callee: bridge.cxx,
-            caller_key: &bridge.ecma_key,
-            callee_key: &bridge.cxx_key,
-            registration: bridge.registration,
-            owner: &bridge.module,
-            signature: None,
-        }));
+        let bridges = trace_pipeline::bundle_bridges(&ani.bridges, &napi.bridges);
         if pipeline
             .config()
             .bridges
             .contains(&BridgeSpec::new(BridgeKind::Ani))
         {
             eprintln!(
-                "ANI: {} matched registration sites, {} diagnostics",
-                ani.bridges.len(),
+                "ANI: {}, {} diagnostics",
+                ani.coverage,
                 ani.diagnostics.len()
             );
         }
@@ -1044,8 +1064,8 @@ fn run_analyze(
             .contains(&BridgeSpec::new(BridgeKind::Napi))
         {
             eprintln!(
-                "NAPI: {} matched registration sites, {} diagnostics",
-                napi.bridges.len(),
+                "NAPI: {}, {} diagnostics",
+                napi.coverage,
                 napi.diagnostics.len()
             );
         }
@@ -1094,9 +1114,13 @@ fn run_analyze(
         return Ok(());
     }
 
+    let facts = emit_bridge_facts
+        .then(|| serde_json::to_string(&primary.bridge_facts))
+        .transpose()?;
+    let endpoints = facts.as_ref().map(|_| primary.bridge_facts.endpoint_ids());
     let mut program = primary.program;
     let t2 = Instant::now();
-    export_to_sqlite(
+    export_to_sqlite_with_bridge_facts(
         &program,
         &pag,
         &analysis,
@@ -1110,6 +1134,10 @@ fn run_analyze(
                 .map(|p| p.display().to_string())
                 .collect(),
         },
+        facts
+            .as_deref()
+            .zip(endpoints.as_ref())
+            .map(|(payload, endpoints)| NativeBridgeEvidence { payload, endpoints }),
     )
     .with_context(|| format!("failed to export to {}", output.display()))?;
     // Source provenance export also consumes the lowered flow and return facts.

@@ -909,11 +909,11 @@ pub(crate) fn parameter_nodes(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<'_>>
     };
     list.named_children(&mut list.walk())
         .filter(|param| !param.is_extra())
-        .map(|param| {
-            let name = param
-                .child_by_field_name("name")
-                .or_else(|| param.child_by_field_name("pattern"))
-                .unwrap_or(param);
+        .filter_map(|param| {
+            let name = parameter_pattern(param);
+            if name.kind() == "this" {
+                return None;
+            }
             let name = match name.kind() {
                 "identifier" => Some(name),
                 "rest_pattern" => name
@@ -921,9 +921,16 @@ pub(crate) fn parameter_nodes(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<'_>>
                     .filter(|child| child.kind() == "identifier"),
                 _ => None,
             };
-            (param, name)
+            Some((param, name))
         })
         .collect()
+}
+
+pub(crate) fn parameter_pattern(param: Node<'_>) -> Node<'_> {
+    param
+        .child_by_field_name("name")
+        .or_else(|| param.child_by_field_name("pattern"))
+        .unwrap_or(param)
 }
 
 fn declaration_name(decl: Node<'_>, source: &str) -> String {

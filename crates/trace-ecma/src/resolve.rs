@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use trace_ir::FnId;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SymbolRef {
     pub module: usize,
     pub path: String,
@@ -647,13 +647,13 @@ fn probe_path(path: &Path, modules: &FxHashMap<PathBuf, usize>) -> Option<usize>
 
     // API names such as @ohos.router contain dots unrelated to extensions.
     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-        for extension in ["ets", "ts", "js", "d.ets", "d.ts"] {
+        for extension in ["ets", "ats", "ts", "js", "d.ets", "d.ats", "d.ts"] {
             if let Some(index) = lookup(&path.with_file_name(format!("{name}.{extension}"))) {
                 return Some(index);
             }
         }
     }
-    for extension in ["ets", "ts", "js", "d.ets", "d.ts"] {
+    for extension in ["ets", "ats", "ts", "js", "d.ets", "d.ats", "d.ts"] {
         if let Some(index) = lookup(&path.join(format!("index.{extension}"))) {
             return Some(index);
         }

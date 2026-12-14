@@ -10,16 +10,24 @@
 
 mod ani;
 mod bridge_source;
+mod bridges;
 mod napi;
+mod native_link;
+mod snapshot_link;
 
-pub use ani::{AniBridge, AniLinks};
-pub use napi::{NapiBridge, NapiLinks};
+pub use bridges::{
+    link_facts, AniBridge, AniLinks, BridgeCoverage, EcmaBridgeFacts, NapiBridge, NapiLinks,
+    NativeBridgeFacts,
+};
+
+pub use native_link::{LinkWarningKind, NativeLinkReport, NativeLinkWarning};
+pub use snapshot_link::{bundle_bridges, SnapshotLink, SnapshotLinkReport};
 
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use trace_analysis::{analyze_with_options, AnalysisResult, AnalyzeOptions, Pag};
-use trace_ecma::{EcmaFacts, EcmaOptions, EcmaOutput};
+use trace_ecma::{EcmaOptions, EcmaOutput};
 use trace_ir::Program;
 use trace_preproc::PreprocessOptions;
 
@@ -110,25 +118,19 @@ impl AnalysisSpec {
             Self::Ecma(_) => AnalysisKind::Ecma,
         }
     }
+}
 
-    fn solve(&self, program: &Program) -> AnalysisRecord {
-        let options = match self {
-            Self::Cxx(options) => options.clone(),
-            Self::Ecma(options) => AnalyzeOptions {
-                retain_points_to: false,
-                models: Default::default(),
-                solve_budget_pops: options.solve_budget_pops,
-                solve_budget_secs: options.solve_budget_secs,
-                enable_ipc: false,
-            },
-        };
-        let (pag, result) = analyze_with_options(program, options);
-        AnalysisRecord {
-            kind: self.kind(),
-            pag,
-            result,
-        }
-    }
+/// C/C++ export consumes the native solver graph and its results.
+#[derive(Debug)]
+pub struct CxxAnalysis {
+    pub pag: Pag,
+    pub result: AnalysisResult,
+}
+
+/// The ECMA export uses the ECMA index and its solved graph.
+pub struct EcmaAnalysis {
+    pub output: EcmaOutput,
+    pub result: AnalysisResult,
 }
 
 /// A cross-language bridge pass.
@@ -176,6 +178,8 @@ impl BridgeSpec {
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
     pub jobs: usize,
+    /// Collect runtime registration evidence even for a standalone native run.
+    pub collect_bridge_facts: bool,
     /// Primary C/C++ frontend. `None` for an ECMA-only run.
     pub cxx: Option<PreprocessOptions>,
     /// Optional satellite frontends.
@@ -196,6 +200,7 @@ impl PipelineConfig {
     pub fn cxx() -> Self {
         Self {
             jobs: default_jobs(),
+            collect_bridge_facts: false,
             cxx: Some(PreprocessOptions::new()),
             satellites: Vec::new(),
             analyses: vec![AnalysisSpec::new(AnalysisKind::Cxx)],
@@ -207,6 +212,7 @@ impl PipelineConfig {
     pub fn ecma() -> Self {
         Self {
             jobs: default_jobs(),
+            collect_bridge_facts: false,
             cxx: None,
             satellites: vec![SatelliteConfig::ecma(EcmaOptions::default())],
             analyses: vec![AnalysisSpec::new(AnalysisKind::Ecma)],
@@ -218,6 +224,7 @@ impl PipelineConfig {
     pub fn all() -> Self {
         Self {
             jobs: default_jobs(),
+            collect_bridge_facts: false,
             cxx: Some(PreprocessOptions::new()),
             satellites: vec![SatelliteConfig::ecma(EcmaOptions::default())],
             analyses: vec![
@@ -261,97 +268,29 @@ impl PipelineConfig {
     }
 }
 
-/// One satellite frontend's program and its typed language facts.
-#[derive(Debug)]
-pub struct SatelliteOutput {
-    pub language: LanguageId,
-    pub program: Program,
-    pub facts: SatelliteFacts,
-}
-
-/// Typed facts that belong to a satellite, never to the C/C++ core.
-#[derive(Debug)]
-pub enum SatelliteFacts {
-    Ecma(EcmaFacts),
-}
-
-impl SatelliteFacts {
-    pub const fn language(&self) -> LanguageId {
-        match self {
-            SatelliteFacts::Ecma(_) => LanguageId::Ecma,
+impl EcmaBridgeFacts {
+    pub fn collect(output: &EcmaOutput) -> Self {
+        let EcmaOutput { program, facts } = output;
+        Self {
+            ani: ani::declarations(program, facts),
+            napi: napi::members(facts),
         }
     }
 }
 
-/// Programs built by one pipeline run.
-///
-/// The C/C++ program is primary. Satellites are optional and carry their own
-/// facts; there is no merged multi-language `Program`.
+/// Each enabled frontend owns its index, even for index-only plans.
 #[derive(Debug, Default)]
 pub struct ProgramBundle {
-    pub cxx: Option<Program>,
-    pub satellites: Vec<SatelliteOutput>,
+    pub cxx: Option<PrimaryIndex>,
+    pub ecma: Option<EcmaOutput>,
 }
 
-impl ProgramBundle {
-    pub fn primary(&self) -> Option<&Program> {
-        self.cxx.as_ref()
-    }
-
-    pub fn satellite(&self, language: LanguageId) -> Option<&SatelliteOutput> {
-        self.satellites
-            .iter()
-            .find(|satellite| satellite.language == language)
-    }
-
-    pub fn satellite_mut(&mut self, language: LanguageId) -> Option<&mut SatelliteOutput> {
-        self.satellites
-            .iter_mut()
-            .find(|satellite| satellite.language == language)
-    }
-
-    pub fn program(&self, language: LanguageId) -> Option<&Program> {
-        match language {
-            LanguageId::Cxx => self.primary(),
-            LanguageId::Ecma => self
-                .satellite(LanguageId::Ecma)
-                .map(|satellite| &satellite.program),
-        }
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (LanguageId, &Program)> + '_ {
-        self.cxx
-            .iter()
-            .map(|program| (LanguageId::Cxx, program))
-            .chain(
-                self.satellites
-                    .iter()
-                    .map(|satellite| (satellite.language, &satellite.program)),
-            )
-    }
-
-    pub fn len(&self) -> usize {
-        usize::from(self.cxx.is_some()) + self.satellites.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// One completed analysis and the engine that produced it.
-#[derive(Debug)]
-pub struct AnalysisRecord {
-    pub kind: AnalysisKind,
-    pub pag: Pag,
-    pub result: AnalysisResult,
-}
-
-/// Everything produced by a pipeline run.
+/// A language result is present only when its solver was scheduled.
 #[derive(Debug, Default)]
 pub struct PipelineResult {
     pub programs: ProgramBundle,
-    pub analyses: Vec<AnalysisRecord>,
+    pub cxx: Option<CxxAnalysis>,
+    pub ecma: Option<AnalysisResult>,
     pub ani: AniLinks,
     pub napi: NapiLinks,
 }
@@ -392,7 +331,7 @@ impl fmt::Display for PipelineError {
                 write!(formatter, "duplicate {kind:?} analysis")
             }
             PipelineError::MissingBridgeInputs => {
-                formatter.write_str("ANI linking requires both C/C++ and ECMA analyses")
+                formatter.write_str("cross-language linking requires C/C++ and ECMA indexes and native facts for each requested bridge")
             }
             PipelineError::Unsupported(feature) => {
                 write!(
@@ -406,10 +345,11 @@ impl fmt::Display for PipelineError {
 
 impl std::error::Error for PipelineError {}
 
-/// A primary program and the configured source evidence retained for linking.
+/// A primary program and any compact native registration evidence.
+#[derive(Debug)]
 pub struct PrimaryIndex {
     pub program: Program,
-    source_views: Option<Arc<bridge_source::SourceViews>>,
+    pub bridge_facts: NativeBridgeFacts,
 }
 
 /// A configured pipeline. Construct it from a [`PipelineConfig`] and call
@@ -433,26 +373,23 @@ impl Pipeline {
         &mut self.config
     }
 
-    /// Build the primary program using the C++ models selected for analysis.
-    pub fn build_primary(&self, root: &Path) -> Result<Option<Program>, PipelineError> {
-        Ok(self.index_primary(root)?.map(|index| index.program))
-    }
-
-    /// Index the primary program and keep configured source evidence for any
-    /// selected bridge passes.
+    /// Index the primary program and extract any requested registration facts.
     pub fn index_primary(&self, root: &Path) -> Result<Option<PrimaryIndex>, PipelineError> {
         let Some(options) = &self.config.cxx else {
             return Ok(None);
         };
         let jobs = self.config.jobs.max(1);
-        let ani = self.has_bridge(BridgeKind::Ani);
-        let napi = self.has_bridge(BridgeKind::Napi);
+        let ani = self.config.collect_bridge_facts || self.has_bridge(BridgeKind::Ani);
+        let napi = self.config.collect_bridge_facts || self.has_bridge(BridgeKind::Napi);
         let source_views =
             (ani || napi).then(|| Arc::new(bridge_source::SourceViews::new(ani, napi)));
         let mut configured;
         let options = if let Some(views) = &source_views {
             configured = options.clone();
             configured.source_observer = Some(views.clone());
+            if napi {
+                configured.default_missing_header_macros = napi::HEADER_MACROS;
+            }
             &configured
         } else {
             options
@@ -470,72 +407,113 @@ impl Pipeline {
             language: LanguageId::Cxx,
             message,
         })?;
+        let mut bridge_facts = NativeBridgeFacts::default();
+        if let Some(views) = source_views {
+            if ani {
+                bridge_facts.ani = ani::extract(&program, &views);
+            }
+            if napi {
+                bridge_facts.napi = napi::extract(&program, &views);
+            }
+        }
         Ok(Some(PrimaryIndex {
             program,
-            source_views,
+            bridge_facts,
         }))
     }
 
-    /// Solve an already indexed primary program, for callers that inspect or
-    /// refine the index before running the solver.
-    pub fn analyze_primary(&self, program: &Program) -> Result<AnalysisRecord, PipelineError> {
-        self.analysis(AnalysisKind::Cxx)
-            .ok_or(PipelineError::MissingAnalysis(AnalysisKind::Cxx))
-            .map(|analysis| analysis.solve(program))
+    pub fn solve_cxx(&self, index: &PrimaryIndex) -> Result<CxxAnalysis, PipelineError> {
+        let Some(AnalysisSpec::Cxx(options)) = self.analysis(AnalysisKind::Cxx) else {
+            return Err(PipelineError::MissingAnalysis(AnalysisKind::Cxx));
+        };
+        let (pag, result) = analyze_with_options(&index.program, options.clone());
+        Ok(CxxAnalysis { pag, result })
     }
 
-    /// Run the ECMA branch, for callers that manage primary indexing separately.
-    pub fn run_ecma(&self, root: &Path) -> Result<(EcmaOutput, AnalysisRecord), PipelineError> {
-        self.validate()?;
-        let analysis = self
-            .analysis(AnalysisKind::Ecma)
-            .ok_or(PipelineError::MissingAnalysis(AnalysisKind::Ecma))?;
-        let satellite = self
+    fn index_ecma(&self, root: &Path) -> Result<Option<EcmaOutput>, PipelineError> {
+        let Some(options) = self
             .config
             .satellites
             .iter()
-            .find(|item| item.language() == LanguageId::Ecma);
-        let Some(SatelliteConfig::Ecma(options)) = satellite else {
-            return Err(PipelineError::MissingProgram(AnalysisKind::Ecma));
+            .map(|SatelliteConfig::Ecma(options)| options)
+            .next()
+        else {
+            return Ok(None);
         };
-        let output = index_ecma(root, options)?;
-        let record = analysis.solve(&output.program);
-        Ok((output, record))
+        let mut options = options.clone();
+        if options.jobs == 0 {
+            options.jobs = self.config.jobs;
+        }
+        trace_ecma::build_program(root, &options)
+            .map(Some)
+            .map_err(|message| PipelineError::Build {
+                language: LanguageId::Ecma,
+                message,
+            })
+    }
+
+    fn analyze_ecma_index(&self, output: &EcmaOutput) -> Result<AnalysisResult, PipelineError> {
+        let Some(AnalysisSpec::Ecma(options)) = self.analysis(AnalysisKind::Ecma) else {
+            return Err(PipelineError::MissingAnalysis(AnalysisKind::Ecma));
+        };
+        // The current ECMA adapter needs only the solved graph. Release its PAG here.
+        let (_, result) = analyze_with_options(
+            &output.program,
+            AnalyzeOptions {
+                retain_points_to: false,
+                models: Default::default(),
+                solve_budget_pops: options.solve_budget_pops,
+                solve_budget_secs: options.solve_budget_secs,
+                enable_ipc: false,
+            },
+        );
+        Ok(result)
+    }
+
+    pub fn solve_ecma(&self, root: &Path) -> Result<EcmaAnalysis, PipelineError> {
+        self.validate()?;
+        let output = self
+            .index_ecma(root)?
+            .ok_or(PipelineError::MissingProgram(AnalysisKind::Ecma))?;
+        let result = self.analyze_ecma_index(&output)?;
+        Ok(EcmaAnalysis { output, result })
+    }
+
+    fn index(&self, root: &Path) -> Result<ProgramBundle, PipelineError> {
+        Ok(ProgramBundle {
+            cxx: self.index_primary(root)?,
+            ecma: self.index_ecma(root)?,
+        })
     }
 
     /// Build configured frontends, then run analyses in plan order.
     pub fn run(&self, root: &Path) -> Result<PipelineResult, PipelineError> {
         self.validate()?;
-        let primary = self.index_primary(root)?;
-        let satellites = self.build_satellites(root)?;
-        let ecma = satellites
-            .iter()
-            .find(|output| output.language == LanguageId::Ecma);
-        let mut analyses = Vec::with_capacity(self.config.analyses.len());
-        for spec in &self.config.analyses {
-            let kind = spec.kind();
-            let program = match kind {
-                AnalysisKind::Cxx => primary.as_ref().map(|index| &index.program),
-                AnalysisKind::Ecma => ecma.map(|output| &output.program),
-            }
-            .ok_or(PipelineError::MissingProgram(kind))?;
-            analyses.push(spec.solve(program));
+        let programs = self.index(root)?;
+        if !self.config.bridges.is_empty() && (programs.cxx.is_none() || programs.ecma.is_none()) {
+            return Err(PipelineError::MissingBridgeInputs);
         }
-        let BridgeLinks { ani, napi } = if self.config.bridges.is_empty() {
-            BridgeLinks::default()
-        } else {
-            let cxx = primary.as_ref().ok_or(PipelineError::MissingBridgeInputs)?;
-            let ecma = ecma.ok_or(PipelineError::MissingBridgeInputs)?;
-            let SatelliteFacts::Ecma(facts) = &ecma.facts;
-            self.link_bridges(cxx, &ecma.program, facts)?
-        };
-        let programs = ProgramBundle {
-            cxx: primary.map(|index| index.program),
-            satellites,
+        let mut cxx = None;
+        let mut ecma = None;
+        for spec in &self.config.analyses {
+            let missing = PipelineError::MissingProgram(spec.kind());
+            match spec {
+                AnalysisSpec::Cxx(_) => {
+                    cxx = Some(self.solve_cxx(programs.cxx.as_ref().ok_or(missing)?)?)
+                }
+                AnalysisSpec::Ecma(_) => {
+                    ecma = Some(self.analyze_ecma_index(programs.ecma.as_ref().ok_or(missing)?)?)
+                }
+            }
+        }
+        let BridgeLinks { ani, napi } = match (&programs.cxx, &programs.ecma) {
+            (Some(native), Some(managed)) => self.link_bridges(native, managed)?,
+            _ => BridgeLinks::default(),
         };
         Ok(PipelineResult {
             programs,
-            analyses,
+            cxx,
+            ecma,
             ani,
             napi,
         })
@@ -545,26 +523,19 @@ impl Pipeline {
     pub fn link_bridges(
         &self,
         cxx: &PrimaryIndex,
-        ecma: &Program,
-        facts: &EcmaFacts,
+        ecma: &EcmaOutput,
     ) -> Result<BridgeLinks, PipelineError> {
         self.validate()?;
         if self.config.bridges.is_empty() {
             return Ok(BridgeLinks::default());
         }
-        let views = cxx
-            .source_views
-            .as_ref()
-            .ok_or(PipelineError::MissingBridgeInputs)?;
-        let mut links = BridgeLinks::default();
-        for bridge in &self.config.bridges {
-            match bridge.kind {
-                BridgeKind::Ani => links.ani = ani::link_ani(&cxx.program, ecma, facts, views),
-                BridgeKind::Napi => links.napi = napi::link_napi(&cxx.program, facts, views),
-                BridgeKind::RuntimeCallback => unreachable!("validated bridge pass"),
-            }
+        if (self.has_bridge(BridgeKind::Ani) && cxx.bridge_facts.ani.binders.is_none())
+            || (self.has_bridge(BridgeKind::Napi) && cxx.bridge_facts.napi.binders.is_none())
+        {
+            return Err(PipelineError::MissingBridgeInputs);
         }
-        Ok(links)
+        let ecma = EcmaBridgeFacts::collect(ecma);
+        link_facts(&cxx.bridge_facts, &ecma, &self.config.bridges)
     }
 
     fn has_bridge(&self, kind: BridgeKind) -> bool {
@@ -640,31 +611,6 @@ impl Pipeline {
         }
         Ok(())
     }
-
-    fn build_satellites(&self, root: &Path) -> Result<Vec<SatelliteOutput>, PipelineError> {
-        let mut satellites = Vec::with_capacity(self.config.satellites.len());
-        for satellite in &self.config.satellites {
-            let output = match satellite {
-                SatelliteConfig::Ecma(options) => {
-                    let EcmaOutput { program, facts } = index_ecma(root, options)?;
-                    SatelliteOutput {
-                        language: LanguageId::Ecma,
-                        program,
-                        facts: SatelliteFacts::Ecma(facts),
-                    }
-                }
-            };
-            satellites.push(output);
-        }
-        Ok(satellites)
-    }
-}
-
-fn index_ecma(root: &Path, options: &EcmaOptions) -> Result<EcmaOutput, PipelineError> {
-    trace_ecma::build_program(root, options).map_err(|message| PipelineError::Build {
-        language: LanguageId::Ecma,
-        message,
-    })
 }
 
 /// Build the configured frontend programs for callers that manage analysis.
@@ -676,10 +622,7 @@ pub fn build_programs(
     config.bridges.clear();
     let pipeline = Pipeline::new(config);
     pipeline.validate_frontends()?;
-    Ok(ProgramBundle {
-        cxx: pipeline.build_primary(root)?,
-        satellites: pipeline.build_satellites(root)?,
-    })
+    pipeline.index(root)
 }
 
 /// Index and solve an ECMA-only project.
@@ -697,8 +640,8 @@ pub fn analyze_ecma(
                 solve_budget_secs,
             })),
     );
-    let (output, analysis) = pipeline.run_ecma(root)?;
-    Ok((output, analysis.result))
+    let EcmaAnalysis { output, result } = pipeline.solve_ecma(root)?;
+    Ok((output, result))
 }
 
 fn default_jobs() -> usize {
@@ -731,13 +674,10 @@ mod tests {
             .run(dir.path())
             .unwrap();
         assert!(result.programs.cxx.is_none());
-        let ecma = result
-            .programs
-            .satellite(LanguageId::Ecma)
-            .expect("ECMA satellite");
-        assert!(matches!(ecma.facts, SatelliteFacts::Ecma(_)));
-        assert_eq!(result.analyses.len(), 1);
-        assert_eq!(result.analyses[0].kind, AnalysisKind::Ecma);
+        let ecma = result.programs.ecma.as_ref().expect("ECMA satellite");
+        assert!(!ecma.facts.modules.is_empty());
+        assert!(result.cxx.is_none());
+        assert!(result.ecma.is_some());
     }
 
     #[test]
@@ -756,20 +696,22 @@ mod tests {
         let result = Pipeline::new(PipelineConfig::all())
             .run(dir.path())
             .unwrap();
-        let cpp = result.programs.primary().expect("C/C++ program");
-        assert!(cpp.symbols.functions.iter().any(|f| f.name == "helper"));
-        let ecma = result
+        let cpp = result
             .programs
-            .satellite(LanguageId::Ecma)
-            .expect("ECMA satellite");
-        assert!(matches!(ecma.facts, SatelliteFacts::Ecma(_)));
+            .cxx
+            .as_ref()
+            .map(|index| &index.program)
+            .expect("C/C++ program");
+        assert!(cpp.symbols.functions.iter().any(|f| f.name == "helper"));
+        let ecma = result.programs.ecma.as_ref().expect("ECMA satellite");
+        assert!(!ecma.facts.modules.is_empty());
         assert!(ecma
             .program
             .symbols
             .functions
             .iter()
             .any(|f| f.name.ends_with("#ecmaMain")));
-        assert_eq!(result.analyses.len(), 2);
+        assert!(result.cxx.is_some() && result.ecma.is_some());
     }
 
     #[test]
@@ -795,8 +737,1764 @@ mod tests {
         .run(dir.path())
         .unwrap();
         if std::env::var("TRACE_SOLVE_BUDGET_POPS").is_err() {
-            assert_eq!(result.analyses[0].result.solve.budget_pops, Some(5));
-            assert_eq!(result.analyses[1].result.solve.budget_pops, Some(20));
+            assert_eq!(result.cxx.unwrap().result.solve.budget_pops, Some(5));
+            assert_eq!(result.ecma.unwrap().solve.budget_pops, Some(20));
+        }
+    }
+
+    #[test]
+    fn ani_registration_uses_the_shared_library_copy_of_a_source_set() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            (
+                "demo.ets",
+                include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+            ),
+            (
+                "BUILD.gn",
+                r#"
+                ohos_source_set("impl") { sources = ["native.cpp"] }
+                ohos_shared_library("demo") { deps = [":impl"] }
+                "#,
+            ),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp");
+        let (definitions, registrar) = fixture.split_once("int RegisterDemo").unwrap();
+        let (lookup, table) = registrar.split_once("    NativeTable functions").unwrap();
+        let forwarded = format!(
+            "{definitions}static int bind(ani_env *env, ani_namespace *ns) {{\n    NativeTable functions{table}\nint RegisterDemo{lookup}    return bind(env, ns);\n}}\n"
+        );
+        let returned = format!(
+            r#"{definitions}
+static ani_namespace *lookup(ani_env *env) {{
+    ani_namespace *ns;
+    env->FindNamespace("demo", &ns);
+    return ns;
+}}
+int RegisterDemo(ani_env *env) {{
+    ani_namespace *ns = lookup(env);
+    NativeTable functions = {{
+        ani_native_function{{"nativeEcho", "i:i", reinterpret_cast<void *>(Echo)}},
+    }};
+    return env->Namespace_BindNativeFunctions(ns, functions.data(), functions.size());
+}}
+"#
+        );
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for source in [fixture, &returned, &forwarded] {
+            std::fs::write(dir.path().join("native.cpp"), source).unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            let native = run.programs.cxx.unwrap().program;
+            let lookup_targets: std::collections::BTreeSet<_> = native
+                .symbols
+                .call_sites
+                .iter()
+                .filter(|site| site.callee_name.as_str().ends_with("FindNamespace"))
+                .map(|site| native.symbols.function(site.caller).target.unwrap())
+                .collect();
+            assert_eq!(lookup_targets.len(), 2);
+            assert_eq!(run.ani.coverage.binders, Some(1), "{:?}", run.ani);
+            let [bridge] = run.ani.bridges.as_slice() else {
+                panic!("{:?}", run.ani)
+            };
+            let owner = native.symbols.function(bridge.cxx).target.unwrap();
+            assert!(native
+                .link_targets
+                .iter()
+                .any(|target| target.id == owner && target.name.ends_with(":demo")));
+        }
+    }
+
+    #[test]
+    fn ani_returned_handle_and_const_table_require_stable_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp");
+        let (definitions, _) = fixture.split_once("int RegisterDemo").unwrap();
+        let source = format!(
+            r#"{definitions}
+static const NativeTable functions = {{
+    ani_native_function{{"nativeEcho", "i:i", reinterpret_cast<void *>(Echo)}},
+}};
+static ani_namespace *lookup(ani_env *env) {{
+    ani_namespace *ns;
+    env->FindNamespace("demo", &ns);
+    return ns;
+}}
+int RegisterDemo(ani_env *env) {{
+    ani_namespace *ns = lookup(env);
+    return env->Namespace_BindNativeFunctions(ns, functions.data(), functions.size());
+}}
+"#
+        );
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for (cpp, count) in [
+            (source.clone(), 1),
+            (source.replace("return ns;", "ns=nullptr; return ns;"), 0),
+            (
+                source.replace("static const NativeTable", "static NativeTable"),
+                0,
+            ),
+            (
+                source.replace("return ns;", "if (!env) return nullptr; return ns;"),
+                0,
+            ),
+            (
+                source.replace("lookup(env);", "lookup(env); ns=nullptr;"),
+                0,
+            ),
+        ] {
+            std::fs::write(dir.path().join("native.cpp"), cpp).unwrap();
+            let result = pipeline.run(dir.path()).unwrap();
+            assert_eq!(result.ani.bridges.len(), count, "{:?}", result.ani);
+        }
+    }
+
+    #[test]
+    fn ani_global_table_resolves_implementation_in_its_own_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp");
+        let (definitions, binder) = fixture.split_once("int RegisterDemo").unwrap();
+        let (lookup, table) = binder.split_once("    NativeTable functions").unwrap();
+        let (table, tail) = table
+            .split_once("    return env->Namespace_BindNativeFunctions")
+            .unwrap();
+        let cpp = format!(
+            r#"{definitions}
+static const NativeTable functions{table}
+struct Registrar {{
+    static int Echo(ani_env *, int value) {{ return value; }}
+    int RegisterDemo(ani_env *env);
+}};
+int Registrar::RegisterDemo{lookup}
+    return env->Namespace_BindNativeFunctions{tail}
+"#
+        );
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for (source, expected) in [
+            (cpp.clone(), "Echo"),
+            (format!("namespace addon {{\n{cpp}\n}}"), "addon::Echo"),
+        ] {
+            std::fs::write(dir.path().join("native.cpp"), source).unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            let [bridge] = run.ani.bridges.as_slice() else {
+                panic!("{:?}", run.ani)
+            };
+            let native = run.programs.cxx.unwrap().program;
+            assert_eq!(native.symbols.function(bridge.cxx).name, expected);
+        }
+        let shadowed = cpp.replace(
+            "struct Registrar {",
+            r#"struct Registrar {
+    NativeTable functions = { ani_native_function{"nativeEcho", "i:i", nullptr} };"#,
+        );
+        std::fs::write(dir.path().join("native.cpp"), shadowed).unwrap();
+        assert!(pipeline.run(dir.path()).unwrap().ani.bridges.is_empty());
+    }
+
+    #[test]
+    fn inferred_library_survives_offline_projection_without_scoping_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture =
+            include_str!("../../../tests/fixtures/runtime_bridge_facts/native/runtime.cpp");
+        let cpp = fixture
+            .split_once("extern \"C\" napi_value napi_register_module_v1")
+            .unwrap()
+            .0;
+        std::fs::write(
+            dir.path().join("runtime.cpp"),
+            format!("{cpp}\n#include <node_api.h>\nNAPI_MODULE(IGNORED,Init)\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("unrelated.cpp"), "void other() {}").unwrap();
+        std::fs::write(
+            dir.path().join("load.js"),
+            "let vm=requireNapiPreview('demo.so',false); vm.createRuntime();",
+        )
+        .unwrap();
+        let gn = r#"ohos_source_set("impl"){sources=["runtime.cpp"]} ohos_shared_library("demo"){deps=[":impl"]}"#;
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Napi)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for (extra, expected) in [("", 1), ("shared_library(\"other\"){deps=[\":impl\"]}", 0)] {
+            std::fs::write(dir.path().join("BUILD.gn"), format!("{gn}\n{extra}")).unwrap();
+            let result = pipeline.run(dir.path()).unwrap();
+            let native = result.programs.cxx.unwrap();
+            let managed = EcmaBridgeFacts::collect(&result.programs.ecma.unwrap());
+            let saved = serde_json::to_string(&native.bridge_facts).unwrap();
+            let linked = link_facts(
+                &serde_json::from_str(&saved).unwrap(),
+                &managed,
+                &pipeline.config().bridges,
+            )
+            .unwrap();
+            assert_eq!(linked.napi.bridges.len(), expected, "{:?}", linked.napi);
+            assert_eq!(linked.napi.coverage.sites, result.napi.coverage.sites);
+            if expected > 0 {
+                assert!(linked
+                    .napi
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("inferred NAPI module demo")));
+                assert!(native
+                    .program
+                    .symbols
+                    .function(linked.napi.bridges[0].cxx)
+                    .target
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn ani_forwarded_owner_requires_agreement_and_accepts_result_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp");
+        let (prefix, body) = fixture.split_once("    NativeTable functions").unwrap();
+        let (definitions, lookup) = prefix.split_once("int RegisterDemo").unwrap();
+        let body = body
+            .replace("return env->", "return check(env->")
+            .replace("functions.size());", "functions.size()));");
+        let cpp=format!("{definitions}int check(int);\nstatic int bind(ani_env *env, ani_namespace *ns) {{\n    NativeTable functions{body}\nint RegisterDemo{lookup}return bind(env,ns);\n}}");
+        for (extra, expected) in [
+            ("", 1),
+            (
+                r#"int other(ani_env *env) { ani_namespace *ns; env->FindNamespace("other", &ns); return bind(env, ns); }"#,
+                0,
+            ),
+            (
+                "int other(ani_env *env, ani_namespace *ns) { return bind(env,ns); }",
+                0,
+            ),
+        ] {
+            std::fs::write(dir.path().join("demo.cpp"), format!("{cpp}\n{extra}")).unwrap();
+            let run = Pipeline::new(PipelineConfig {
+                bridges: BridgeKind::IMPLEMENTED.map(BridgeSpec::new).to_vec(),
+                ..PipelineConfig::all().with_jobs(1)
+            })
+            .run(dir.path())
+            .unwrap();
+            assert_eq!(run.ani.coverage.binders, Some(1));
+            assert_eq!(run.ani.coverage.tables, Some(expected), "{:?}", run.ani);
+            assert_eq!(run.ani.bridges.len(), expected);
+        }
+        let qualified = cpp
+            .replace("static int bind", "namespace detail { static int bind")
+            .replace("\nint RegisterDemo", "\n}\nint RegisterDemo")
+            .replace("return bind(", "return detail::bind(");
+        let member = cpp
+            .replace(
+                "static int bind",
+                "struct Helper { int bind(ani_env *, ani_namespace *); };\nint Helper::bind",
+            )
+            .replace("return bind(", "Helper helper; return helper.bind(");
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for cpp in [qualified, member] {
+            std::fs::write(dir.path().join("demo.cpp"), &cpp).unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert_eq!(run.ani.bridges.len(), 1, "{cpp}\n{:?}", run.ani);
+        }
+        std::fs::write(
+            dir.path().join("demo.cpp"),
+            cpp.replace("static int bind", "int bind"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("other.cpp"), format!(r#"{definitions}
+int bind(ani_env *, ani_namespace *);
+int other(ani_env *env) {{ ani_namespace *ns; env->FindNamespace("other", &ns); return bind(env, ns); }}
+"#)).unwrap();
+        let run = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        })
+        .run(dir.path())
+        .unwrap();
+        assert_eq!(run.ani.coverage.binders, Some(1));
+        assert!(run.ani.bridges.is_empty(), "{:?}", run.ani);
+        let program = &run.programs.cxx.as_ref().unwrap().program;
+        let mut calls = program
+            .symbols
+            .call_sites
+            .iter()
+            .filter(|site| site.callee_name.as_str() == "bind");
+        let resolve = |site| {
+            program
+                .symbols
+                .callees_of_with_types(site, Some(&program.types))
+        };
+        let first = resolve(calls.next().unwrap());
+        assert_eq!(first.len(), 1);
+        assert!(program.symbols.function(first[0]).is_defined);
+        assert_eq!(resolve(calls.next().unwrap()), first);
+    }
+
+    #[test]
+    fn napi_tracks_loads_through_arguments_returns_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.cpp"),
+            include_str!("../../../tests/fixtures/napi_bridge/native.cpp"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("demo.js"),
+            r#"
+            function load(){ return requireNapiPreview('libtrace_demo.so', false); }
+            function use(mod){ const alias=mod; alias.echo(); }
+            let m=load(); use(m);
+            require('./trace_demo.node').ping();
+            function shadow(requireNapiPreview){ requireNapiPreview('trace_demo', false).fake(); }
+            function mixed(x){ x.conflict(); }
+            mixed(m); mixed(requireNapi('other'));
+            let replaced = requireNapi('trace_demo'); replaced = {}; replaced.bad();
+        "#,
+        )
+        .unwrap();
+        let run = Pipeline::new(PipelineConfig {
+            bridges: BridgeKind::IMPLEMENTED.map(BridgeSpec::new).to_vec(),
+            ..PipelineConfig::all().with_jobs(1)
+        })
+        .run(dir.path())
+        .unwrap();
+        assert_eq!(run.napi.coverage.endpoints, 2, "{:?}", run.napi);
+        assert_eq!(run.napi.coverage.matched, 2);
+        assert_eq!(run.napi.bridges.len(), 2);
+    }
+
+    #[test]
+    fn missing_node_header_recovers_unbound_property_api_in_modeled_initializer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = include_str!("../../../tests/fixtures/runtime_bridge_facts/native/runtime.cpp")
+            .replace(
+                r#"extern "C" int napi_define_properties(napi_env, napi_value, unsigned, const napi_property_descriptor *);"#,
+                "",
+            );
+        let (body, entry) = source
+            .split_once(r#"extern "C" napi_value napi_register_module_v1"#)
+            .unwrap();
+        let node_entry = format!(
+            "{body}\n#include <node_api.h>\nnamespace addon {{ NAPI_MODULE(IGNORED, ::Init) }}\n"
+        );
+        let cpp_entry = format!("{body}napi_value napi_register_module_v1{entry}");
+        let native = root.join("module.cpp");
+        // The prototype is visible to whole-program recovery, not to the
+        // translation unit containing the modeled Node entry point.
+        std::fs::write(root.join("api.cpp"), r#"
+            struct napi_property_descriptor;
+            extern "C" int napi_define_properties(void *, void *, unsigned, const napi_property_descriptor *);
+        "#).unwrap();
+        std::fs::write(
+            root.join("BUILD.gn"),
+            r#"
+            ohos_shared_library("ets_interop_js_napi") { sources = ["module.cpp", "api.cpp"] }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("load.ts"),
+            "const v = requireNapi('ets_interop_js_napi'); v.createRuntime();",
+        )
+        .unwrap();
+        let local_pointer = node_entry.replace(
+            "    napi_define_properties(env, exports, desc.size(), desc.data());",
+            "    int (*napi_define_properties)(napi_env, napi_value, unsigned, const napi_property_descriptor *) = nullptr;\n    napi_define_properties(env, exports, desc.size(), desc.data());",
+        );
+        let mut options = PreprocessOptions::new();
+        options.missing_header_macros = &[
+            trace_preproc::MissingHeaderMacro {
+                header: "custom_api.h",
+                language: trace_preproc::Language::Cpp,
+                name: "CUSTOM_API",
+                params: &["name"],
+                replacement: "int name() { return 1; }",
+                model: "custom-api",
+            },
+            trace_preproc::MissingHeaderMacro {
+                header: "custom_api.h",
+                language: trace_preproc::Language::Cpp,
+                name: "CUSTOM_ZERO",
+                params: &[],
+                replacement: "int zero_entry() { return 0; }",
+                model: "custom-api",
+            },
+        ];
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Napi)],
+            ..PipelineConfig::all().with_jobs(1).with_cxx_options(options)
+        });
+        let qualified = node_entry.replace(
+            "    napi_define_properties(",
+            "    ::napi_define_properties(",
+        );
+        for (fixture, count) in [
+            (node_entry, 1),
+            (qualified, 1),
+            (cpp_entry, 0),
+            (local_pointer, 0),
+        ] {
+            std::fs::write(
+                &native,
+                format!("{fixture}\n#include <custom_api.h>\nCUSTOM_API(custom_entry)\nCUSTOM_ZERO(\n)\n"),
+            )
+            .unwrap();
+            let run = pipeline.run(root).unwrap();
+            assert_eq!(run.napi.coverage.tables, Some(count), "{:?}", run.napi);
+            assert_eq!(run.napi.bridges.len(), count, "{:?}", run.napi);
+            let cxx = &run.programs.cxx.as_ref().unwrap().program;
+            assert!(cxx
+                .symbols
+                .functions
+                .iter()
+                .any(|f| f.name == "custom_entry" && f.is_defined));
+            assert!(cxx
+                .symbols
+                .functions
+                .iter()
+                .any(|f| f.name == "zero_entry" && f.is_defined));
+            if count == 1 {
+                let sites: Vec<_> = cxx
+                    .symbols
+                    .call_sites
+                    .iter()
+                    .filter(|site| {
+                        site.callee_name.as_str().trim_start_matches("::")
+                            == "napi_define_properties"
+                    })
+                    .collect();
+                assert!(
+                    sites.iter().any(|site| {
+                        if site.callee_name.as_str().starts_with("::") {
+                            site.callee_fn_id.is_some_and(|id| {
+                                let target = cxx.symbols.function(id);
+                                !target.is_defined && target.name == "::napi_define_properties"
+                            })
+                        } else {
+                            !site.is_direct
+                                && site.callee_var.is_none()
+                                && site.callee_fn_id.is_none()
+                        }
+                    }),
+                    "{sites:?}"
+                );
+                let ecma = EcmaBridgeFacts::collect(run.programs.ecma.as_ref().unwrap());
+                let native = &run.programs.cxx.as_ref().unwrap().bridge_facts;
+                let offline = link_facts(native, &ecma, &pipeline.config.bridges).unwrap();
+                assert_eq!(offline.napi.coverage.sites, run.napi.coverage.sites);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_node_header_model_uses_invocation_line_and_rejects_blank_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fixture =
+            include_str!("../../../tests/fixtures/runtime_bridge_facts/native/runtime.cpp");
+        let (body, _) = fixture
+            .split_once("extern \"C\" napi_value napi_register_module_v1")
+            .unwrap();
+        std::fs::write(root.join("load.js"), "requireNapi('demo').createRuntime();").unwrap();
+        std::fs::write(
+            root.join("BUILD.gn"),
+            r#"shared_library("demo") { sources = ["module.cpp"] }"#,
+        )
+        .unwrap();
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Napi)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        let prefix = format!("{body}\n#include <node_api.h>\n#include \"wrapper.h\"\n");
+        for (wrapper, invocation, expected) in [
+            ("NAPI_MODULE(dummy,x)", "REGISTER(Init)", 1),
+            ("NAPI_MODULE(,x)", "REGISTER(Init)", 0),
+            ("NAPI_MODULE(dummy,x)", "NAPI_MODULE(\n, Init)", 0),
+        ] {
+            std::fs::write(
+                root.join("wrapper.h"),
+                format!("\n#define REGISTER(x) {wrapper}\n"),
+            )
+            .unwrap();
+            std::fs::write(root.join("module.cpp"), format!("{prefix}{invocation}\n")).unwrap();
+            let run = pipeline.run(root).unwrap();
+            assert_eq!(run.napi.bridges.len(), expected, "{:?}", run.napi);
+            assert_eq!(run.napi.coverage.binders, Some(expected));
+            let native = run.programs.cxx.unwrap();
+            let line = prefix.lines().count() as u32 + 1;
+            let modeled: Vec<_> = native
+                .program
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.starts_with("node-module-v1:"))
+                .collect();
+            let [diagnostic] = modeled.as_slice() else {
+                panic!("{modeled:?}")
+            };
+            assert!(
+                native.program.symbols.files[diagnostic.file.unwrap().0 as usize]
+                    .path
+                    .ends_with("module.cpp")
+            );
+            assert_eq!(diagnostic.line, line, "{invocation}");
+            assert!(native
+                .bridge_facts
+                .napi
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(&format!("module.cpp:{line}: {}", diagnostic.message))));
+        }
+    }
+
+    #[test]
+    fn napi_registration_uses_the_shared_library_copy_of_a_source_set() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            (
+                "native.cpp",
+                include_str!("../../../tests/fixtures/runtime_bridge_facts/native/runtime.cpp"),
+            ),
+            (
+                "load.ts",
+                "const v = requireNapi('ets_interop_js_napi'); v.createRuntime();",
+            ),
+            (
+                "BUILD.gn",
+                r#"
+                ohos_source_set("impl") { sources = ["native.cpp"] }
+                ohos_shared_library("ets_interop_js_napi") { deps = [":impl"] }
+            "#,
+            ),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let file = dir.path().join("native.cpp");
+        let source = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace(
+                "template<typename T> struct array",
+                "template<typename T, unsigned N = 1> struct array",
+            )
+            .replace(
+                "const std::array desc",
+                "constexpr std::array<napi_property_descriptor, 1> desc",
+            )
+            .replace("T slot;", "T slots[N];")
+            .replace(
+                "const T *data() const { return &slot; }",
+                "const T *data() const { return slots; }",
+            )
+            .replace(" desc = {", " desc = {{")
+            .replace(
+                "};\n    napi_define_properties",
+                "}};\n    napi_define_properties",
+            );
+        std::fs::write(file, source).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Napi)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        let run = pipeline.run(dir.path()).unwrap();
+        assert_eq!(run.napi.coverage.binders, Some(1));
+        let [bridge] = run.napi.bridges.as_slice() else {
+            panic!("{:?}", run.napi)
+        };
+        let native = run.programs.cxx.unwrap().program;
+        let owner = native.symbols.function(bridge.cxx).target.unwrap();
+        assert!(native
+            .link_targets
+            .iter()
+            .any(|target| target.id == owner && target.name.ends_with(":ets_interop_js_napi")));
+
+        let build = dir.path().join("BUILD.gn");
+        let shared = std::fs::read_to_string(&build).unwrap();
+        std::fs::write(
+            dir.path().join("other.js"),
+            "requireNapiPreview('other.so', false).createRuntime();",
+        )
+        .unwrap();
+        for (spec, binders) in [
+            (
+                format!(
+                    r#"{shared}
+                ohos_shared_library("other") {{ deps = [":impl"] }}"#
+                ),
+                3,
+            ),
+            (
+                r#"source_set("other.node") { sources = ["native.cpp"] }"#.into(),
+                1,
+            ),
+        ] {
+            std::fs::write(&build, spec).unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert_eq!(run.napi.coverage.binders, Some(binders), "{:?}", run.napi);
+            assert!(run.napi.bridges.is_empty(), "{:?}", run.napi);
+            assert!(run
+                .programs
+                .cxx
+                .unwrap()
+                .bridge_facts
+                .napi
+                .modules
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn napi_member_provenance_precedes_annotations_and_requires_agreement() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ts"),
+            r#"
+            import { replaceUnknown } from './replace';
+            class Demo { echo() {} }
+            class Factory { load() { return requireNapi('demo'); } }
+            class AnnotatedFactory { load() { return requireNapi('wrong'); } }
+            export function method() { const c = new Factory(); c.load().echo(); }
+            function replace(factory: Factory) { factory.load = () => ({ echo() {} }); }
+            export function replacedLoaderMethod() {
+                const factory = new Factory(); replace(factory); factory.load().echo();
+            }
+            export function replacedLoaderMethodAcrossModules() {
+                const factory = new Factory(); replaceUnknown(factory, 'load'); factory.load().echo();
+            }
+            export function nativeMethod() {
+                const native: AnnotatedFactory = requireNapi('demo'); native.load().echo();
+            }
+            export function typed() { const native: Demo = requireNapi('demo'); native.echo(); }
+            export function ordinary(native: Demo) { native.echo(); }
+            class Accessor { get echo() { return () => {}; } }
+            export function typedGetter() { const native: Accessor = requireNapi('demo'); native.echo(); }
+            export function ordinaryGetter(native: Accessor) { native.echo(); }
+            export function compound() { let mod = requireNapi('demo'); mod += ''; mod.echo(); }
+            export function update() { let mod = requireNapi('demo'); ++mod; mod.echo(); }
+            export function reusedVar() {
+                var native = requireNapi('demo');
+                for (var native of [{ echo() {} }]) native.echo();
+            }
+            export function replacedMember() {
+                const native = requireNapi('demo'); native.echo = () => {}; native.echo();
+            }
+            export function replacedViaAlias() {
+                const native = requireNapi('demo'); const alias = native;
+                alias['echo'] = () => {}; native.echo();
+            }
+            export function readThroughAlias() {
+                const native = requireNapi('demo'); const alias = native;
+                native.echo = () => {}; alias.echo();
+            }
+            function readThroughParameter(value) { value.echo(); }
+            export function passReplaced() {
+                const native = requireNapi('demo'); native.echo = () => {};
+                readThroughParameter(native);
+            }
+            export function unrelatedMember() {
+                const native = requireNapi('demo'); native.other = () => {}; native.echo();
+            }
+            export function arrayWrite() {
+                let mod = requireNapi('demo'); [mod] = [{ echo() {} }]; mod.echo();
+            }
+            export function objectWrite() {
+                let mod = requireNapi('demo'); ({ value: [mod = {}] } = { value: [{}] }); mod.echo();
+            }
+            export function objectShorthandWrite() {
+                let mod = requireNapi('demo'); ({ mod } = { mod: {} }); mod.echo();
+            }
+            export function patternRead() {
+                const native = requireNapi('demo'); let slot; ({ [native]: slot = native } = {});
+                native.echo();
+            }
+            export function fork() {
+                const mod = flag ? requireNapi('demo') : { echo() {} }; mod.echo();
+            }
+            function maybeReturn() {
+                if (flag) return requireNapi('demo');
+                return { echo() {} };
+            }
+            export function wrapper() { maybeReturn().echo(); }
+            function maybeUndefined() { if (flag) return requireNapi('demo'); }
+            export function implicit() { maybeUndefined().echo(); }
+            function alwaysReturns() {
+                if (flag) return requireNapi('demo');
+                else return requireNapi('demo');
+            }
+            export function verifiedWrapper() { alwaysReturns().echo(); }
+            export function global() {
+                globalThis.slot = globalThis.requireNapi('demo');
+                globalThis.slot.echo();
+            }
+            export function globalCompeting() {
+                globalThis.slot = globalThis.requireNapi('demo');
+                globalThis.slot.echo();
+                if (flag) globalThis.slot++;
+            }
+            function localGlobal(globalThis) { globalThis.requireNapi = () => ({}); }
+            export function bareShadow() {
+                { let requireNapi; requireNapi = () => ({}); }
+                requireNapi('demo').echo();
+            }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("replace.ts"),
+            "export function replaceUnknown(factory: any, key: string) { factory[key] = () => ({}); }",
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let callees = |name: &str| -> Vec<&str> {
+            ecma.program
+                .symbols
+                .call_sites
+                .iter()
+                .filter_map(|site| {
+                    let caller = ecma.facts.function(site.caller)?;
+                    if caller.name != name || !site.callee_name.as_str().ends_with(".echo") {
+                        return None;
+                    }
+                    Some(
+                        ecma.facts
+                            .function(site.callee_fn_id?)?
+                            .qualified_name
+                            .as_str(),
+                    )
+                })
+                .collect()
+        };
+        for name in [
+            "typed",
+            "typedGetter",
+            "method",
+            "unrelatedMember",
+            "bareShadow",
+            "patternRead",
+            "verifiedWrapper",
+            "global",
+        ] {
+            assert_eq!(callees(name), ["@ohos.demo#echo"], "{name}");
+        }
+        assert_eq!(callees("ordinary"), ["Demo.echo"]);
+        assert_eq!(callees("ordinaryGetter"), ["Accessor.echo"]);
+        for name in [
+            "compound",
+            "update",
+            "reusedVar",
+            "replacedMember",
+            "replacedViaAlias",
+            "readThroughAlias",
+            "readThroughParameter",
+            "arrayWrite",
+            "objectWrite",
+            "objectShorthandWrite",
+            "fork",
+            "wrapper",
+            "implicit",
+            "globalCompeting",
+        ] {
+            let targets = callees(name);
+            assert_eq!(targets.len(), 1, "{name}");
+            assert_ne!(targets[0], "@ohos.demo#echo", "{name}");
+        }
+        assert_eq!(callees("replacedLoaderMethod"), ["factory.load().echo"]);
+        assert_eq!(
+            callees("replacedLoaderMethodAcrossModules"),
+            ["factory.load().echo"]
+        );
+        assert_eq!(callees("nativeMethod"), ["native.load().echo"]);
+    }
+
+    #[test]
+    fn napi_node_writes_follow_cached_paths_and_preserve_hyphenated_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.js"),
+            r#"
+            const addon = require('./my-addon.node');
+            const alias = addon;
+            alias.echo = replacement;
+            require('./my-addon.node').echo();
+            require('./sub/../my-addon.node').echo();
+            require('./my-addon.node').other();
+            addon.intact = replacement;
+            require('./sub/my-addon.node').intact();
+            const dynamic = require('./dynamic.node');
+            dynamic[key] = replacement;
+            require('./dynamic.node').unknown();
+            requireNapiPreview('libmy-addon.so', false).preview();
+            "#,
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let mut exports: Vec<_> = ecma
+            .facts
+            .napi_members
+            .values()
+            .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+            .collect();
+        exports.sort_unstable();
+        assert_eq!(
+            exports,
+            [
+                ("my-addon", "intact"),
+                ("my-addon", "other"),
+                ("my-addon", "preview")
+            ]
+        );
+    }
+
+    #[test]
+    fn napi_unknown_member_writes_invalidate_every_export_through_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            r#"
+            function call(value) { value.echo(); value.other(); }
+            export function dynamic(key) {
+                const native = requireNapi('dynamic'); const alias = native;
+                native[key] = () => {}; call(alias);
+            }
+            export function computed() {
+                const native = requireNapi('computed'); const alias = native;
+                alias['ec' + 'ho'] = () => {}; native.echo(); native.other();
+            }
+            requireNapi('intact').echo();
+            "#,
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let exports: Vec<_> = ecma
+            .facts
+            .napi_members
+            .values()
+            .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+            .collect();
+        assert_eq!(exports, [("intact", "echo")]);
+    }
+
+    #[test]
+    fn napi_global_slot_use_requires_no_intervening_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            r#"
+            function overwrite() { globalThis.slot = {}; }
+            export function replaced() {
+                globalThis.slot = globalThis.requireNapi('replaced');
+                overwrite();
+                globalThis.slot.echo();
+            }
+            export function constructed() {
+                globalThis.slot = globalThis.requireNapi('constructed');
+                new Unknown();
+                globalThis.slot.echo();
+            }
+            export function aliasWrite() {
+                const alias = globalThis;
+                globalThis.aliased = requireNapi('aliased');
+                alias.aliased = { echo() {} };
+                globalThis.aliased.echo();
+            }
+            export function repeated() {
+                globalThis.slot = globalThis.requireNapi('repeated');
+                globalThis.slot.first();
+                globalThis.slot.echo();
+            }
+            export function looped(flag) {
+                globalThis.slot = globalThis.requireNapi('looped');
+                while (flag) { globalThis.slot.echo(); overwrite(); }
+            }
+            export function immediate() {
+                globalThis.slot = globalThis.requireNapi('immediate')
+                function later() { overwrite(); }
+                return globalThis.slot.echo(overwrite());
+            }
+            export function nested() {
+                globalThis.slot = requireNapi('nested');
+                function unused() { globalThis.slot = {}; }
+                globalThis.slot.echo();
+            }
+            export function arrow() {
+                globalThis.slot = requireNapi('arrow');
+                const unused = () => { globalThis.slot = {}; };
+                globalThis.slot.echo();
+            }
+            export function invokeNested() {
+                globalThis.slot = requireNapi('called');
+                function overwriteSlot() { globalThis.slot = {}; }
+                overwriteSlot();
+                globalThis.slot.echo();
+            }
+            export function computedName() {
+                globalThis.slot = requireNapi('computed');
+                const local = { [(globalThis.slot = {}, 'method')]() {} };
+                globalThis.slot.echo();
+            }
+            "#,
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let mut exports: Vec<_> = ecma
+            .facts
+            .napi_members
+            .values()
+            .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+            .collect();
+        exports.sort_unstable();
+        assert_eq!(
+            exports,
+            [
+                ("arrow", "echo"),
+                ("immediate", "echo"),
+                ("nested", "echo"),
+                ("repeated", "first")
+            ]
+        );
+    }
+
+    #[test]
+    fn napi_loader_writes_block_matching_loads_in_other_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a-load.ts"),
+            r#"
+            export function load() {
+                requireNapi('demo').direct();
+                globalThis.slot = globalThis.requireNapi('demo'); globalThis.slot.slotExport();
+                require('./demo.node').nodeExport();
+                requireNapiPreview('demo.so').preview();
+            }
+            "#,
+        )
+        .unwrap();
+        for (writer, expected) in [
+            (
+                "globalThis.requireNapi = substitute;",
+                &["nodeExport", "preview"][..],
+            ),
+            (
+                "function replace() { globalThis['requireNapi'] = substitute; } replace();",
+                &["nodeExport", "preview"],
+            ),
+            (
+                "function replace(x = (globalThis.requireNapi = substitute)) {} replace();",
+                &["nodeExport", "preview"],
+            ),
+            (
+                "const replace = (x = (globalThis.requireNapi = substitute)) => {}; replace();",
+                &["nodeExport", "preview"],
+            ),
+            (
+                "function replace({x = (globalThis.requireNapi = substitute)}) {} replace({});",
+                &["nodeExport", "preview"],
+            ),
+            (
+                "function replace() { requireNapi = substitute; } replace();",
+                &["nodeExport", "preview"],
+            ),
+            (
+                "require = substitute;",
+                &["direct", "preview", "slotExport"],
+            ),
+            (
+                "const globals = globalThis; const alias = globals; alias['requireNapi'] = substitute;",
+                &["nodeExport", "preview"],
+            ),
+            (
+                "let globals; globals = globalThis; globals.requireNapi = substitute;",
+                &["nodeExport", "preview"],
+            ),
+            (
+                "function replace(globalThis) { const alias = globalThis; alias.requireNapi = substitute; }",
+                &["direct", "nodeExport", "preview", "slotExport"],
+            ),
+            ("const globals = globalThis; globals[key] = substitute;", &[]),
+            ("globalThis[key] = substitute;", &[]),
+        ] {
+            std::fs::write(dir.path().join("z-write.ts"), writer).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            let mut exports: Vec<_> = ecma
+                .facts
+                .napi_members
+                .values()
+                .map(|member| member.export_name.as_str())
+                .collect();
+            exports.sort_unstable();
+            assert_eq!(exports, expected, "{writer}");
+        }
+    }
+
+    #[test]
+    fn napi_member_writes_follow_arguments_across_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source) in [
+            (
+                "main.ts",
+                r#"
+                import { relay } from './relay';
+                const native = requireNapi('demo');
+                const arg = native;
+                relay(arg);
+                native.echo();
+                native.other();
+                requireNapi('intact').echo();
+            "#,
+            ),
+            (
+                "relay.ts",
+                r#"
+                import { overwrite } from './write';
+                export function relay(o: any) { overwrite(o); }
+            "#,
+            ),
+            (
+                "write.ts",
+                "export function overwrite(o: any) { const alias = o; alias.echo = () => {}; }",
+            ),
+        ] {
+            std::fs::write(dir.path().join(name), source).unwrap();
+        }
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let mut exports: Vec<_> = ecma
+            .facts
+            .napi_members
+            .values()
+            .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+            .collect();
+        exports.sort_unstable();
+        assert_eq!(exports, [("demo", "other"), ("intact", "echo")]);
+        let site = ecma
+            .program
+            .symbols
+            .call_sites
+            .iter()
+            .find(|site| site.callee_name.as_str() == "native.echo")
+            .unwrap();
+        assert_eq!(
+            ecma.facts
+                .function(site.callee_fn_id.unwrap())
+                .unwrap()
+                .qualified_name,
+            "native.echo"
+        );
+    }
+
+    #[test]
+    fn napi_wrapper_proofs_respect_rest_bindings_loop_writes_and_replaced_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            r#"
+            function rest(...items: any[]) { items.map(value => value); }
+            const arrow = (...items: any[]) => items.forEach(value => value);
+            rest(requireNapi('rest'));
+            arrow(requireNapi('arrow'));
+
+            function arrayLoop() {
+                var value = requireNapi('array_loop');
+                for (var [value] of [[{}]]) {}
+                value.echo();
+            }
+            function objectLoop() {
+                var value = requireNapi('object_loop');
+                for (var { nested: [value] } of [{ nested: [{}] }]) {
+                    let value = requireNapi('shadowed');
+                    value.echo();
+                }
+                value.echo();
+            }
+            function destructured() {
+                var api = requireNapi('destructured');
+                var {api} = {api: {echo() {}}};
+                api.echo();
+            }
+            const {requireNapiPreview} = {requireNapiPreview: () => ({echo() {}})};
+            requireNapiPreview('shadowed_preview.so').echo();
+
+            function consume(value) { value.echo(); }
+            function other(value) { value.other(); }
+            consume(requireNapi('reassigned'));
+            other(requireNapi('competing'));
+            let alias = other;
+            alias = consume;
+            alias({ echo() {}, other() {} });
+
+            function singleTarget(value) { value.echo(); }
+            singleTarget(requireNapi('single_target'));
+            let assigned;
+            assigned = singleTarget;
+            assigned({ echo() {} });
+
+            function stable(value) { value.echo(); }
+            const unchanged = stable;
+            unchanged(requireNapi('stable'));
+
+            class Replaced {
+                constructor() { this.load = () => ({ echo() {} }); }
+                load() { return requireNapi('replaced'); }
+            }
+            class ReplacedByCopy {
+                constructor() { const alias = this; alias['load'] = () => ({ echo() {} }); }
+                load() { return requireNapi('replaced_by_copy'); }
+            }
+            class Intact {
+                constructor() { this.other = () => {}; }
+                load() { return requireNapi('intact'); }
+            }
+            const replaced = new Replaced();
+            replaced.load().echo();
+            new ReplacedByCopy().load().echo();
+            new Intact().load().echo();
+            "#,
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let mut exports: Vec<_> = ecma
+            .facts
+            .napi_members
+            .values()
+            .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+            .collect();
+        exports.sort_unstable();
+        assert_eq!(
+            exports,
+            [("intact", "echo"), ("shadowed", "echo"), ("stable", "echo")]
+        );
+    }
+
+    #[test]
+    fn napi_return_aliases_invalidate_writes_before_proving_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, source) in [
+            (
+                "main.ts",
+                r#"
+                function identity(x) { return x; }
+                class Factory { load() { return requireNapi('replaced'); } }
+                const f = new Factory();
+                const alias = identity(f);
+                alias.load = () => ({ echo() {} });
+                f.load().echo();
+
+                class Replaced {
+                    constructor() { this.load = () => ({ echo() {} }); }
+                    load() { return requireNapi('this_replaced'); }
+                    run() { this.load().echo(); }
+                }
+                class Intact {
+                    load() { return requireNapi('intact'); }
+                    run() { this.load().echo(); }
+                }
+                new Replaced().run();
+                new Intact().run();
+
+                async function promise() { return requireNapi('promise'); }
+                function* generator() { return requireNapi('iterator'); }
+                promise().then(console.log);
+                generator().next();
+
+                const api = requireNapi('returned_receiver');
+                function get() { return api; }
+                get().echo = () => 1;
+                api.echo();
+            "#,
+            ),
+            (
+                "nested.ts",
+                r#"
+                const api = requireNapi('unknown_receiver');
+                const box = { m: api };
+                box.m.echo = () => {};
+                api.echo();
+                api.ping();
+            "#,
+            ),
+        ] {
+            std::fs::write(dir.path().join(file), source).unwrap();
+        }
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let mut exports: Vec<_> = ecma
+            .facts
+            .napi_members
+            .values()
+            .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+            .collect();
+        exports.sort_unstable();
+        assert_eq!(exports, [("intact", "echo"), ("unknown_receiver", "ping")]);
+    }
+
+    #[test]
+    fn napi_getters_and_methods_require_an_indexed_receiver_origin() {
+        for (source, expected) in [
+            ("class F { get load() { return requireNapi('demo'); } } new F().load.echo();", true),
+            ("class F { get load() { return requireNapi('demo'); } } const x: F = requireNapi('other'); x.load.echo();", false),
+            ("class F { get load() { return requireNapi('demo'); } } const x: F = { load: { echo() {} } }; x.load.echo();", false),
+            ("class F { load() { return requireNapi('demo'); } } new F().load().echo();", true),
+            ("class F { load() { return requireNapi('demo'); } } const x: F = new Fake(); x.load().echo();", false),
+            ("class F { load() { return requireNapi('demo'); } } const x: F = new Fake(); const load = x.load; load().echo();", false),
+            ("class F { load() { return requireNapi('demo'); } } let C: any = F; C = Fake; new C().load().echo();", false),
+            ("class F { load() { return requireNapi('demo'); } } F = Fake; new F().load().echo();", false),
+            ("class F { constructor() { return { load() {} }; } load() { return requireNapi('demo'); } } new F().load().echo();", false),
+            ("class B { constructor() { this.load = () => ({}); } } class F extends B { load() { return requireNapi('demo'); } } new F().load().echo();", false),
+            ("class F { constructor() { this.poison(); } poison() { this.load = () => ({}); } load() { return requireNapi('demo'); } run() { this.load().echo(); } } new F().run();", false),
+            ("class F { static load() { return requireNapi('demo'); } } const K = F; K.load().echo();", true),
+            ("namespace N { export function load() { return requireNapi('demo'); } } N.load().echo();", true),
+            ("class F { static load() { return requireNapi('demo'); } } let K = F; K = { load() {} }; K.load().echo();", false),
+            ("class F { static load() { return requireNapi('demo'); } } F.load = () => ({}); F.load().echo();", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("main.ts"), source).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            let found = ecma.facts.napi_members.values().any(|member| member.export_name == "echo");
+            assert_eq!(found, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn napi_this_origin_ignores_mutation_only_edges_and_escaped_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = r#"
+            class F {
+                load() { return requireNapi('demo'); }
+                run() { this.load().echo(); }
+            }
+            function maybe(flag: boolean): F {
+                if (flag) return new F();
+                return { load() { return { echo() {} }; } } as any;
+            }
+        "#;
+        for (extra, expected) in [
+            ("new F().run();", true),
+            ("const dummy: any = {}; dummy.x = 1; new F().run();", true),
+            ("const m: F = maybe(false); m.run();", false),
+            ("const dummy: any = {}; dummy.x = 1; const m: F = maybe(false); m.run();", false),
+            ("const f = new F(); f.run(); const run = f.run; run();", false),
+            ("const f = new F(); f.run(); invoke(f.run); function invoke(fn) { fn.call({ load() { return {echo() {}}; } }); }", false),
+            ("new F().run(); function getRun() { return new F().run; } getRun().call(fake);", false),
+            ("const f = new F(); f.run(); function call(fn = f.run) { fn.call(fake); } call();", false),
+        ] {
+            std::fs::write(dir.path().join("main.ts"), format!("{source}\n{extra}")).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert_eq!(!ecma.facts.napi_members.is_empty(), expected, "{extra}");
+        }
+    }
+
+    #[test]
+    fn napi_reads_of_static_storage_require_the_original_object() {
+        let dir = tempfile::tempdir().unwrap();
+        for (source, expected) in [
+            ("class C { static m = requireNapi('demo'); } const K = C; K.m.echo();", true),
+            ("const C = class { static m = requireNapi('demo'); }; C.m.echo();", true),
+            ("class C { static m = requireNapi('demo'); } const K = C; const x = K['m']; x.echo();", true),
+            ("class C { static m = requireNapi('demo'); } let K = C; K = { m: { echo() {} } }; K.m.echo();", false),
+            ("class C { static m = requireNapi('demo'); } let K = C; K = { m: { echo() {} } }; K['m'].echo();", false),
+            ("class C { static m = requireNapi('demo'); } let K = C; K = { m: { echo() {} } }; const x = K.m; x.echo();", false),
+            ("class C { static m = requireNapi('demo'); } C = { m: { echo() {} } }; C.m.echo();", false),
+            ("namespace N { export const m = requireNapi('demo'); } const K = N; K.m.echo();", true),
+            ("namespace N { export const m = requireNapi('demo'); } let K = N; K = { m: { echo() {} } }; K.m.echo();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } C.run();", true),
+            ("class C { static m = requireNapi('demo'); static { this.m.echo(); } }", true),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } class Sub extends C { static m = { echo() {} }; } Sub.run();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } class Sub extends C { static m = { echo() {} }; } C.run(); Sub.run();", false),
+            ("namespace N { export class C { static m = requireNapi('demo'); } } N.C.m.echo();", true),
+            ("namespace N { export class C { static m = requireNapi('demo'); } } N = { C: { m: { echo() {} } } }; N.C.m.echo();", false),
+            ("namespace N { export class C { static m = requireNapi('demo'); } } const K = N; K.C = {}; N.C.m.echo();", false),
+            ("namespace N { export class C { static m = requireNapi('demo'); } } N['C'] = {}; N.C.m.echo();", false),
+            ("namespace N { export class C { static load() { return requireNapi('demo'); } } } const K = N; K[key] = {}; N.C.load().echo();", false),
+            ("namespace N { export class C { static load() { return requireNapi('demo'); } } } const box = { n: N }; box.n.C = {}; N.C.load().echo();", false),
+            ("namespace N { export class C { static m = requireNapi('demo'); } } const args = [N]; function replace(x) { x.C = {}; } replace(...args); N.C.m.echo();", false),
+            ("namespace A { export namespace B { export class C { static m = requireNapi('demo'); } } } const K = A; K.B = {}; A.B.C.m.echo();", false),
+            ("namespace N { export class C { static m = requireNapi('demo'); } } const K = N; K.other = {}; N.C.m.echo();", true),
+            ("class C { static m = requireNapi('demo'); static { const s = this; s.m = {}; } } C.m.echo();", false),
+            ("class C { static load() { return requireNapi('demo'); } static { const s = this; s.load = () => ({}); } } C.load().echo();", false),
+            ("function poison(c) { c.m = {}; } class C { static m = requireNapi('demo'); static other = poison(this); } C.m.echo();", false),
+            ("class C { static m = requireNapi('demo'); static self = this; } C.self.m = {}; C.m.echo();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } class Sub extends (flag ? C : Object) {} C.run();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } class Other {} let B = Other; B = C; class Sub extends B {} C.run();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } function id(x) { return x; } class Sub extends id(C) {} C.run();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } class Sub extends mixin(C) {} C.run();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } const holders = { C }; class Sub extends holders.C {} C.run();", false),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } class Sub extends Error {} C.run();", true),
+            ("class C { static m = requireNapi('demo'); static run() { this.m.echo(); } } C.run(); invoke(C.run);", false),
+        ] {
+            std::fs::write(dir.path().join("main.ts"), source).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert_eq!(!ecma.facts.napi_members.is_empty(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn napi_writes_follow_awaited_aliases_and_unmodeled_global_receivers() {
+        let dir = tempfile::tempdir().unwrap();
+        for source in [
+            "const api = requireNapi('demo'); async function get() { return api; } async function patch() { (await get()).echo = () => {}; api.echo(); }",
+            "class F { load() { return requireNapi('demo'); } } const f = new F(); async function id(x) { return x; } async function patch() { (await id(f)).load = () => ({}); f.load().echo(); }",
+            "const box = { g: globalThis }; box.g.requireNapi = fake; requireNapi('demo').echo();",
+            "function run() { const box = { g: globalThis }; globalThis.slot = requireNapi('demo'); box.g.slot = { echo() {} }; globalThis.slot.echo(); }",
+            "const box = { g: globalThis }; box.g[key] = fake; requireNapi('demo').echo();",
+        ] {
+            std::fs::write(dir.path().join("main.ts"), source).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert!(ecma.facts.napi_members.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn napi_value_reads_and_possible_arguments_preserve_mutation_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("slot alias write", "function f() { globalThis.m = requireNapi('demo'); const a = globalThis.m; a.ping = 0; globalThis.m.ping(); }", false),
+            ("slot alias read", "function f() { globalThis.m = requireNapi('demo'); const a = globalThis.m; a.ping(); }", true),
+            ("destructuring initializer", "const m = requireNapi('demo'); const {x = (m.ping = () => 0)} = {}; m.ping();", false),
+            ("default parameter mutation", "const m = requireNapi('demo'); function change(x = m) { x.ping = 0; } change(); m.ping();", false),
+            ("arrow default parameter mutation", "const m = requireNapi('demo'); const change = (x = m) => { x.ping = 0; }; change(); m.ping();", false),
+            ("default parameter with no proven actual", "const m = requireNapi('demo'); function change(x = m) { x.ping(); } change();", false),
+            ("default callable parameter", "function use(x) { x.ping(); } use(requireNapi('demo')); function run(fn = use) { fn({}); } run();", false),
+            ("default callable binding", "function use(x) { x.ping(); } use(requireNapi('demo')); const {fn = use} = {}; fn({});", false),
+            ("default in loop object pattern", "const m = requireNapi('demo'); for (const {x = m} of [{}]) { x.ping = 0; } m.ping();", false),
+            ("default in loop array pattern", "const m = requireNapi('demo'); for (const [x = m] of [[]]) { x.ping = 0; } m.ping();", false),
+            ("default in assignment object pattern", "const m = requireNapi('demo'); let x; ({x = m} = {}); x.ping = 0; m.ping();", false),
+            ("default in assignment array pattern", "const m = requireNapi('demo'); let x; [x = m] = []; x.ping = 0; m.ping();", false),
+            ("default in catch pattern", "const m = requireNapi('demo'); try { throw {}; } catch ({x = m}) { x.ping = 0; } m.ping();", false),
+            ("default side effect in catch pattern", "const m = requireNapi('demo'); try { throw {}; } catch ({x = (m.ping = 0)}) {} m.ping();", false),
+            ("loader replacement in catch pattern", "try { throw {}; } catch ({x = (globalThis.requireNapi = fake)}) {} requireNapi('demo').ping();", false),
+            ("computed declaration pattern key", "const m = requireNapi('demo'); const {[(m.ping = 0, 'x')]: x} = {}; m.ping();", false),
+            ("computed parameter pattern key", "const m = requireNapi('demo'); function run({[(m.ping = 0, 'x')]: x}) {} run({}); m.ping();", false),
+            ("member target in assignment pattern", "function get() { return m; } const m = requireNapi('demo'); [get().ping] = [0]; m.ping();", false),
+            ("argument after a spread", "const m = requireNapi('demo'); function change(x) { x.ping = 0; } change(...[], m); m.ping();", false),
+            ("argument inside a literal spread", "const m = requireNapi('demo'); function change(x) { x.ping = 0; } change(...[m]); m.ping();", false),
+            ("nonliteral spread", "const m = requireNapi('demo'); const args = [m]; function change(x) { x.ping = 0; } change(...args); m.ping();", false),
+            ("nonliteral spread with a trailing argument", "const m = requireNapi('demo'); const other = {}; function getArgs() { return [m]; } function change(x) { x.ping = 0; } change(...getArgs(), other); m.ping();", false),
+            ("spread parameter written through another call", "const m = requireNapi('demo'); const args = [m]; function change(x) { write(x); } function write(x) { x.ping = 0; } change(...args); m.ping();", false),
+            ("spread parameter with unknown written property", "const m = requireNapi('demo'); const args = [m]; function change(x) { x[key] = 0; } change(...args); m.ping();", false),
+            ("unrelated property written through a spread", "const m = requireNapi('demo'); const args = [m]; function change(x) { x.other = 0; } change(...args); m.ping();", true),
+            ("write through a known argument before a spread", "const m = requireNapi('demo'); const args = [m]; const other = {}; function change(x, y) { x.ping = 0; } change(other, ...args); m.ping();", true),
+            ("spread with no proven argument positions", "const m = requireNapi('demo'); function change(x) { x.ping(); } change(...[], m);", false),
+            ("yield result", "function* gen() { const x = yield requireNapi('demo'); x.ping(); }", false),
+            ("yield operand", "function* gen() { yield requireNapi('demo').ping(); }", true),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|&(name, source, _)| {
+                std::fs::write(dir.path().join("main.ts"), source).unwrap();
+                let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+                (
+                    name,
+                    ecma.facts
+                        .napi_members
+                        .values()
+                        .any(|member| member.module_name == "demo" && member.export_name == "ping"),
+                )
+            })
+            .collect();
+        assert_eq!(actual, cases.map(|(name, _, expected)| (name, expected)));
+    }
+
+    #[test]
+    fn napi_tracks_wrapped_property_writes_and_ignores_non_runtime_parameters() {
+        for (source, expected) in [
+            ("class C { static m = requireNapi('demo'); } C.m.echo();", true),
+            ("class C { static m = requireNapi('demo'); } C.m = { echo() {} } as any; C.m.echo();", false),
+            ("class C { static m = requireNapi('demo'); } C.m.echo = () => {}; C.m['echo'](); C.m.echo();", false),
+            ("namespace N { export let m = requireNapi('demo'); } N.m = {}; N.m.echo();", false),
+            ("namespace N { export let m = requireNapi('demo'); } N.m.echo = () => {}; N.m.echo();", false),
+            ("class C { static g = globalThis; } C.g.requireNapi = fake; requireNapi('demo').echo();", false),
+            ("const n = requireNapi('demo'); (n satisfies any).echo = () => {}; n.echo();", false),
+            ("function f(){ globalThis.slot = requireNapi('demo'); (globalThis as any).slot = {}; globalThis.slot.echo(); }", false),
+            ("function f(){ globalThis.slot = requireNapi('demo'); globalThis!.slot = {}; globalThis.slot.echo(); }", false),
+            ("function f(){ globalThis.slot = requireNapi('demo'); (globalThis satisfies any).slot = {}; globalThis.slot.echo(); }", false),
+            ("function run(this: void, fake: any, native: any) { fake.echo(); } run({ echo() {} }, requireNapi('demo'));", false),
+            ("function run(this: void, native: any) { native.echo(); } run(requireNapi('demo'));", true),
+            ("function poison(this: void, target: any) { target.echo = () => {}; } const ok = requireNapi('demo'); poison(ok); ok.echo();", false),
+            ("const load = async () => requireNapi('demo'); load().echo();", false),
+            ("function use(x) { x.echo(); } function getUse() { return use; } use(requireNapi('demo')); getUse()({ echo() {} });", false),
+            ("function use(x) { x.echo(); } class Box { get fn() { return use; } } use(requireNapi('demo')); new Box().fn({ echo() {} });", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("main.ts"), source).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert_eq!(ecma.facts.napi_members.values().any(|member| member.export_name == "echo"), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn napi_negative_evidence_in_modules_without_a_literal_load() {
+        for (main, other) in [
+            ("import { maybeLoad } from './other'; export function load(){ return requireNapi('demo'); } maybeLoad().echo();",
+             "import { load } from './main'; import fallback from 'external'; export const maybeLoad = flag ? load : fallback;"),
+            ("import './other'; requireNapi('demo').echo();",
+             "function getGlobal() { return globalThis; } getGlobal().requireNapi = fake;"),
+            ("import './other'; requireNapi('demo').echo();",
+             "async function getGlobal() { return globalThis; } async function patch() { (await getGlobal()).requireNapi = fake; }"),
+            ("import './other'; requireNapi('demo').echo();",
+             "const box = { g: globalThis }; box.g.requireNapi = fake;"),
+            ("import { breakIt } from './other'; export class F { poison() { this.load = () => ({}); } load() { return requireNapi('demo'); } } const f = new F(); breakIt(f); f.load().echo();",
+             "import { F } from './main'; export function breakIt(f: F) { f.poison(); }"),
+            ("import './other'; export function use(x) { x.echo(); } use(requireNapi('demo'));",
+             "import { use } from './main'; function run(fn = use) { fn({}); } run();"),
+            ("import { poison } from './other'; const m = requireNapi('demo'); poison({}, m); m.echo();",
+             "export function poison(...items) { items[1].echo = () => {}; }"),
+            ("import { poison } from './other'; const m = requireNapi('demo'); poison({}, ...[m]); m.echo();",
+             "export function poison(...items) { const receiver = items[1]; receiver.echo = () => {}; }"),
+            ("import { poison } from './other'; const m = requireNapi('demo'); const args = [m]; poison({}, ...args); m.echo();",
+             "export function poison(...items) { items[1][key] = () => {}; }"),
+            ("import { poison } from './other'; const m = requireNapi('demo'); poison(m); m.echo();",
+             "export function poison(...items) { delete items[0].echo; }"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("main.ts"), main).unwrap();
+            std::fs::write(dir.path().join("other.ts"), other).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert!(ecma.facts.napi_members.is_empty(), "{main}");
+        }
+    }
+
+    #[test]
+    fn napi_deferred_method_arguments_require_agreement() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = r#"
+            class Worker { run(arg) { arg.ping(); } }
+            const worker = new Worker();
+            const api = requireNapi('demo');
+            worker.run(api);
+        "#;
+        for (extra, calls, expected) in [
+            ("", 1, &[("demo", "ping")][..]),
+            ("worker.run({});", 2, &[]),
+        ] {
+            std::fs::write(dir.path().join("main.ts"), format!("{source}{extra}")).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            let methods: Vec<_> = ecma
+                .program
+                .symbols
+                .call_sites
+                .iter()
+                .filter(|site| site.callee_name.as_str() == "worker.run")
+                .map(|site| {
+                    ecma.facts
+                        .function(site.callee_fn_id.unwrap())
+                        .unwrap()
+                        .qualified_name
+                        .as_str()
+                })
+                .collect();
+            assert_eq!(methods, vec!["Worker.run"; calls]);
+            let exports: Vec<_> = ecma
+                .facts
+                .napi_members
+                .values()
+                .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+                .collect();
+            assert_eq!(exports, expected, "{extra}");
+        }
+    }
+
+    #[test]
+    fn napi_module_scope_bare_loader_writes_respect_shadowing() {
+        let dir = tempfile::tempdir().unwrap();
+        for (write, expected) in [
+            ("requireNapi = fakeLoader;", &[][..]),
+            (
+                "{ let requireNapi; requireNapi = fakeLoader; }",
+                &[("demo", "ping")],
+            ),
+        ] {
+            std::fs::write(
+                dir.path().join("main.ts"),
+                format!("{write}\nconst api = requireNapi('demo'); api.ping();"),
+            )
+            .unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            let exports: Vec<_> = ecma
+                .facts
+                .napi_members
+                .values()
+                .map(|member| (member.module_name.as_str(), member.export_name.as_str()))
+                .collect();
+            assert_eq!(exports, expected, "{write}");
+        }
+    }
+
+    #[test]
+    fn napi_parameter_proof_accounts_for_calls_from_other_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            r#"
+            export function invoke(x: any) { x.ping(); }
+            export function callback(x: any) { x.ping(); }
+            function conflicting(x: any) { x.ping(); }
+            function local(x: any) { x.ping(); }
+            invoke(requireNapi('demo'));
+            callback(requireNapi('demo'));
+            conflicting(requireNapi('demo'));
+            const conflictingAlias = conflicting;
+            conflictingAlias({ ping() {} });
+            const localAlias = local;
+            const callLocal = localAlias;
+            callLocal(requireNapi('demo'));
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("other.ts"),
+            r#"
+            import { invoke, callback } from './main';
+            const alias = invoke; alias({ ping() {} });
+            function apply(fn) { fn({ ping() {} }); }
+            apply(callback);
+            "#,
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        let callees: Vec<_> = ecma
+            .program
+            .symbols
+            .call_sites
+            .iter()
+            .filter(|site| site.callee_name.as_str() == "x.ping")
+            .map(|site| {
+                (
+                    ecma.facts.function(site.caller).unwrap().name.as_str(),
+                    ecma.facts
+                        .function(site.callee_fn_id.unwrap())
+                        .unwrap()
+                        .qualified_name
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            callees,
+            [
+                ("invoke", "x.ping"),
+                ("callback", "x.ping"),
+                ("conflicting", "x.ping"),
+                ("local", "@ohos.demo#ping")
+            ]
+        );
+    }
+
+    #[test]
+    fn ets_runtime_requires_a_known_loader_and_unique_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function work(): int { return 1; }
+            export class Worker {
+                static run(): int { return 2; }
+                static set sink(value: int) {}
+                static get read(): int { return 3; }
+            }
+        "#;
+        std::fs::write(dir.path().join("demo.ets"), source).unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            r#"
+            let vm=requireNapiPreview('ets_interop_js_napi.so',false);
+            function call(){const f=vm.getFunction('Ldemo/ETSGLOBAL;', 'work'); f();}
+            function invoke(){const C=vm.getClass('Ldemo/Worker;'); C.run();}
+            class Hint { get run() { return 0; } }
+            function readClass() { const C: Hint = vm.getClass('Ldemo/Worker;'); const value = C.run; }
+            function accessors(){const C=vm.getClass('Ldemo/Worker;'); C.sink(1); C.read();}
+            function fake(vm){const f=vm.getFunction('Ldemo/ETSGLOBAL;', 'work'); f();}
+            function missing(){const f=vm.getFunction('Lother/ETSGLOBAL;', 'work'); f();}
+        "#,
+        )
+        .unwrap();
+        for duplicate in [false, true] {
+            if duplicate {
+                std::fs::create_dir(dir.path().join("other")).unwrap();
+                std::fs::write(dir.path().join("other/demo.ets"), source).unwrap();
+            }
+            let (output, result) =
+                analyze_ecma(dir.path(), &EcmaOptions::default(), None, None).unwrap();
+            assert!(result.call_edges.iter().any(|edge| {
+                output
+                    .facts
+                    .function(edge.caller)
+                    .is_some_and(|caller| caller.name == "readClass")
+                    && output
+                        .facts
+                        .function(edge.callee)
+                        .is_some_and(|target| target.qualified_name == "Hint.run")
+            }));
+            let mut calls: Vec<_> = result
+                .call_edges
+                .iter()
+                .filter_map(|edge| {
+                    let target = output.facts.function(edge.callee)?;
+                    matches!(
+                        target.qualified_name.as_str(),
+                        "work" | "Worker.run" | "Worker.sink" | "Worker.read"
+                    )
+                    .then(|| output.facts.function(edge.caller).unwrap().name.as_str())
+                })
+                .collect();
+            calls.sort();
+            if duplicate {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(calls, ["call", "invoke"]);
+            }
+        }
+    }
+
+    #[test]
+    fn ets_descriptors_resolve_package_module_and_relative_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(
+            root.join("nested/Intl.ats"),
+            r#"
+            package std.core;
+            export function work(): int { return 1; }
+            export class Worker { static run(): int { return 2; } }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("nested/util.ets"),
+            r#"
+            export function helper(): int { return 3; }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.js"),
+            r#"
+            const vm = requireNapi('ets_interop_js_napi');
+            function packaged() { vm.getFunction('Lstd/core/Intl/ETSGLOBAL;', 'work')(); }
+            function packageOnly() { vm.getFunction('Lstd/core/ETSGLOBAL;', 'work')(); }
+            function packagePath() { vm.getFunction('Lstd/core/nested/Intl/ETSGLOBAL;', 'work')(); }
+            function method() { vm.getClass('Lstd/core/Intl/Worker;').run(); }
+            function relative() { vm.getFunction('Lnested/util/ETSGLOBAL;', 'helper')(); }
+            function unknown() { vm.getFunction('Lother/util/ETSGLOBAL;', 'helper')(); }
+        "#,
+        )
+        .unwrap();
+
+        let (output, result) = analyze_ecma(root, &EcmaOptions::default(), None, None).unwrap();
+        let mut calls = result
+            .call_edges
+            .iter()
+            .filter_map(|edge| {
+                let target = output.facts.function(edge.callee)?.qualified_name.as_str();
+                matches!(target, "work" | "Worker.run" | "helper").then(|| {
+                    (
+                        output.facts.function(edge.caller).unwrap().name.as_str(),
+                        target,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                ("method", "Worker.run"),
+                ("packageOnly", "work"),
+                ("packagePath", "work"),
+                ("packaged", "work"),
+                ("relative", "helper"),
+            ]
+        );
+    }
+
+    #[test]
+    fn pipeline_rejects_bridge_passes_with_one_frontend() {
+        let dir = tempfile::tempdir().unwrap();
+        for config in [PipelineConfig::cxx(), PipelineConfig::ecma()] {
+            let pipeline = Pipeline::new(PipelineConfig {
+                bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+                ..config
+            });
+            assert!(matches!(
+                pipeline.run(dir.path()),
+                Err(PipelineError::MissingBridgeInputs)
+            ));
+        }
+    }
+
+    #[test]
+    fn ani_resolves_packaged_class_and_module_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::write(
+            dir.path().join("nested/Intl.d.ats"),
+            "package std.core;\n\
+             export class Worker { static native nativeEcho(value: int): int; }\n\
+             export native function nativeEcho(value: int): int;\n",
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp");
+        let class = fixture
+            .replace("ani_namespace", "ani_class")
+            .replace("FindNamespace", "FindClass")
+            .replace(
+                "Namespace_BindNativeFunctions",
+                "Class_BindStaticNativeMethods",
+            );
+        let module = fixture
+            .replace("ani_namespace", "ani_module")
+            .replace("FindNamespace", "FindModule")
+            .replace(
+                "Namespace_BindNativeFunctions",
+                "Module_BindNativeFunctions",
+            );
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for (source, owner, expected) in [
+            (&class, "std.core.Worker", "Worker.nativeEcho"),
+            (&class, "Lstd/core/Intl/Worker;", "Worker.nativeEcho"),
+            (&class, "Lstd/core/nested/Intl/Worker;", "Worker.nativeEcho"),
+            (&module, "Lstd/core/Intl;", "nativeEcho"),
+            (&module, "Lstd/core/nested/Intl;", "nativeEcho"),
+        ] {
+            std::fs::write(
+                dir.path().join("native.cpp"),
+                source.replace("\"demo\"", &format!("\"{owner}\"")),
+            )
+            .unwrap();
+            let result = pipeline.run(dir.path()).unwrap();
+            let [bridge] = result.ani.bridges.as_slice() else {
+                panic!("{owner}: {:?}", result.ani)
+            };
+            let ecma = result.programs.ecma.unwrap();
+            assert_eq!(
+                ecma.facts.function(bridge.arkts).unwrap().qualified_name,
+                expected
+            );
         }
     }
 
@@ -810,7 +2508,7 @@ mod tests {
                 "Namespace_BindNativeFunctions",
                 "Class_BindStaticNativeMethods",
             )
-            .replace(r#""demo""#, r#""Service""#);
+            .replace(r#""demo""#, r#""demo.Service""#);
         std::fs::write(dir.path().join("native.cpp"), cpp).unwrap();
         let config = PipelineConfig {
             bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
@@ -820,9 +2518,9 @@ mod tests {
         for (modifier, expected) in [("static ", 1), ("", 0)] {
             let arkts =
                 format!("export class Service {{ {modifier}native nativeEcho(value: int): int; }}");
-            std::fs::write(dir.path().join("demo.ets"), arkts).unwrap();
+            std::fs::write(dir.path().join("demo.d.ets"), arkts).unwrap();
             let output = pipeline.run(dir.path()).unwrap();
-            assert_eq!(output.analyses.len(), 2);
+            assert!(output.cxx.is_some() && output.ecma.is_some());
             assert_eq!(output.ani.bridges.len(), expected, "{:#?}", output.ani);
         }
     }
@@ -866,7 +2564,7 @@ mod tests {
         for (source, expected) in inputs {
             std::fs::write(dir.path().join("native.cpp"), source).unwrap();
             let output = pipeline.run(dir.path()).unwrap();
-            let cpp = output.programs.primary().unwrap();
+            let cpp = &output.programs.cxx.as_ref().unwrap().program;
             let targets = output
                 .ani
                 .bridges
@@ -909,12 +2607,18 @@ mod tests {
 
         let overwritten = source.replace("namespace demo {", "void napi_set_named_property(napi_env, napi_value, const char *, napi_value);\nnamespace demo {")
             .replace("    RegisterExtra(env, exports);", "    RegisterExtra(env, exports);\n    auto alias = exports;\n    napi_set_named_property(env, alias, \"echo\", nullptr);");
+        let global_alias = overwritten
+            .replace(
+                "namespace demo {",
+                "static napi_value alias;\nnamespace demo {",
+            )
+            .replace("auto alias = exports;", "alias = exports;");
         let shadowed = source.replace("static napi_value Init", "static int napi_define_properties(napi_env, napi_value, unsigned, const napi_property_descriptor *) { return 0; }\nstatic napi_value Init");
-        for fixture in [overwritten, shadowed] {
+        for fixture in [overwritten, global_alias, shadowed] {
             std::fs::write(&native, fixture).unwrap();
             let run = pipeline.run(dir.path()).unwrap();
             assert_eq!(run.napi.bridges.len(), 1, "{:#?}", run.napi);
-            let cpp = run.programs.primary().unwrap();
+            let cpp = &run.programs.cxx.as_ref().unwrap().program;
             assert_eq!(
                 cpp.symbols.function(run.napi.bridges[0].cxx).name,
                 "demo::Ping"
@@ -965,6 +2669,40 @@ mod tests {
     }
 
     #[test]
+    fn linking_indexed_programs_requires_each_requested_native_fact_set() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("native.cpp"), "void empty() {}\n").unwrap();
+        std::fs::write(dir.path().join("main.ts"), "function main() {}\n").unwrap();
+        let linking = Pipeline::new(PipelineConfig {
+            bridges: vec![
+                BridgeSpec::new(BridgeKind::Ani),
+                BridgeSpec::new(BridgeKind::Napi),
+            ],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        for passes in [
+            vec![],
+            vec![BridgeSpec::new(BridgeKind::Ani)],
+            linking.config.bridges.clone(),
+        ] {
+            let complete = passes.len() == 2;
+            let indexing = Pipeline::new(PipelineConfig {
+                bridges: passes,
+                ..PipelineConfig::all().with_jobs(1)
+            });
+            let index = indexing.index_primary(dir.path()).unwrap().unwrap();
+            let result = linking.link_bridges(&index, &ecma);
+            if complete {
+                let result = result.unwrap();
+                assert!(result.ani.bridges.is_empty() && result.napi.bridges.is_empty());
+            } else {
+                assert!(matches!(result, Err(PipelineError::MissingBridgeInputs)));
+            }
+        }
+    }
+
+    #[test]
     fn rejects_bridge_passes_until_implemented() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("main.c"), "int main(void) { return 0; }\n").unwrap();
@@ -981,13 +2719,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("main.ts"), "export function f(): void {}\n").unwrap();
         let programs = build_programs(dir.path(), &PipelineConfig::ecma()).unwrap();
-        assert_eq!(programs.len(), 1);
-        assert_eq!(
-            programs
-                .satellite(LanguageId::Ecma)
-                .map(|satellite| satellite.language),
-            Some(LanguageId::Ecma)
-        );
+        assert!(programs.cxx.is_none());
+        assert!(programs.ecma.is_some());
     }
 
     #[test]
@@ -1027,8 +2760,8 @@ mod tests {
                 .filter(|flow| matches!(flow, trace_ir::FlowConstraint::ContainerElement { .. }))
                 .count()
         };
-        let expected = count(analyzed.programs.primary().unwrap());
+        let expected = count(&analyzed.programs.cxx.as_ref().unwrap().program);
         assert!(expected > 0);
-        assert_eq!(count(indexed.primary().unwrap()), expected);
+        assert_eq!(count(&indexed.cxx.unwrap().program), expected);
     }
 }

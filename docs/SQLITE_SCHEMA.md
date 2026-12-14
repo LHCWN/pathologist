@@ -34,19 +34,20 @@ and merge semantics. Readers accept v7, v8 and v9.
 Consumers must check the tables or views and columns needed by their query, and account
 for database origin and export mode. A version number or an empty table alone
 cannot establish that a producer supplied a capability. Source-level inspection
-checks its required structures and rejects `analysis_run.options_json.stage =
-"merge"`; an ordinary analysis with an empty `flow_origins` table remains valid.
+checks its required structures and rejects linked graphs marked with
+`analysis_run.options_json.stage` of `"merge"` or the preview `"native_link"`.
+An ordinary analysis with an empty `flow_origins` table remains valid.
 Optional metadata has explicit fallback behavior below. Re-analysis supplies
 new metadata and query indexes; there is no automatic migration from v6.
 
 Call sequencing is such a capability: the [`cfg_*` tables](#call-sequencing-tables)
 exist in every v8 export but are filled only by `trace analyze --sequencing`,
 and `analysis_run.options_json.call_sequencing` (`true` / `false`, or
-`"partial"` in a `trace-merge` output) records which. A reader asks the marker, not the row count: a run with the flag whose
+`"partial"` in a merged C/C++ database) records which. A reader asks the marker, not the row count: a run with the flag whose
 code has no function body also leaves the tables empty. Exports written before
 the marker existed lack the key and have no sequencing.
 
-### Merger inputs and output
+### Native linker inputs and output
 
 New analyses populate optional linking metadata in minimal and full exports.
 `linking_facts` has one row (`id = 1`) and a format `version`. Version 1 stores
@@ -83,16 +84,16 @@ Sites omitted by normal
 call-site export have no linking row; version-1 facts for such sites were
 already discarded during merge remapping. Definition origins preserve which
 analyses already supplied a body, avoiding redundant expansion on later merges.
-Initial analysis exports use root paths as origins. A first-time merger input
+Initial analysis exports use root paths as origins. A first-time linker input
 qualifies each origin with the input's database content identity; merged outputs
 store opaque `analysis:<SHA-256 hex>` tokens and preserve inherited origins on
 later merges. Identical root paths alone do not identify the same snapshot.
-Legacy merged inputs keep their existing path-only origins. Aliases, template
+Aliases, template
 bases and IDL interfaces are sorted and deduplicated in merged outputs;
 conflicting alias targets remain separate records in canonical order. See the
 [linking rules](ANALYSIS.md#invariants-and-linking-rules) for recovery limits.
 
-This is declaration/dispatch metadata, not a saved PAG. `trace-merge` remaps
+This is declaration/dispatch metadata, not a saved PAG. `trace merge` remaps
 identities and retains the facts in its output for later merges; see
 [linking rules](ANALYSIS.md#invariants-and-linking-rules). The header's `complete`
 field remains false when an input lacks facts or was already a partial merge.
@@ -102,11 +103,13 @@ rejected before replacing output. Mixed version-1, version-2 and version-3
 inputs are supported. Older facts infer provider membership from retained body
 origins and keep unattributable class-final boundaries open. Undeclared
 parameter tags in those older payloads are conservatively treated as guesses;
-re-analysis supplies exact source-view and parameter-uncertainty metadata. Core schema v8 and ordinary query views retain their meanings.
+re-analysis supplies exact source-view and parameter-uncertainty metadata.
+The linking-facts format version is independent of the C/C++ schema version
+and the native edge identity version.
 Merge metadata records `ipc_bridges_added` and `member_calls_added` counts.
 No variable bindings, points-to sets, or parcel/value flow are reconstructed.
 
-`trace-merge` accepts v7, v8 and v9 and structurally validates the exact columns it reads
+Native `trace merge` accepts C/C++ v7, v8 and v9 and validates the columns it reads
 in `files`, `link_targets`, `target_sources`, `target_dependencies`, `functions`,
 `call_sites`, `call_edges`, `diagnostics`, and `execution_contexts` and the
 `cfg_*` tables when present before creating or replacing output.
@@ -114,7 +117,12 @@ Earlier v7 databases without newer flow tables or `call_sites.callee_var` /
 `return_dst` can therefore still be merged. A nominal v7 database missing a
 required call-graph column is rejected with a re-analysis diagnostic.
 
-The output uses the shared v8 DDL and records `options_json.stage = "merge"`.
+The output uses the shared compact C/C++ DDL, publishes schema v9 and
+records `options_json.stage = "merge"`. The linker writes its own
+diagnostics with `stage = 'merge'` and carries input diagnostics with
+their original stages. Version-1 merged graphs stay readable for graph
+queries. For staged merging, rebuild them from the original analysis
+snapshots and use the current [identity metadata](#merged-identity-metadata).
 It preserves/remaps those call-graph tables and diagnostics, including call-site
 spelling and expansion coordinates, and reconstructs external call edges.
 It supports function/call lookup, call graphs, call chains, and editor call
@@ -124,7 +132,7 @@ hierarchy.
 earlier v7 export) still merges and contributes no rows, and the merge records
 an `info` diagnostic with `stage = 'merge'` naming it
 (`MissingExecutionContexts`); an input that has the table must have every
-column the merger reads (`kind`, `entry_fn_id`, `call_site_id`, `api_fn_id`,
+column the linker reads (`kind`, `entry_fn_id`, `call_site_id`, `api_fn_id`,
 `param_index`, `model`, `multi_instance`, `self_concurrent`) or it is rejected
 like a missing call-graph column. The output carries the rows of the inputs
 that have the table, with function and call-site ids remapped, each input's own
@@ -134,7 +142,7 @@ whose table lists only some inputs' contexts. How rows are combined:
 
 The [`cfg_*` tables](#call-sequencing-tables) are read only from an input
 whose `options_json.call_sequencing` is `true` or `"partial"`; such an input
-must have every column the merger reads in all seven tables or it is rejected
+must have every column the linker reads in all seven tables or it is rejected
 like a missing call-graph column. Their rows carry over with function,
 call-site and file ids remapped and row ids renumbered in input order, read
 by the same code as `trace inspect sequence` and written by the same code as
@@ -151,11 +159,11 @@ It does **not** populate `variables`, `types`, `locations`,
 and `return_dst` remain NULL because input variable IDs are not remapped.
 Creating these structures through shared DDL does not supply their capabilities.
 
-PAG and provenance merging is outside the merger's call-graph contract.
+PAG and provenance merging is outside the linker's call-graph contract.
 For dataflow inspection, use an original `trace analyze` database, or analyze
 an appropriate combined source tree to produce a database with flow facts.
 Neither the CLI source-level view nor the C API raw PAG query can recover
-omitted flow data from merger output.
+omitted flow data from linker output.
 
 ## Export modes vs tables
 
@@ -273,7 +281,7 @@ these rows treats them as follows:
 | `inspect dataflow` (text and JSON) | Lexical: a step's scope is the function the call is written in. Value flow does not imply reachability, as for a function nothing calls. |
 | `inspect calls`, `callgraph`, `callchain`; the LSP call hierarchy | Edges only, so an uninvoked lambda adds no call. `callgraph`'s unresolved leaves come from `lambda_unresolved_calls`. |
 | `inspect sequence` | Absent: lambda graphs and their event sites stay in `raw_cfg_*`. |
-| `inspect slice`, `trace-merge`, `--show-lambdas` | The complete graph: the site keeps its lambda caller, through temporary aliases for every `raw_*` relation (`raw_locations` included). |
+| `inspect slice`, `trace merge`, `--show-lambdas` | The complete graph: the site keeps its lambda caller, through temporary aliases for every `raw_*` relation (`raw_locations` included). |
 
 Generated `::$lambda<line>:<col>` name segments are removed from public
 dictionary text and from `locations.desc`; raw strings retain the original text
@@ -316,12 +324,12 @@ when the outer query is aggregate or `DISTINCT`, or when an `ORDER BY` term is
 not selected, so a complete-graph read should select its ordering columns and
 reach those relations by key rather than `LEFT JOIN` them.
 Minimal/full exports and merged outputs share the same publication step.
-Foreign keys are verified after publication, and `trace-merge` also verifies
+Foreign keys are verified after publication, and `trace merge` also verifies
 them before it. References to `types` are exempt when that table is empty, as
 in a default export. A tree with no lambda is not verified, because publication
 rewrites nothing there. The check's cost is
 [measured](EVAL_REPORT.md#foreign-key-verification-after-publication--2026-11-10).
-`trace-merge` reads raw relations when present, including when re-merging a
+`trace merge` reads raw relations when present, including when re-merging a
 merged output, so projection never changes linking inputs.
 
 `lambda_unresolved_calls` stores unresolved-path provenance before lexical
@@ -391,11 +399,23 @@ diagnostics
 | Column | Type | Description |
 |--------|------|-------------|
 | `id` | INTEGER PK | Run id |
-| `trace_version` | TEXT | Full binary identity: package version, source revision, dirty state, and build date |
-| `schema_version` | INTEGER | Compatibility family (currently `7`; see [contract](#version-and-capability-contract)) |
-| `target_root` | TEXT | Analyzed directory |
+| `trace_version` | TEXT | Analysis binary identity with version, revision, dirty state and build date. Native linked graphs record the package version. |
+| `schema_version` | INTEGER | Compatibility family. Current C/C++ exports write `9`. See the [contract](#version-and-capability-contract). |
+| `target_root` | TEXT | Analysis source directory. For native linked graphs this is a semicolon-separated input list. Read `options_json.input_databases` for the structured list. |
 | `created_at` | TEXT | Unix timestamp (seconds) |
-| `options_json` | TEXT | JSON: `test_partition`, `include_paths`, `defines`, `dep_roots`, `ignored_macros`, `include_points_to`, `full_detail`, `model_files`, `explore`, `call_sequencing`, `explore_budget`, `variants_merged`, `solver_partial`, `solver_pops`, `solve_budget_pops`, `solve_budget_secs` |
+| `options_json` | TEXT | JSON with producer-specific options and counters. |
+
+Source analysis records `test_partition`, `include_paths`, `defines`,
+`dep_roots`, `ignored_macros`, `include_points_to`, `full_detail`,
+`model_files`, `explore`, `call_sequencing`, `explore_budget`,
+`variants_merged`, `solver_partial`, `solver_pops`,
+`solve_budget_pops` and `solve_budget_secs`.
+
+Native linked graphs record `stage`, `input_databases`,
+`call_edge_identity_version`, `call_sequencing`, and the counters
+`cross_repo_calls_resolved`, `external_calls_unresolved`,
+`ambiguous_calls`, `ipc_bridges_added`, `member_calls_added` and
+`warnings_count`. See [native linking](#native-linker-inputs-and-output).
 
 `test_partition` is an object with `enabled` (boolean) and `directories`
 (array of strings), recording the effective configured name list. Disabled runs
@@ -570,7 +590,7 @@ Header-defined functions are deduplicated across TUs within their link target
 at merge time (later copies redirect), so they appear once per origin and target.
 For database merging, definitions retain separate image ownership while
 shared declarations can have `target_id = NULL` when their copies belong to
-different targets; see [Database merger header copies](ANALYSIS.md#database-merger-header-copies).
+different targets; see [Database linker header copies](ANALYSIS.md#database-linker-header-copies).
 
 ### call_sites
 
@@ -613,7 +633,7 @@ file/line/column, and resolution when comparing invocation-level coverage.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `id` | INTEGER PK | Edge id; stable across adding/reordering unchanged merge inputs in current `trace-merge` output (see [identity contract](ANALYSIS.md#stable-merged-call-edge-ids)) |
+| `id` | INTEGER PK | Edge id; stable across adding/reordering unchanged merge inputs in current `trace merge` output (see [identity contract](ANALYSIS.md#stable-merged-call-edge-ids)) |
 | `call_site_id` | INTEGER FK → `call_sites` | Call site; **`NULL` for synthetic edges** (see below) |
 | `caller_fn_id` | INTEGER FK → `functions` | Resolved caller function |
 | `callee_fn_id` | INTEGER FK → `functions` | Resolved target |
@@ -678,7 +698,7 @@ Exports record the identity after writing and publishing every analysis
 and projection row, before persisting the output file. Published databases
 are immutable: a tool deliberately changing their analysis rows must call
 `trace_db::record_database_identity` afterward.
-The merger trusts a valid stored identity, rejects unsupported algorithms or
+The linker trusts a valid stored identity, rejects unsupported algorithms or
 malformed digests, and computes the same digest read-only for older databases
 without the table or row. Its input duplicate detection uses this identity,
 so copies at different paths contribute once. It continues checking filesystem
@@ -686,12 +706,13 @@ paths to prevent overwriting an input.
 
 ### Merged identity metadata
 
-Current merger output adds three tables to v8; ordinary analysis exports and
-older merged databases do not have them. `analysis_run.options_json` records
-`call_edge_identity_version = 1`. The existing `call_edges.id` INTEGER column
-is the consumer-facing identifier; consumers do not need additional keys.
-IDs are no longer sequential and may occupy the full nonnegative signed
-64-bit range. The [identity contract](ANALYSIS.md#stable-merged-call-edge-ids)
+Native linked graphs carry three identity tables. Ordinary analysis exports
+omit them. The `merge_` table names and columns are the same for both
+identity generations. Use the corresponding `raw_` views for the complete
+identities in v9. `analysis_run.options_json` records
+`call_edge_identity_version = 2`. The existing `call_edges.id` INTEGER column
+is the consumer-facing identifier. The nonnegative, 63-bit IDs change across
+identity format versions. The [identity contract](ANALYSIS.md#stable-merged-call-edge-ids)
 defines their scope and encoding.
 
 A collision between distinct edge identities in the 63-bit ID aborts the
@@ -703,18 +724,18 @@ merge before publication, preserving any existing output database.
 | `merge_function_identities` | `function_id` INTEGER → `functions(id)` | `identity` BLOB NOT NULL, exactly 32 bytes |
 | `merge_call_site_identities` | `call_site_id` INTEGER → `call_sites_data(id)` | `identity` BLOB NOT NULL, exactly 32 bytes |
 
+In v9, `functions` and `link_targets` are physical tables. The logical
+`call_sites` relation is a view over the `call_sites_data` foreign-key parent.
+
 Every output target, function and call site has one identity row. These tables
 let later merges retain original identity despite row remapping. Repeated
 identities in overlapping inputs coalesce before their references and edges
 are written; see the [identity contract](ANALYSIS.md#stable-merged-call-edge-ids).
-Function and call-site tables must occur together; a marked input missing
-either, a missing identity row in a present identity table or an invalid blob
-is rejected before publication. The target table is optional on input for
-earlier stable-ID outputs, whose target identities use the input namespace
-fallback. A target identity table without function/site tables is rejected.
-Unsupported identity versions are rejected. Inputs with neither the marker
-nor the tables use the legacy namespace fallback described in the identity
-contract.
+All three tables, the `merge` stage and identity version 2 are required
+for staged linking. Invalid identity blobs, missing rows or incompatible
+versions stop the run before publication. Original analysis snapshots use
+their content digest as the namespace. Recreate earlier linked graphs from
+those snapshots. [Migration](PIPELINE_MIGRATION.md#move-existing-workflows)
 
 ### arg_flow_edges
 
@@ -750,7 +771,7 @@ has no row. A packaged-task wrapper model uses `context = "none"`.
 | `call_site_id` | INTEGER FK → `call_sites`, nullable | Submitting call site (`pthread_create(...)`); `NULL` for an entry no call site starts (an `entry` model's override, an IPC stub handler) |
 | `api_fn_id` | INTEGER FK → `functions`, nullable | Modelled callee that runs the callback (`pthread_create`, `std::thread::thread`, `AppExecFwk::EventHandler::PostTask`); `NULL` without a call site |
 | `param_index` | INTEGER, nullable | Callee parameter the callback is passed in, counting explicit arguments (no `this`); `NULL` without a call site |
-| `receiver_var_id` | INTEGER FK → `variables`, nullable | Variable the modelled member was called on (`q` in `q.submit(f)`); `NULL` when the receiver is not a named variable, without a call site, and in a `trace-merge` output |
+| `receiver_var_id` | INTEGER FK → `variables`, nullable | Variable the modelled member was called on (`q` in `q.submit(f)`); `NULL` when the receiver is not a named variable, without a call site, and in a merged C/C++ database |
 | `model` | TEXT, nullable | Name of the `invoke` or `entry` model that states the context (may differ from the `api_fn_id` name); `NULL` for an IPC stub handler |
 | `multi_instance` | TEXT | Multi-instance evidence: `loop`, `cycle`, `parent` or `unknown` |
 | `self_concurrent` | INTEGER | `1` when two instances may run at the same time; `0` means no evidence, not single execution |
@@ -936,7 +957,7 @@ Which memory cells a `load` reads and a `store` writes is not an edge here:
 see [`flow_memory_access`](#flow_memory_access).
 
 Edges have no position columns. Where the statement behind an edge is written
-is recorded once, in [`flow_origins`](#source-level-presentation-metadata-v7-and-v8),
+is recorded once, in [`flow_origins`](#source-level-presentation-metadata-v7-and-later),
 keyed by the same `(src_node, dst_node, kind)`; edges with no statement of their
 own have no origin rows. Rules:
 [Where a value moves](POINTERS.md#where-a-value-moves); query:
@@ -965,7 +986,7 @@ into the cell; `inspect slice` follows them, `inspect dataflow` and the C API
 do not. Rules: [Memory access edges](POINTERS.md#memory-access-edges).
 
 Detect it with the table and its two columns: an earlier v7 export lacks the
-table, and `trace-merge` output (`analysis_run.options_json.stage = "merge"`)
+table, and a merged C/C++ database (`analysis_run.options_json.stage = "merge"`)
 has it empty, like its other flow tables.
 
 **Indexes:** `flow_memory_access(edge_id)`, `flow_memory_access(cell_node)`
@@ -1032,7 +1053,7 @@ PK: `(var_node_id, loc_id)`
 | `file_id` | INTEGER FK → `files` | Optional |
 | `line` | INTEGER | Line |
 | `message` | TEXT | Text |
-| `stage` | TEXT | `preprocess`, `parse`, `analyze`, `explore`, `compile_commands`, `link_commands`, `merge` |
+| `stage` | TEXT | `preprocess`, `parse`, `analyze`, `explore`, `compile_commands`, `link_commands`, `merge`. Preview linker diagnostics use `native_link`. |
 
 `preprocess` rows are the preprocessor's own diagnostics (missing includes, unknown directives,
 unterminated `#if`, mid-file stops), attributed to the file and line where the condition
@@ -1046,7 +1067,7 @@ The only current one is the budget-truncation warning (`solver_partial` in
 `analysis_run.options_json` is the same fact in machine-readable form).
 
 `merge` rows report cross-repository collision warnings (multiple strong definitions with identical signatures),
-unresolved external function dependencies, or weak symbol overrides generated by `trace-merge`.
+unresolved external function dependencies, or weak symbol overrides generated by `trace merge`.
 
 ## Example queries
 
@@ -1204,7 +1225,7 @@ In v8, `strings(id INTEGER PRIMARY KEY, text TEXT NOT NULL)` stores each
 distinct name, expression, graph label, type spelling, and graph tag once
 across the relations below. The exporter copies only distinct strings into
 its lookup map and assigns IDs in first-occurrence order after reserving small
-IDs for common graph tags. It never iterates the map. Analysis and merger
+IDs for common graph tags. It never iterates the map. Analysis and linker
 exports use the same `TextPool`; no second SQLite text index is stored.
 
 Each logical relation has a physical backing table named `<relation>_data`.
@@ -1250,12 +1271,12 @@ left join; a joined view could materialize the entire relation. Indexed
 endpoint and call-site queries fetch selected rows and dictionary entries.
 Source-position lookup guards multiline-expression checks with a file-matching
 `CASE` so dictionary text is fetched only for matching files during the scan.
-The storage is shared by minimal, full, and points-to exports. Merger output
+The storage is shared by minimal, full, and points-to exports. Linker output
 populates the call-site and call-edge backing tables and their strings, and
 leaves the variable and flow backing tables empty, following its existing
 call-graph-only contract.
 
-### Source-level presentation metadata (v7 and v8)
+### Source-level presentation metadata (v7 and later)
 
 Always exported by analysis in minimal and full modes, independently of points-to retention:
 
@@ -1317,3 +1338,29 @@ Inspect checks required structures for older exports; the source-level view
 requires its presentation metadata and an analysis origin. The CLI JSON and
 raw API compatibility rules are defined in
 [Source-level dataflow presentation](USAGE.md#source-level-dataflow-presentation).
+
+
+## Runtime bridge evidence
+
+A standalone C/C++ or ECMA snapshot produced with `--emit-bridge-facts`
+includes the optional `bridge_facts(version, payload)` table. Version 1
+contains one row with an internal typed JSON projection. The C/C++ snapshot
+carries candidate ANI and NAPI registrations, implementation IDs and
+original positions. Optional native counters record binder calls and the
+number of accepted ANI tables. The matcher derives other [coverage
+counts](ECMA.md#bridge-coverage) from the facts. Older version 1 payloads
+are readable with unavailable optional counts. The ECMA snapshot carries ANI declarations and NAPI
+member uses. C/C++ exports also include `bridge_native_endpoints(function_id,
+symbol_key)`, keyed by the functions referenced in the registration evidence.
+The exporter computes those keys from the native program, including definition
+columns and link-image names. IDs are scoped by the owning snapshot. Both
+relations contribute to its logical database identity. The standalone schemas keep their
+existing version numbers. Snapshots without the payload require a new source
+analysis with `--emit-bridge-facts` before independent bridge linking. Older
+C/C++ snapshots also need that export to publish bridges if they lack the
+native endpoint keys.
+
+Mixed `trace merge` stages a copy of each snapshot, verifies the identities and
+bridge references, and publishes the usual catalog with `language_bridges`,
+`bridge_sites`, and `bridge_diagnostics`. See
+[independent snapshots](ECMA.md#link-independent-snapshots).
