@@ -37,6 +37,7 @@ mod filter;
 mod identity;
 mod inspect;
 mod linking;
+mod native_link;
 mod projection;
 mod render;
 mod schema;
@@ -50,6 +51,10 @@ pub use filter::CallGraphFilter;
 pub use identity::{database_identity, record_database_identity, DatabaseIdentity};
 pub use inspect::*;
 pub use linking::{read_linking_facts, write_linking_facts};
+pub use native_link::{
+    has_link_identities, is_native_link_run, CALL_EDGE_IDENTITY_VERSION, NATIVE_LINK_STAGE,
+    NATIVE_LINK_TABLES,
+};
 pub use projection::{
     publish_lambda_free, publish_verified, use_raw_relations, verify_foreign_keys,
 };

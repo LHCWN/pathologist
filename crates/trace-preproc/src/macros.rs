@@ -27,6 +27,8 @@ pub enum MacroDef {
     /// code (`expand_gmock_method`). Only the builtin fallback table
     /// creates one.
     GmockMethod,
+    /// A plan-selected fallback. Retain the rule when caching its definition.
+    MissingHeader(&'static MissingHeaderMacro),
 }
 
 /// One executed macro directive, in program order. Cached include entries
@@ -38,6 +40,17 @@ pub enum MacroDef {
 pub enum MacroOp {
     Define(Arc<str>, Arc<MacroDef>),
     Undef(Arc<str>),
+}
+
+/// A fixed-arity parser recovery rule selected by the indexing plan.
+#[derive(Debug, Clone, Copy, Hash)]
+pub struct MissingHeaderMacro {
+    pub header: &'static str,
+    pub language: Language,
+    pub name: &'static str,
+    pub params: &'static [&'static str],
+    pub replacement: &'static str,
+    pub model: &'static str,
 }
 
 pub type MacroTable = IndexMap<Arc<str>, Arc<MacroDef>>;

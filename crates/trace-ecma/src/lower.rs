@@ -1,5 +1,6 @@
+mod interop;
 use crate::collect;
-use crate::model::{ClassDecl, EcmaUnit, FnDecl, ReceiverHint, SourceSpan};
+use crate::model::{ClassDecl, EcmaUnit, FnDecl, ModuleDecl, ReceiverHint, SourceSpan};
 use crate::normalize;
 use crate::normalize::char_column;
 use crate::resolve::{self, ExternalImport, ImportTarget, ResolvedProject, SymbolRef};
@@ -9,7 +10,10 @@ use crate::{
     EcmaOutput, EcmaSymbolKind, EcmaTypeAlias, UiMode,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use trace_ir::{
     CallSite, CallSiteDetails, CvQualification, DiagnosticSeverity, FileId, FlowConstraint, FnId,
     Function, Linkage, ReturnFlow, Span, StorageClass, TempKind, VarId, Variable,
@@ -70,71 +74,37 @@ pub(crate) fn build_program(root: &Path, opts: &EcmaOptions) -> Result<EcmaOutpu
         return Ok(EcmaOutput { program, facts });
     }
 
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_arkts::LANGUAGE.into())
-        .map_err(|error| format!("load ArkTS grammar: {error}"))?;
-
+    let parsed_files = parse_ecma_files_parallel(&files, opts.jobs)?;
     let mut units = Vec::with_capacity(files.len());
-    for (path, module_key, is_external) in files {
-        let language = crate::discover::language_of(&path)
-            .ok_or_else(|| format!("unsupported ECMA source {}", path.display()))?;
-        let bytes =
-            std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    for ((path, module_key, is_external), parsed) in files.into_iter().zip(parsed_files) {
+        let ParsedEcmaFile {
+            language,
+            source,
+            line_starts,
+            decls,
+            package,
+            parse_errors,
+            invalid_utf8_line,
+        } = parsed;
         let file = program
             .symbols
             .add_file_interned_with_language(&path, language);
-        let source = match String::from_utf8(bytes) {
-            Ok(source) => source,
-            Err(error) => {
-                let first_invalid = error.utf8_error().valid_up_to();
-                let bytes = error.into_bytes();
-                let line = bytes[..first_invalid]
-                    .iter()
-                    .filter(|&&byte| byte == b'\n')
-                    .count() as u32
-                    + 1;
-                program.diagnostics.push(trace_ir::Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    file: Some(file),
-                    line,
-                    message: "invalid UTF-8 decoded with replacement characters".into(),
-                    stage: "ecma".into(),
-                });
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-        };
-        let mut tree = parser
-            .parse(&source, None)
-            .ok_or_else(|| format!("parse {}", path.display()))?;
-        let mut native_ranges = Vec::new();
-        if language == trace_ir::Language::ArkTs && tree.root_node().has_error() {
-            let normalized = normalize::normalize(&source, &tree);
-            if !normalized.native_ranges.is_empty() {
-                tree = parser
-                    .parse(&normalized.text, None)
-                    .ok_or_else(|| format!("parse {}", path.display()))?;
-                native_ranges = normalized.native_ranges;
-            }
+        if let Some(line) = invalid_utf8_line {
+            program.diagnostics.push(trace_ir::Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                file: Some(file),
+                line,
+                message: "invalid UTF-8 decoded with replacement characters".into(),
+                stage: "ecma".into(),
+            });
         }
-        let line_starts = normalize::line_starts(&source);
-        let declaration_file = path.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            name.ends_with(".d.ts") || name.ends_with(".d.ets")
-        });
-        let decls = collect::collect(
-            &tree,
-            &source,
-            &line_starts,
-            &native_ranges,
-            declaration_file,
-        );
         facts.add_module(EcmaModule {
             id: EcmaModuleId(0),
             file,
             module_key: module_key.clone(),
             path: path.clone(),
             language,
+            package,
             is_external,
         });
         units.push(EcmaUnit {
@@ -142,17 +112,120 @@ pub(crate) fn build_program(root: &Path, opts: &EcmaOptions) -> Result<EcmaOutpu
             module_key,
             source,
             line_starts,
-            tree,
             decls,
             file,
+            language,
+            parse_errors,
         });
     }
 
     let mut lowerer = Lowerer::new(&mut program, &mut facts, &root, units, opts);
     lowerer.register();
-    lowerer.lower();
+    lowerer.lower()?;
+    lowerer.resolve_interop();
     lowerer.finish();
     Ok(EcmaOutput { program, facts })
+}
+
+struct ParsedEcmaFile {
+    language: trace_ir::Language,
+    source: String,
+    line_starts: Vec<usize>,
+    decls: ModuleDecl,
+    package: Option<String>,
+    parse_errors: (usize, u32),
+    invalid_utf8_line: Option<u32>,
+}
+
+fn parse_ecma_file(path: &Path) -> Result<ParsedEcmaFile, String> {
+    let language = crate::discover::language_of(path)
+        .ok_or_else(|| format!("unsupported ECMA source {}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let (source, invalid_utf8_line) = match String::from_utf8(bytes) {
+        Ok(source) => (source, None),
+        Err(error) => {
+            let first_invalid = error.utf8_error().valid_up_to();
+            let bytes = error.into_bytes();
+            let line = bytes[..first_invalid]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count() as u32
+                + 1;
+            (String::from_utf8_lossy(&bytes).into_owned(), Some(line))
+        }
+    };
+    let ParsedEcmaSource {
+        tree,
+        native_ranges,
+        package,
+    } = parse_ecma_source(language, &source, path)?;
+    let parse_errors = parse_errors(tree.root_node());
+    let line_starts = normalize::line_starts(&source);
+    let declaration_file = path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.ends_with(".d.ts") || name.ends_with(".d.ets") || name.ends_with(".d.ats")
+    });
+    let decls = collect::collect(
+        &tree,
+        &source,
+        &line_starts,
+        &native_ranges,
+        declaration_file,
+    );
+    Ok(ParsedEcmaFile {
+        language,
+        source,
+        line_starts,
+        decls,
+        package,
+        parse_errors,
+        invalid_utf8_line,
+    })
+}
+
+fn parse_ecma_files_parallel(
+    files: &[(PathBuf, String, bool)],
+    jobs: usize,
+) -> Result<Vec<ParsedEcmaFile>, String> {
+    let jobs = if jobs == 0 { 1 } else { jobs }.min(files.len()).max(1);
+    if jobs == 1 || files.len() <= 1 {
+        return files
+            .iter()
+            .map(|(path, _, _)| parse_ecma_file(path))
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<ParsedEcmaFile, String>>>> =
+        Mutex::new((0..files.len()).map(|_| None).collect());
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut handles = Vec::with_capacity(jobs);
+        for worker in 0..jobs {
+            let handle = std::thread::Builder::new()
+                .name(format!("trace-ecma-parse-{worker}"))
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, _, _)) = files.get(index) else {
+                        break;
+                    };
+                    let parsed = parse_ecma_file(path);
+                    let mut guard = results.lock().unwrap_or_else(|error| error.into_inner());
+                    guard[index] = Some(parsed);
+                })
+                .map_err(|error| format!("spawn ECMA parse worker: {error}"))?;
+            handles.push(handle);
+        }
+        drop(handles);
+        Ok(())
+    })?;
+    let parsed = results
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut ordered = Vec::with_capacity(parsed.len());
+    for entry in parsed {
+        ordered.push(entry.expect("every ECMA file parsed exactly once")?);
+    }
+    Ok(ordered)
 }
 
 fn module_key(root: &Path, path: &Path) -> String {
@@ -243,7 +316,7 @@ struct Lowerer<'a> {
     this_var: Option<VarId>,
     // An absent key is untyped. A conflicting hint stays ambiguous through copies.
     var_class: FxHashMap<VarId, Option<ReceiverClass>>,
-    napi_modules: FxHashMap<VarId, String>,
+    interop: interop::Pending,
     lowered: FxHashSet<FnId>,
 }
 
@@ -256,6 +329,7 @@ impl<'a> Lowerer<'a> {
         opts: &EcmaOptions,
     ) -> Self {
         let count = units.len();
+        let interop = interop::Pending::for_units(&units);
         Self {
             program,
             facts,
@@ -286,7 +360,7 @@ impl<'a> Lowerer<'a> {
             static_this: false,
             this_var: None,
             var_class: FxHashMap::default(),
-            napi_modules: FxHashMap::default(),
+            interop,
             lowered: FxHashSet::default(),
         }
     }
@@ -343,6 +417,13 @@ impl<'a> Lowerer<'a> {
             class.path.clone()
         };
         self.class_paths[unit].insert(class.start_byte, path.clone());
+        if self.interop.track_writes && class.base.is_none() {
+            self.interop.direct_classes.insert(SymbolRef {
+                module: unit,
+                path: path.clone(),
+                kind: EcmaSymbolKind::Class,
+            });
+        }
         let module_key = &self.units[unit].module_key;
         self.facts.classes.push(EcmaClass {
             module: self.facts.module_by_key[module_key],
@@ -508,6 +589,20 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
+        if let Some(var) = this_var.filter(|_| self.interop.track_writes) {
+            self.interop.method_receivers.insert(fn_id, var);
+            let symbol = SymbolRef {
+                module: unit_index,
+                path: class_path.unwrap().to_owned(),
+                kind: EcmaSymbolKind::Class,
+            };
+            let receiver = if decl.is_static {
+                ReceiverClass::static_object(symbol)
+            } else {
+                ReceiverClass::instance(symbol)
+            };
+            self.interop.method_classes.insert(fn_id, receiver);
+        }
         if decl.is_getter {
             self.getters.insert(fn_id);
         }
@@ -563,19 +658,32 @@ impl<'a> Lowerer<'a> {
         });
     }
 
-    fn lower(&mut self) {
+    fn lower(&mut self) -> Result<(), String> {
         // Make every module's cells available before evaluating any import or
         // initializer, including when two modules import each other.
         for unit_index in 0..self.units.len() {
             self.prepare_module(unit_index);
         }
-        self.prepare_module_receivers();
+        self.prepare_module_receivers()?;
         for unit_index in 0..self.units.len() {
-            self.lower_module_init(unit_index);
+            let source = &self.units[unit_index];
+            let tree = parse_ecma_source(source.language, &source.source, &source.path)?.tree;
+            self.lower_module_init(unit_index, &tree);
         }
+        // Module initialization can establish receiver facts used by a body in
+        // another module. Keep the initialization pass ahead of body lowering.
         for unit_index in 0..self.units.len() {
-            self.lower_registered(unit_index);
+            if self.registered[unit_index]
+                .iter()
+                .all(|f| !f.is_defined || self.lowered.contains(&f.fn_id))
+            {
+                continue;
+            }
+            let source = &self.units[unit_index];
+            let tree = parse_ecma_source(source.language, &source.source, &source.path)?.tree;
+            self.lower_registered(unit_index, &tree);
         }
+        Ok(())
     }
 
     fn finish(&mut self) {
@@ -633,7 +741,7 @@ impl<'a> Lowerer<'a> {
         }
         for unit in &self.units {
             let file = unit.file;
-            let (errors, line) = parse_errors(unit.tree.root_node());
+            let (errors, line) = unit.parse_errors;
             if errors > 0 {
                 self.program.diagnostics.push(trace_ir::Diagnostic {
                     severity: DiagnosticSeverity::Warning,
@@ -731,12 +839,13 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn prepare_module_receivers(&mut self) {
+    fn prepare_module_receivers(&mut self) -> Result<(), String> {
         let mut aliases = FxHashMap::<_, Vec<_>>::default();
         let mut objects = Vec::new();
         let mut classes = Vec::new();
         let mut pending = Vec::new();
         for (index, (unit, scope)) in self.units.iter().zip(&self.module_scopes).enumerate() {
+            let mut expressions = Vec::new();
             for declaration in &unit.decls.variables {
                 let Some(var) = scope.get(&declaration.path).and_then(Binding::variable) else {
                     continue;
@@ -756,9 +865,12 @@ impl<'a> Lowerer<'a> {
                             aliases.entry(src).or_default().push(var);
                         }
                     }
-                    Some(ReceiverHint::ClassExpression(byte)) => classes.push((index, var, *byte)),
+                    Some(ReceiverHint::ClassExpression(byte)) => expressions.push((var, *byte)),
                     _ => {}
                 }
+            }
+            if !expressions.is_empty() {
+                classes.push((index, expressions));
             }
         }
 
@@ -770,24 +882,27 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.current_path = "<module>".into();
-        for (unit, var, byte) in classes {
-            let tree = self.units[unit].tree.clone();
-            let Some(node) = tree
-                .root_node()
-                .named_descendant_for_byte_range(byte, byte + 1)
-            else {
-                continue;
-            };
-            let Some(class) = std::iter::successors(Some(node), |node| node.parent())
-                .find(|node| node.start_byte() == byte && node.kind() == "class")
-            else {
-                continue;
-            };
+        for (unit, expressions) in classes {
+            let source = &self.units[unit];
+            let tree = parse_ecma_source(source.language, &source.source, &source.path)?.tree;
             self.current_unit = unit;
             self.current_fn = self.module_inits[unit];
-            if let Some(symbol) = self.prepare_local_class(class) {
-                self.merge_receiver(var, Some(ReceiverClass::static_object(symbol)));
-                pending.push(var);
+            for (var, byte) in expressions {
+                let Some(node) = tree
+                    .root_node()
+                    .named_descendant_for_byte_range(byte, byte + 1)
+                else {
+                    continue;
+                };
+                let Some(class) = std::iter::successors(Some(node), |node| node.parent())
+                    .find(|node| node.start_byte() == byte && node.kind() == "class")
+                else {
+                    continue;
+                };
+                if let Some(symbol) = self.prepare_local_class(class) {
+                    self.merge_receiver(var, Some(ReceiverClass::static_object(symbol)));
+                    pending.push(var);
+                }
             }
         }
         self.propagate_receiver_aliases(&mut pending, &aliases);
@@ -817,6 +932,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.propagate_receiver_aliases(&mut pending, &aliases);
+        Ok(())
     }
 
     fn propagate_receiver_aliases(
@@ -836,7 +952,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower_module_init(&mut self, unit_index: usize) {
+    fn lower_module_init(&mut self, unit_index: usize, tree: &tree_sitter::Tree) {
         self.scopes = vec![self.module_scopes[unit_index].clone()];
         self.fn_scope = 0;
         self.current_unit = unit_index;
@@ -844,7 +960,6 @@ impl<'a> Lowerer<'a> {
         self.current_path = "<module>".into();
         self.current_class = None;
         self.this_var = None;
-        let tree = self.units[unit_index].tree.clone();
         let root = tree.root_node();
         self.hoist_vars(root);
         self.prepare_block(root, true);
@@ -1006,7 +1121,9 @@ impl<'a> Lowerer<'a> {
                 .filter(|node| node.kind() == "extends_clause")
                 .filter_map(|node| node.child_by_field_name("value"))
             {
-                self.expr(value);
+                if let Some(base) = self.expr(value).filter(|_| self.interop.track_writes) {
+                    self.interop.base_values.push(base);
+                }
             }
         }
         for member in body.named_children(&mut body.walk()) {
@@ -1019,13 +1136,31 @@ impl<'a> Lowerer<'a> {
         }
         let previous_class = self.current_class.replace(path.to_owned());
         let previous_static = std::mem::replace(&mut self.static_this, true);
-        for member in body.named_children(&mut body.walk()) {
-            match member.kind() {
-                "public_field_definition"
-                    if member
+        let previous_this = self.this_var;
+        if self.interop.track_writes {
+            self.this_var = None;
+        }
+        let mut cursor = body.walk();
+        let static_members = body.named_children(&mut cursor);
+        for member in static_members.filter(|member| {
+            member.kind() == "class_static_block"
+                || (member.kind() == "public_field_definition"
+                    && member
                         .children(&mut member.walk())
-                        .any(|child| child.kind() == "static") =>
-                {
+                        .any(|child| child.kind() == "static"))
+        }) {
+            if self.interop.track_writes && self.this_var.is_none() {
+                self.this_var = Some(self.symbol_object_value(
+                    SymbolRef {
+                        module: self.current_unit,
+                        path: path.to_owned(),
+                        kind: EcmaSymbolKind::Class,
+                    },
+                    body,
+                ));
+            }
+            match member.kind() {
+                "public_field_definition" => {
                     if let Some(value) = member
                         .child_by_field_name("value")
                         .filter(|value| !is_closure(value.kind()))
@@ -1064,12 +1199,12 @@ impl<'a> Lowerer<'a> {
         }
         self.static_this = previous_static;
         self.current_class = previous_class;
+        self.this_var = previous_this;
     }
 
-    fn lower_registered(&mut self, unit_index: usize) {
+    fn lower_registered(&mut self, unit_index: usize, tree: &tree_sitter::Tree) {
         let registered = self.registered[unit_index].clone();
         let module_scope = self.module_scopes[unit_index].clone();
-        let tree = self.units[unit_index].tree.clone();
         let root = tree.root_node();
         self.current_unit = unit_index;
         for function in registered {
@@ -1139,10 +1274,14 @@ impl<'a> Lowerer<'a> {
             .is_static_member;
         let previous_static = std::mem::replace(&mut self.static_this, is_static);
         let previous_this = std::mem::replace(&mut self.this_var, function.this_var);
-        for ((param, _), (_, var)) in collect::parameter_nodes(declaration)
+        for ((param, name), (_, var)) in collect::parameter_nodes(declaration)
             .into_iter()
             .zip(&function.params)
         {
+            if name.is_none() {
+                self.declare_pattern(collect::parameter_pattern(param), self.fn_scope);
+            }
+            self.record_rest_parameter(param, *var);
             if let Some(class) = param
                 .child_by_field_name("type")
                 .and_then(|ty| self.type_symbol(ty))
@@ -1150,6 +1289,7 @@ impl<'a> Lowerer<'a> {
                 self.merge_receiver(*var, Some(ReceiverClass::instance(class)));
             }
         }
+        self.parameter_initializers(declaration);
         self.lowered.insert(function.fn_id);
         let ui_build = function.kind == EcmaFunctionKind::Method
             && self
@@ -1230,6 +1370,9 @@ impl<'a> Lowerer<'a> {
 
     fn lower_body(&mut self, body: Node<'_>) {
         if body.kind() == "statement_block" {
+            if self.interop.active(self.current_unit) && !interop::always_exits(body) {
+                self.interop.unknown_returns.insert(self.current_fn);
+            }
             self.hoist_vars(body);
             self.statement(body);
         } else {
@@ -1238,12 +1381,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn return_value(&mut self, expression: Node<'_>) {
+        if self.interop.track_writes
+            && self
+                .facts
+                .function(self.current_fn)
+                .is_some_and(|f| f.kind == EcmaFunctionKind::Constructor)
+        {
+            self.interop.constructor_returns.insert(self.current_fn);
+        }
         if let Some(src) = self.expr(expression) {
             self.program
                 .fn_returns
                 .entry(self.current_fn)
                 .or_default()
                 .push(ReturnFlow::Copy { src });
+        } else if self.interop.active(self.current_unit) {
+            self.interop.unknown_returns.insert(self.current_fn);
         }
     }
 
@@ -1263,6 +1416,8 @@ impl<'a> Lowerer<'a> {
             "return_statement" => {
                 if let Some(expression) = first_expression(node) {
                     self.return_value(expression);
+                } else if self.interop.active(self.current_unit) {
+                    self.interop.unknown_returns.insert(self.current_fn);
                 }
             }
             "if_statement" | "else_clause" | "try_statement" | "finally_clause"
@@ -1284,17 +1439,42 @@ impl<'a> Lowerer<'a> {
     fn for_in(&mut self, node: Node<'_>) {
         self.scopes.push(FxHashMap::default());
         let left = node.child_by_field_name("left");
+        let kind = node.child_by_field_name("kind");
+        let pattern = self.interop.track_writes
+            && left.is_some_and(|left| matches!(left.kind(), "array_pattern" | "object_pattern"));
+        if let Some(left) = left.filter(|_| kind.is_none() && !pattern) {
+            self.record_local_write(left, None);
+        }
         let mut destination = None;
         if let Some(left) = left.filter(|left| left.kind() == "identifier") {
-            destination = match node.child_by_field_name("kind").map(|kind| kind.kind()) {
+            destination = match kind.map(|kind| kind.kind()) {
                 Some("let" | "const") => Some(self.declare_in_scope(left, self.scopes.len() - 1)),
-                Some("var") => Some(self.declare_in_scope(left, self.fn_scope)),
+                Some("var") => {
+                    let var = self.declare_in_scope(left, self.fn_scope);
+                    if self.interop.track_writes
+                        && self.program.symbols.variable(var).span != self.span(left)
+                    {
+                        self.interop.written.insert(var);
+                    }
+                    Some(var)
+                }
                 _ => self
                     .lookup(&self.text(left))
                     .and_then(|binding| binding.variable()),
             };
         } else if let Some(left) = left {
-            self.expr(left);
+            if let Some(kind) = kind {
+                let scope = if kind.kind() == "var" {
+                    self.fn_scope
+                } else {
+                    self.scopes.len() - 1
+                };
+                self.declare_pattern(left, scope);
+                self.record_pattern_write(left, scope);
+            }
+            if !pattern {
+                self.expr(left);
+            }
         }
         if let Some(right) = node.child_by_field_name("right") {
             if let Some(dst) = destination.filter(|_| {
@@ -1309,11 +1489,16 @@ impl<'a> Lowerer<'a> {
                 {
                     if let Some(src) = self.expr(element) {
                         self.program.flow.push(FlowConstraint::Copy { dst, src });
+                    } else if self.interop.track_writes {
+                        self.interop.unknown_values.insert(dst);
                     }
                 }
             } else {
                 self.expr(right);
             }
+        }
+        if let Some(left) = left.filter(|_| pattern) {
+            self.pattern_initializers(left, kind.is_none());
         }
         if let Some(body) = node.child_by_field_name("body") {
             self.statement(body);
@@ -1356,11 +1541,8 @@ impl<'a> Lowerer<'a> {
                     .child_by_field_name("kind")
                     .is_some_and(|kind| kind.kind() == "var")
             {
-                if let Some(left) = node
-                    .child_by_field_name("left")
-                    .filter(|left| left.kind() == "identifier")
-                {
-                    self.declare_in_scope(left, self.fn_scope);
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.declare_pattern(left, self.fn_scope);
                 }
             }
             if node.kind() == "variable_declaration" {
@@ -1375,11 +1557,8 @@ impl<'a> Lowerer<'a> {
 
     fn declare_variables(&mut self, declaration: Node<'_>, scope: usize) {
         for declarator in declaration.named_children(&mut declaration.walk()) {
-            if let Some(name) = declarator
-                .child_by_field_name("name")
-                .filter(|name| name.kind() == "identifier")
-            {
-                self.declare_in_scope(name, scope);
+            if let Some(name) = declarator.child_by_field_name("name") {
+                self.declare_pattern(name, scope);
             }
         }
     }
@@ -1408,18 +1587,9 @@ impl<'a> Lowerer<'a> {
     fn catch_clause(&mut self, node: Node<'_>) {
         self.scopes.push(FxHashMap::default());
         if let Some(parameter) = node.child_by_field_name("parameter") {
-            if parameter.kind() == "identifier" {
-                let name = self.text(parameter).to_owned();
-                let var = self.make_variable(
-                    self.current_fn,
-                    &name,
-                    self.span(parameter),
-                    StorageClass::Local,
-                    None,
-                    false,
-                    None,
-                );
-                self.bind_var(&name, var);
+            self.declare_pattern(parameter, self.scopes.len() - 1);
+            if self.interop.track_writes {
+                self.pattern_initializers(parameter, false);
             }
         }
         if let Some(body) = node.child_by_field_name("body") {
@@ -1429,9 +1599,6 @@ impl<'a> Lowerer<'a> {
     }
 
     fn variable_declaration(&mut self, node: Node<'_>) {
-        let immutable = node
-            .children(&mut node.walk())
-            .any(|child| child.kind() == "const");
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() != "variable_declarator" {
@@ -1440,29 +1607,33 @@ impl<'a> Lowerer<'a> {
             let Some(name_node) = child.child_by_field_name("name") else {
                 continue;
             };
-            if name_node.kind() != "identifier" {
-                if let Some(value) = child.child_by_field_name("value") {
-                    self.expr(value);
-                }
-                continue;
-            }
             let scope = if node.kind() == "variable_declaration" {
                 self.fn_scope
             } else {
                 self.scopes.len() - 1
             };
+            if name_node.kind() != "identifier" {
+                self.declare_pattern(name_node, scope);
+                if let Some(value) = child.child_by_field_name("value") {
+                    self.expr(value);
+                    if self.interop.track_writes {
+                        self.pattern_initializers(name_node, false);
+                    }
+                    self.record_pattern_write(name_node, scope);
+                }
+                continue;
+            }
             let var = self.declare_in_scope(name_node, scope);
             let class = child
                 .child_by_field_name("type")
                 .and_then(|node| self.type_symbol(node));
             let value = child.child_by_field_name("value");
-            if immutable {
-                if let Some(module) = value.and_then(|value| self.napi_load(value)) {
-                    self.napi_modules.insert(var, module);
+            if let Some(value) = value {
+                if let Some(src) = self.expr(value) {
+                    self.copy_value(var, src);
+                } else if self.interop.track_writes {
+                    self.interop.unknown_values.insert(var);
                 }
-            }
-            if let Some(src) = value.and_then(|value| self.expr(value)) {
-                self.copy_value(var, src);
             }
             if let Some(symbol) = class {
                 self.merge_receiver(var, Some(ReceiverClass::instance(symbol)));
@@ -1541,6 +1712,9 @@ impl<'a> Lowerer<'a> {
         }
         if expression {
             self.scopes.pop();
+            if self.interop.track_writes {
+                return Some(self.symbol_object_value(class, node));
+            }
             let value = self.temp(node, TempKind::Ret);
             self.merge_receiver(value, Some(ReceiverClass::static_object(class)));
             return Some(value);
@@ -1549,6 +1723,64 @@ impl<'a> Lowerer<'a> {
     }
 
     // ---- expressions ---------------------------------------------------
+
+    // All parameter names shadow outer bindings while defaults run.
+    fn parameter_initializers(&mut self, function: Node<'_>) {
+        if !self.interop.track_writes {
+            return;
+        }
+        if let Some(list) = function.child_by_field_name("parameters") {
+            for param in list.named_children(&mut list.walk()) {
+                let pattern = collect::parameter_pattern(param);
+                if let Some(value) = param.child_by_field_name("value") {
+                    self.default_initializer(pattern, value);
+                }
+                self.pattern_initializers(pattern, false);
+            }
+        }
+    }
+
+    fn pattern_initializers(&mut self, pattern: Node<'_>, assign: bool) {
+        match pattern.kind() {
+            "object_pattern" | "array_pattern" | "pair_pattern" | "rest_pattern" => {
+                for child in pattern.named_children(&mut pattern.walk()) {
+                    self.pattern_initializers(child, assign);
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = pattern.child_by_field_name("left") {
+                    if let Some(value) = pattern.child_by_field_name("right") {
+                        self.default_initializer(left, value);
+                    }
+                    self.pattern_initializers(left, assign);
+                }
+            }
+            "computed_property_name" => {
+                self.expr(pattern);
+            }
+            "member_expression" | "subscript_expression" if assign => {
+                let receiver = self.member_assignment_receiver(pattern);
+                self.record_local_write(pattern, receiver);
+            }
+            "identifier" | "shorthand_property_identifier_pattern" if assign => {
+                self.record_local_write(pattern, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn default_initializer(&mut self, pattern: Node<'_>, value: Node<'_>) {
+        let src = self.expr(value);
+        if matches!(
+            pattern.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        ) {
+            if let (Some(src), Some(Binding::Value(dst))) = (src, self.lookup(&self.text(pattern)))
+            {
+                self.interop.default_aliases.push((dst, src));
+            }
+        }
+    }
 
     fn expr(&mut self, node: Node<'_>) -> Option<VarId> {
         match node.kind() {
@@ -1574,7 +1806,7 @@ impl<'a> Lowerer<'a> {
             "new_expression" => self.new_expression(node),
             "identifier" => self.identifier_value(node),
             "this" => self.this_var,
-            "member_expression" => match self.read_member(node) {
+            "member_expression" => match self.read_member(node, false) {
                 Some(Callee::Direct(callee)) => {
                     let dst = self.temp(node, TempKind::Ret);
                     self.emit_addr_of_fn(dst, callee);
@@ -1585,6 +1817,13 @@ impl<'a> Lowerer<'a> {
             },
             "arrow_function" | "function_expression" | "generator_function" => {
                 self.closure(node).map(|(_, var)| var)
+            }
+            "yield_expression" if self.interop.track_writes => {
+                // The caller supplies the result when resuming the generator.
+                if let Some(operand) = first_expression(node) {
+                    self.expr(operand);
+                }
+                None
             }
             "parenthesized_expression"
             | "non_null_expression"
@@ -1599,6 +1838,30 @@ impl<'a> Lowerer<'a> {
                     .is_some_and(|operator| matches!(operator.kind(), "??=" | "||=" | "&&=")) =>
             {
                 self.assignment(node, true)
+            }
+            "augmented_assignment_expression" | "update_expression" => {
+                if let Some(operand) = node
+                    .child_by_field_name("left")
+                    .or_else(|| node.child_by_field_name("argument"))
+                {
+                    self.record_local_write(operand, None);
+                }
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.expr(child);
+                }
+                None
+            }
+            "unary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "delete") =>
+            {
+                if let Some(argument) = node.child_by_field_name("argument") {
+                    self.record_local_write(argument, None);
+                    self.expr(argument);
+                }
+                None
             }
             "binary_expression" => {
                 let operator = node.child_by_field_name("operator").map(|node| node.kind());
@@ -1634,6 +1897,14 @@ impl<'a> Lowerer<'a> {
                 }
                 result
             }
+            "object" if self.interop.track_writes => self.object_value(node),
+            "subscript_expression" if self.interop.track_writes => {
+                if let Some(value) = self.read_storage(node).or_else(|| self.member_object(node)) {
+                    return Some(value);
+                }
+                let receiver = self.member_assignment_receiver(node)?;
+                Some(self.member_projection(node, receiver))
+            }
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -1642,6 +1913,38 @@ impl<'a> Lowerer<'a> {
                 None
             }
         }
+    }
+
+    fn object_value(&mut self, node: Node<'_>) -> Option<VarId> {
+        let mut values = Vec::new();
+        for child in node.named_children(&mut node.walk()) {
+            let value = match child.kind() {
+                "pair" => {
+                    if let Some(key) = child.child_by_field_name("key") {
+                        self.expr(key);
+                    }
+                    child
+                        .child_by_field_name("value")
+                        .and_then(|value| self.expr(value))
+                }
+                "shorthand_property_identifier" => self.identifier_value(child),
+                "spread_element" => first_expression(child).and_then(|value| self.expr(value)),
+                _ => self.expr(child),
+            };
+            values.extend(value);
+        }
+        if values.is_empty() {
+            return None;
+        }
+        let var = self.temp(node, TempKind::Ret);
+        self.interop.object_values.contents.insert(var, values);
+        Some(var)
+    }
+
+    fn member_projection(&mut self, node: Node<'_>, base: VarId) -> VarId {
+        let var = self.temp(node, TempKind::Ret);
+        self.interop.object_values.projections.insert(var, base);
+        var
     }
 
     fn join_values(
@@ -1658,37 +1961,64 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(dst)
             }
+            (Some(src), None) | (None, Some(src)) if self.interop.track_writes => {
+                let dst = self.temp(node, TempKind::Ret);
+                self.copy_value(dst, src);
+                self.interop.unknown_values.insert(dst);
+                Some(dst)
+            }
             _ => left.or(right),
         }
     }
 
     fn assignment(&mut self, node: Node<'_>, logical: bool) -> Option<VarId> {
         let left = node.child_by_field_name("left")?;
+        if self.interop.track_writes && matches!(left.kind(), "array_pattern" | "object_pattern") {
+            let value = node
+                .child_by_field_name("right")
+                .and_then(|right| self.expr(right));
+            self.pattern_initializers(left, true);
+            return value;
+        }
+        let mut receiver = None;
         let dst = if left.kind() == "identifier" {
             self.lookup(&self.text(left))
                 .and_then(|binding| binding.variable())
-        } else if !logical && left.kind() == "member_expression" {
-            if let Some(object) = left.child_by_field_name("object") {
-                self.expr(object);
-            }
+        } else if !logical && matches!(left.kind(), "member_expression" | "subscript_expression") {
+            receiver = self.member_assignment_receiver(left);
             None
         } else {
             self.expr(left);
             None
         };
-        let src = node
-            .child_by_field_name("right")
-            .and_then(|right| self.expr(right));
+        let right = node.child_by_field_name("right");
+        let src = right.and_then(|right| self.expr(right));
+        if let Some(src) =
+            src.filter(|_| !logical && right.is_some_and(|r| r.kind() == "call_expression"))
+        {
+            self.record_global_loader(node, left, src);
+        }
+        self.record_local_write(left, receiver);
         if let (Some(dst), Some(src)) = (dst, src) {
             if dst != src {
                 self.copy_value(dst, src);
             }
         }
         if logical {
-            dst.or(src)
+            dst.or_else(|| self.join_values(node, None, src))
         } else {
             src
         }
+    }
+
+    fn member_assignment_receiver(&mut self, target: Node<'_>) -> Option<VarId> {
+        let receiver = target
+            .child_by_field_name("object")
+            .and_then(|object| self.expr(object));
+        if let Some(index) = target.child_by_field_name("index") {
+            self.expr(index);
+        }
+        receiver
     }
 
     fn copy_value(&mut self, dst: VarId, src: VarId) {
@@ -1728,6 +2058,11 @@ impl<'a> Lowerer<'a> {
         let callee = self.resolve_callee(function);
         let args = self.call_arguments(node);
         let dst = self.temp(node, TempKind::Ret);
+        if self.interop.active(self.current_unit) {
+            if let Some(module) = self.napi_load(node) {
+                self.interop.loads.insert(dst, module);
+            }
+        }
         self.record_call(node, self.text(function), callee, args, Some(dst));
         Some(dst)
     }
@@ -1753,11 +2088,25 @@ impl<'a> Lowerer<'a> {
         }
         let args = self.call_arguments(node);
         let dst = self.temp(node, TempKind::New);
+        if self.interop.track_writes {
+            if let Some(symbol) = self
+                .indexed_symbol_expression(constructor)
+                .filter(|symbol| self.interop.direct_classes.contains(symbol))
+            {
+                let ctor = self.constructor_of(&symbol);
+                self.interop.constructed.insert(dst, (symbol, ctor));
+            }
+        }
         if let Some(class) = class {
             self.merge_receiver(dst, Some(ReceiverClass::instance(class)));
         }
-        if callee.is_some() {
-            self.record_call(node, format!("new {name}"), callee, args, None);
+        if let Some(callee) = callee {
+            if self.interop.track_writes {
+                if let Callee::Direct(id) = callee {
+                    self.interop.constructions.push((id, dst));
+                }
+            }
+            self.record_call(node, format!("new {name}"), Some(callee), args, None);
         }
         Some(dst)
     }
@@ -1773,19 +2122,55 @@ impl<'a> Lowerer<'a> {
             for (position, argument) in (0u32..).zip(arguments) {
                 if argument.kind() == "spread_element" {
                     known_positions = false;
+                    if self.interop.track_writes {
+                        let spread = args.spread.get_or_insert_with(|| interop::SpreadArguments {
+                            first_slot: position as usize,
+                            values: Vec::new(),
+                            unknown_elements: false,
+                        });
+                        self.spread_values(argument, spread);
+                        continue;
+                    }
                 }
-                if let Some(value) = self.expr(argument).filter(|_| known_positions) {
-                    args.vars.push((position, value));
-                    if let Some(&id) = self.decl_fns[self.current_unit]
-                        .get(&argument.start_byte())
-                        .filter(|_| is_closure(argument.kind()))
-                    {
-                        args.functions.push((position, id));
+                if let Some(value) = self.expr(argument) {
+                    if known_positions {
+                        args.vars.push((position, value));
+                        if let Some(&id) = self.decl_fns[self.current_unit]
+                            .get(&argument.start_byte())
+                            .filter(|_| is_closure(argument.kind()))
+                        {
+                            args.functions.push((position, id));
+                        }
+                    } else if let Some(spread) = &mut args.spread {
+                        spread.values.push(value);
                     }
                 }
             }
         }
         args
+    }
+
+    fn spread_values(&mut self, spread: Node<'_>, args: &mut interop::SpreadArguments) {
+        let Some(iterable) = first_expression(spread) else {
+            args.unknown_elements = true;
+            return;
+        };
+        let iterable = unwrap_value(iterable);
+        if iterable.kind() == "array" {
+            for element in iterable
+                .named_children(&mut iterable.walk())
+                .filter(|node| !node.is_extra())
+            {
+                if element.kind() == "spread_element" {
+                    self.spread_values(element, args);
+                } else {
+                    args.values.extend(self.expr(element));
+                }
+            }
+        } else {
+            self.expr(iterable);
+            args.unknown_elements = true;
+        }
     }
 
     fn record_call(
@@ -1800,6 +2185,10 @@ impl<'a> Lowerer<'a> {
             Some(Callee::Direct(id)) => (Some(id), None),
             Some(Callee::Indirect(var)) => (None, Some(var)),
             Some(Callee::External(name)) => (Some(self.external(&name, node)), None),
+            Some(Callee::Member(receiver, property, fallback)) => {
+                self.defer_member(receiver, property, fallback, node);
+                (None, None)
+            }
             Some(Callee::Napi(name, member)) => {
                 let id = self.external(&name, node);
                 self.facts.napi_members.insert(id, member);
@@ -1820,6 +2209,14 @@ impl<'a> Lowerer<'a> {
         }
         let id = self.program.symbols.alloc_call_id();
         let callee_name = self.program.symbols.intern_call_name(spelling.trim());
+        if let Some(spread) = args
+            .spread
+            .filter(|spread| spread.unknown_elements || !spread.values.is_empty())
+        {
+            self.interop
+                .spread_arguments
+                .insert(self.program.symbols.call_sites.len(), spread);
+        }
         self.program.symbols.call_sites.push(CallSite {
             id,
             caller: self.current_fn,
@@ -1843,7 +2240,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn identifier_value(&mut self, node: Node<'_>) -> Option<VarId> {
-        let ids = match self.lookup(&self.text(node))? {
+        let name = self.text(node);
+        let binding = self.lookup(&name);
+        if binding.is_none() && name == "globalThis" && self.interop.track_writes {
+            let value = self.temp(node, TempKind::Ret);
+            self.interop.global_values.insert(value);
+            return Some(value);
+        }
+        let ids = match binding? {
             Binding::Value(var) => return Some(var),
             Binding::Direct(id) => vec![id],
             Binding::Symbol(symbol) => {
@@ -1851,6 +2255,14 @@ impl<'a> Lowerer<'a> {
                     return Some(var);
                 }
                 if let Some(object) = self.symbol_object(&symbol) {
+                    if self.interop.track_writes
+                        && matches!(
+                            symbol.kind,
+                            EcmaSymbolKind::Class | EcmaSymbolKind::Namespace
+                        )
+                    {
+                        return Some(self.symbol_object_value(object, node));
+                    }
                     let value = self.temp(node, TempKind::Ret);
                     self.merge_receiver(value, Some(ReceiverClass::static_object(object)));
                     return Some(value);
@@ -1913,6 +2325,7 @@ impl<'a> Lowerer<'a> {
                             false,
                             None,
                         );
+                        self.record_rest_parameter(param, var);
                         if let Some(name) = &name {
                             scope.insert(name.clone(), Binding::Value(var));
                         }
@@ -1920,6 +2333,13 @@ impl<'a> Lowerer<'a> {
                     }
                     self.fn_params.insert(fn_id, created);
                 } else {
+                    if self.interop.track_writes {
+                        for ((param, _), (_, var)) in
+                            collect::parameter_nodes(node).into_iter().zip(&params)
+                        {
+                            self.record_rest_parameter(param, *var);
+                        }
+                    }
                     for (name, var) in params {
                         if let Some(name) = name {
                             scope.insert(name, Binding::Value(var));
@@ -1955,6 +2375,12 @@ impl<'a> Lowerer<'a> {
                 if node.kind() != "arrow_function" {
                     self.current_class = None;
                 }
+                for (param, name) in collect::parameter_nodes(node) {
+                    if name.is_none() {
+                        self.declare_pattern(collect::parameter_pattern(param), self.fn_scope);
+                    }
+                }
+                self.parameter_initializers(node);
                 self.lower_body(body);
                 self.fn_scope = saved_fn_scope;
                 self.current_fn = saved_fn;
@@ -2045,7 +2471,7 @@ impl<'a> Lowerer<'a> {
                     _ => Some(Callee::External(name)),
                 }
             }
-            "member_expression" => self.read_member(function),
+            "member_expression" => self.read_member(function, true),
             "parenthesized_expression"
             | "non_null_expression"
             | "as_expression"
@@ -2064,11 +2490,22 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn read_member(&mut self, node: Node<'_>) -> Option<Callee> {
-        let object = node.child_by_field_name("object")?;
-        let property = self.text(node.child_by_field_name("property")?);
-        let member = self.resolve_member(object, &property)?;
-        if matches!(member, Callee::Direct(id) if self.getters.contains(&id)) {
+    fn read_member(&mut self, node: Node<'_>, is_call: bool) -> Option<Callee> {
+        if let Some(var) = self.global_load(node).or_else(|| self.read_storage(node)) {
+            return Some(Callee::Indirect(var));
+        }
+        if !is_call && self.interop.track_writes {
+            if let Some(var) = self.member_object(node) {
+                return Some(Callee::Indirect(var));
+            }
+        }
+        let member = self.resolve_member(node, is_call)?;
+        if matches!(member, Callee::Direct(id) if self.getters.contains(&id))
+            || matches!(
+                member,
+                Callee::Member(_, _, interop::MemberFallback::GetterRead(_))
+            )
+        {
             let result = self.temp(node, TempKind::Ret);
             self.record_call(
                 node,
@@ -2083,29 +2520,69 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn resolve_member(&mut self, object: Node<'_>, property: &str) -> Option<Callee> {
+    fn member_object(&mut self, node: Node<'_>) -> Option<VarId> {
+        let symbol = self.indexed_symbol_expression(node).filter(|symbol| {
+            matches!(
+                symbol.kind,
+                EcmaSymbolKind::Class | EcmaSymbolKind::Namespace
+            )
+        })?;
+        Some(self.symbol_object_value(symbol, node))
+    }
+
+    fn resolve_member(&mut self, node: Node<'_>, is_call: bool) -> Option<Callee> {
+        let object = node.child_by_field_name("object")?;
+        let property = self.text(node.child_by_field_name("property")?);
+        let property = property.as_str();
         if object.kind() == "this" {
             if let Some(class) = &self.current_class {
-                return Some(self.member_by_path(
-                    self.current_unit,
-                    class,
-                    property,
-                    self.static_this,
-                ));
+                let fallback =
+                    self.member_by_path(self.current_unit, class, property, self.static_this);
+                if let Some(var) = self
+                    .this_var
+                    .filter(|_| self.should_defer_member(is_call, Some(&fallback)))
+                {
+                    return Some(self.deferred_member(
+                        var,
+                        object,
+                        property,
+                        is_call,
+                        Some(fallback),
+                    ));
+                }
+                return Some(fallback);
             }
+        }
+        if let Some(var) = self.read_storage(object) {
+            return Some(self.resolve_value_member(var, node, object, property, is_call));
         }
         if let Some(symbol) = self.symbol_expression(object) {
             if matches!(
                 symbol.kind,
                 EcmaSymbolKind::Class | EcmaSymbolKind::Namespace
             ) {
-                return Some(self.member_callee(&symbol, property, true));
+                let fallback = self.member_callee(&symbol, property, true);
+                if self.should_defer_member(is_call, Some(&fallback)) {
+                    let observed = self
+                        .indexed_symbol_expression(object)
+                        .filter(|s| s == &symbol);
+                    let var = if let Some(symbol) = observed {
+                        self.symbol_object_value(symbol, object)
+                    } else {
+                        self.temp(object, TempKind::Ret)
+                    };
+                    return Some(self.deferred_member(
+                        var,
+                        object,
+                        property,
+                        is_call,
+                        Some(fallback),
+                    ));
+                }
+                return Some(fallback);
             }
-            if let Some(class) = self
-                .symbol_value(&symbol)
-                .and_then(|var| self.receiver_class(var))
-            {
-                return Some(self.member_callee(&class.symbol, property, class.static_side));
+            if let Some(var) = self.symbol_value(&symbol) {
+                return Some(self.resolve_value_member(var, node, object, property, is_call));
             }
         }
         if object.kind() == "identifier" {
@@ -2126,18 +2603,8 @@ impl<'a> Lowerer<'a> {
                 return Some(Callee::External(name));
             }
         }
-        let loaded = self.napi_load(object);
         if let Some(var) = self.expr(object) {
-            if let Some(module) = loaded.as_ref().or_else(|| self.napi_modules.get(&var)) {
-                return Some(Callee::napi(
-                    format!("@ohos.{module}#{property}"),
-                    module,
-                    property,
-                ));
-            }
-            if let Some(class) = self.receiver_class(var) {
-                return Some(self.member_callee(&class.symbol, property, class.static_side));
-            }
+            return Some(self.resolve_value_member(var, node, object, property, is_call));
         }
         Some(Callee::External(format!(
             "{}.{property}",
@@ -2145,31 +2612,163 @@ impl<'a> Lowerer<'a> {
         )))
     }
 
-    fn napi_load(&self, node: Node<'_>) -> Option<String> {
-        let function = node.child_by_field_name("function")?;
-        if node.kind() != "call_expression"
-            || function.kind() != "identifier"
-            || self.text(function) != "requireNapi"
-            || self.lookup("requireNapi").is_some()
+    fn resolve_value_member(
+        &mut self,
+        var: VarId,
+        node: Node<'_>,
+        object: Node<'_>,
+        property: &str,
+        is_call: bool,
+    ) -> Callee {
+        let class = self.receiver_class(var);
+        let mut fallback =
+            class.map(|class| self.member_callee(&class.symbol, property, class.static_side));
+        if self.interop.track_writes {
+            if let (Some(Callee::Indirect(field)), Some(class)) =
+                (fallback.as_ref(), class.filter(|class| class.static_side))
+            {
+                fallback = Some(Callee::Indirect(self.guard_storage_read(
+                    object,
+                    *field,
+                    Some(var),
+                    class.symbol.clone(),
+                    property.to_owned(),
+                )));
+            }
+        }
+        if self.should_defer_member(is_call, fallback.as_ref()) {
+            return self.deferred_member(var, object, property, is_call, fallback);
+        }
+        if !is_call
+            && self.interop.track_writes
+            && matches!(fallback, None | Some(Callee::External(_)))
         {
+            return Callee::Indirect(self.member_projection(node, var));
+        }
+        fallback.unwrap_or_else(|| Callee::External(format!("{}.{property}", self.text(object))))
+    }
+
+    fn should_defer_member(&self, is_call: bool, fallback: Option<&Callee>) -> bool {
+        (is_call && self.interop.active(self.current_unit))
+            || self.interop.track_writes
+                && matches!(fallback, Some(Callee::Direct(id)) if is_call || self.getters.contains(id))
+    }
+
+    fn deferred_member(
+        &self,
+        var: VarId,
+        object: Node<'_>,
+        property: &str,
+        is_call: bool,
+        fallback: Option<Callee>,
+    ) -> Callee {
+        use interop::MemberFallback;
+        let fallback = match fallback {
+            Some(Callee::Direct(id)) if self.getters.contains(&id) => {
+                if is_call {
+                    MemberFallback::Getter(id, self.span(object))
+                } else {
+                    MemberFallback::GetterRead(id)
+                }
+            }
+            Some(Callee::Direct(id)) => MemberFallback::Direct(id),
+            Some(Callee::Indirect(var)) => MemberFallback::Indirect(var),
+            Some(Callee::External(name)) => MemberFallback::External(Some(name)),
+            None => MemberFallback::External(None),
+            _ => unreachable!("ordinary member lookup returned an interop callee"),
+        };
+        Callee::Member(var, property.into(), fallback)
+    }
+
+    fn napi_load(&self, node: Node<'_>) -> Option<interop::Load> {
+        if node.kind() != "call_expression" {
             return None;
         }
+        let function = node.child_by_field_name("function")?;
+        let global = self.global_property(function);
+        let loader = if let Some(name) = global.as_deref() {
+            interop::loader_name(name)?
+        } else {
+            let name = self.text(function);
+            if function.kind() != "identifier" || self.lookup(&name).is_some() {
+                return None;
+            }
+            interop::loader_name(&name)?
+        };
         let arguments = node.child_by_field_name("arguments")?;
         let mut cursor = arguments.walk();
-        let mut args = arguments
+        let args: Vec<_> = arguments
             .named_children(&mut cursor)
-            .filter(|node| !node.is_extra());
-        let name = args.next()?;
-        if args.next().is_some() || name.kind() != "string" {
+            .filter(|node| !node.is_extra())
+            .collect();
+        let name = match args.as_slice() {
+            [name] => *name,
+            [name, mode]
+                if (loader == "requireNapiPreview"
+                    || (loader == "requireNapi" && global.is_some()))
+                    && matches!(mode.kind(), "true" | "false") =>
+            {
+                *name
+            }
+            _ => return None,
+        };
+        if name.kind() != "string" {
             return None;
         }
         let name = self.text(name);
-        let module = name.get(1..name.len().checked_sub(1)?)?;
-        (!module.is_empty()
-            && module
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.')))
-        .then(|| module.to_owned())
+        let raw = name.get(1..name.len().checked_sub(1)?)?;
+        let module = match loader {
+            "require" => raw.rsplit('/').next()?.strip_suffix(".node")?,
+            "requireNapiPreview" => raw
+                .strip_suffix(".so")
+                .map(|stem| stem.strip_prefix("lib").unwrap_or(stem))
+                .unwrap_or(raw),
+            _ => raw,
+        };
+        let filename =
+            loader == "require" || (loader == "requireNapiPreview" && raw.ends_with(".so"));
+        if module.is_empty()
+            || !module.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'_' | b'.')
+                    || (filename && byte == b'-')
+            })
+        {
+            return None;
+        }
+        let node_path = if loader == "require" {
+            let path = Path::new(raw);
+            // A bare request uses Node's package lookup, not the caller's directory.
+            if raw.contains('\\')
+                || !(path.is_absolute() || raw.starts_with("./") || raw.starts_with("../"))
+            {
+                return None;
+            }
+            let directory = self.units[self.current_unit].path.parent()?;
+            Some(trace_ir::resolve_against(directory, path))
+        } else {
+            None
+        };
+        Some(interop::Load {
+            loader,
+            node_path,
+            module: module.to_owned(),
+        })
+    }
+
+    fn global_property(&self, node: Node<'_>) -> Option<String> {
+        let property = self.global_property_spelling(node)?;
+        self.lookup("globalThis").is_none().then_some(property)
+    }
+
+    fn global_property_spelling(&self, node: Node<'_>) -> Option<String> {
+        if node.kind() != "member_expression" {
+            return None;
+        }
+        let base = unwrap_value(node.child_by_field_name("object")?);
+        let property = node.child_by_field_name("property")?;
+        (base.kind() == "identifier" && self.text(base) == "globalThis")
+            .then(|| self.text(property))
     }
 
     fn symbol_expression(&self, node: Node<'_>) -> Option<SymbolRef> {
@@ -2187,6 +2786,127 @@ impl<'a> Lowerer<'a> {
             _ => None,
         }?;
         Some(self.static_symbol(symbol, false))
+    }
+
+    // Declaration bindings carry an identity. Value bindings can only offer a
+    // receiver hint, which must be checked against their inputs and writes.
+    fn indexed_symbol_expression(&self, node: Node<'_>) -> Option<SymbolRef> {
+        let node = unwrap_value(node);
+        match node.kind() {
+            "identifier" => match self.lookup(&self.text(node))? {
+                Binding::Symbol(symbol) => Some(symbol),
+                _ => None,
+            },
+            "member_expression" | "subscript_expression" => {
+                let base = self.indexed_symbol_expression(node.child_by_field_name("object")?)?;
+                self.namespace_member(&base, &self.member_write_name(node)?, false)
+            }
+            _ => None,
+        }
+    }
+
+    fn value_storage(&self, node: Node<'_>) -> Option<VarId> {
+        let node = unwrap_value(node);
+        match node.kind() {
+            "identifier" => match self.lookup(&self.text(node))? {
+                Binding::Symbol(symbol) => self.symbol_value(&symbol),
+                binding => binding.variable(),
+            },
+            "member_expression" | "subscript_expression" => {
+                let object = unwrap_value(node.child_by_field_name("object")?);
+                self.member_storage(node, object).map(|(field, _, _)| field)
+            }
+            _ => None,
+        }
+    }
+
+    fn member_storage(
+        &self,
+        node: Node<'_>,
+        object: Node<'_>,
+    ) -> Option<(VarId, SymbolRef, String)> {
+        let property = self.member_write_name(node)?;
+        let owner = if object.kind() == "this" && self.static_this {
+            SymbolRef {
+                module: self.current_unit,
+                path: self.current_class.clone()?,
+                kind: EcmaSymbolKind::Class,
+            }
+        } else {
+            self.symbol_expression(object)?
+        };
+        let field = if owner.kind == EcmaSymbolKind::Class {
+            let path = format!("{}.{property}", owner.path);
+            self.static_fields[owner.module].get(&path).copied()
+        } else {
+            self.symbol_value(&self.namespace_member(&owner, &property, false)?)
+        }?;
+        Some((field, owner, property))
+    }
+
+    fn read_storage(&mut self, node: Node<'_>) -> Option<VarId> {
+        if !self.interop.track_writes {
+            return None;
+        }
+        let node = unwrap_value(node);
+        let Some(object) = node.child_by_field_name("object").map(unwrap_value) else {
+            return self.value_storage(node);
+        };
+        let (field, owner, property) = self.member_storage(node, object)?;
+        let receiver = if object.kind() == "this" {
+            Some(
+                self.this_var
+                    .unwrap_or_else(|| self.symbol_object_value(owner.clone(), object)),
+            )
+        } else if let Some(symbol) = self
+            .indexed_symbol_expression(object)
+            .filter(|symbol| symbol == &owner)
+        {
+            Some(self.symbol_object_value(symbol, object))
+        } else if object.kind() == "identifier" {
+            self.value_storage(object)
+        } else {
+            None
+        };
+        Some(self.guard_storage_read(node, field, receiver, owner, property))
+    }
+
+    // The ordinary graph keeps the modeled field value. Native provenance
+    // requires the object to agree with the field's owner after lowering.
+    fn guard_storage_read(
+        &mut self,
+        node: Node<'_>,
+        field: VarId,
+        receiver: Option<VarId>,
+        owner: SymbolRef,
+        property: String,
+    ) -> VarId {
+        let result = self.temp(node, TempKind::Ret);
+        self.copy_value(result, field);
+        if let Some(receiver) = receiver {
+            self.interop.storage_reads.insert(
+                result,
+                interop::StorageRead {
+                    receiver,
+                    owner,
+                    property,
+                },
+            );
+        } else {
+            self.interop.unknown_values.insert(result);
+        }
+        result
+    }
+
+    fn symbol_object_value(&mut self, symbol: SymbolRef, node: Node<'_>) -> VarId {
+        if let Some(&var) = self.interop.symbol_objects.get(&symbol) {
+            return var;
+        }
+        let var = self.temp(node, TempKind::Ret);
+        self.merge_receiver(var, Some(ReceiverClass::static_object(symbol.clone())));
+        self.interop.object_symbols.insert(var, symbol.clone());
+        self.interop.symbol_objects.insert(symbol, var);
+        var
     }
 
     fn runtime_symbol(&self, name: &str) -> Option<SymbolRef> {
@@ -2390,12 +3110,6 @@ impl<'a> Lowerer<'a> {
             .find_map(|scope| scope.get(name).cloned())
     }
 
-    fn bind_var(&mut self, name: &str, var: VarId) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_owned(), Binding::Value(var));
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn make_variable(
         &mut self,
@@ -2460,12 +3174,16 @@ impl<'a> Lowerer<'a> {
     }
 
     fn external(&mut self, name: &str, node: Node<'_>) -> FnId {
+        self.external_at(name, self.current_unit, self.span(node))
+    }
+
+    fn external_at(&mut self, name: &str, unit: usize, span: Span) -> FnId {
         if let Some(&id) = self.externals.get(name) {
             return id;
         }
-        let module_key = self.units[self.current_unit].module_key.clone();
-        let file = self.units[self.current_unit].file;
-        let span = self.span(node);
+        let module_key = self.units[unit].module_key.clone();
+        let file = self.units[unit].file;
+
         let internal = format!("ecma:external#{name}");
         let id = self.program.symbols.alloc_fn_id();
         let id = make_function(
@@ -2521,6 +3239,7 @@ impl<'a> Lowerer<'a> {
 struct CallArguments {
     vars: Vec<(u32, VarId)>,
     functions: Vec<(u32, FnId)>,
+    spread: Option<interop::SpreadArguments>,
 }
 
 fn is_closure(kind: &str) -> bool {
@@ -2536,6 +3255,7 @@ enum Callee {
     Indirect(VarId),
     External(String),
     Napi(String, EcmaNapiMember),
+    Member(VarId, String, interop::MemberFallback),
 }
 
 impl Callee {
@@ -2662,6 +3382,22 @@ fn make_function(
     program.symbols.add_function(function)
 }
 
+fn unwrap_value(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "non_null_expression"
+            | "satisfies_expression"
+    ) {
+        let Some(inner) = first_expression(node) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
 fn first_expression(node: Node<'_>) -> Option<Node<'_>> {
     node.named_children(&mut node.walk())
         .find(|child| !child.is_extra())
@@ -2706,6 +3442,66 @@ fn find_callable(root: Node<'_>, start_byte: usize) -> Option<(Node<'_>, Node<'_
         node = node.parent()?;
     }
     None
+}
+
+thread_local! {
+    static ARKTS_PARSER: RefCell<Parser> = RefCell::new({
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_arkts::LANGUAGE.into())
+            .expect("load ArkTS grammar");
+        parser
+    });
+}
+
+struct ParsedEcmaSource {
+    tree: tree_sitter::Tree,
+    native_ranges: Vec<std::ops::Range<usize>>,
+    package: Option<String>,
+}
+
+/// Parse one module with offset-preserving normalization. Trees are dropped
+/// after declaration collection and re-parsed during lowering instead of
+/// keeping all module trees alive together.
+fn parse_ecma_source(
+    language: trace_ir::Language,
+    source: &str,
+    path: &Path,
+) -> Result<ParsedEcmaSource, String> {
+    let package = (language == trace_ir::Language::ArkTs)
+        .then(|| normalize::package_header(source))
+        .flatten();
+    let masked = package.as_ref().map(|(_, range)| {
+        let mut text = source.as_bytes().to_vec();
+        for byte in &mut text[range.clone()] {
+            if !matches!(*byte, b'\r' | b'\n') {
+                *byte = b' ';
+            }
+        }
+        String::from_utf8(text).expect("package masking preserves UTF-8")
+    });
+    let parser_input = masked.as_deref().unwrap_or(source);
+    ARKTS_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        let mut tree = parser
+            .parse(parser_input, None)
+            .ok_or_else(|| format!("parse {}", path.display()))?;
+        let mut native_ranges = Vec::new();
+        if language == trace_ir::Language::ArkTs && tree.root_node().has_error() {
+            let normalized = normalize::normalize(parser_input, &tree);
+            if !normalized.native_ranges.is_empty() {
+                tree = parser
+                    .parse(&normalized.text, None)
+                    .ok_or_else(|| format!("parse {}", path.display()))?;
+                native_ranges = normalized.native_ranges;
+            }
+        }
+        Ok(ParsedEcmaSource {
+            tree,
+            native_ranges,
+            package: package.map(|(name, _)| name),
+        })
+    })
 }
 
 fn parse_errors(root: Node<'_>) -> (usize, u32) {

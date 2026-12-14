@@ -291,6 +291,125 @@ diagnostics. For example, `@ohos.hidebug#default.getPss` linked to
 `OHOS::HiviewDFX::GetPss` at the registration in `napi_hidebug.cpp`.
 See [NAPI matching rules and demo](ECMA.md#napi-linking-demo).
 
+### ArkCompiler Runtime Core bridge checks
+
+The runtime checkout was `ab549d396ff023147fe0c368244885d8d21927a0`.
+The release ECMA run on Linux with eight requested jobs indexed 27,411 modules
+and solved 278,523 edges. It indexed 25,169 `.ats` modules and recorded 1,446
+explicit native declarations. At Pathologist `8807bb80`, the same checkout
+produced 2,242 modules, 39,093 edges and 15 native declarations. The two
+runs cover different input sets. The expanded run recorded 10,310 ECMA
+diagnostic rows and reached its solver fixpoint.
+
+A focused mixed run used unmodified copies of `Intl.ats`,
+`intl_display_names.cpp`, `example_lib.ets`, `example_lib.cpp`,
+`EtsRuntime.ts`, and `ets_vm_plugin.cpp`. It used the runtime ANI headers,
+Node 22 headers and declaration-only dependency roots. A compilation database
+assigned the NAPI plugin to `libets_interop_js_napi.so`. The resulting
+catalog had three ANI registration sites and one NAPI site, including
+`Intl.DisplayNames.ofNative → StdCoreIntlDisplayNamesOf`,
+`nativeTestFunction → NativeTestFunc`, and
+`Panda.createRuntime → CreateRuntimeViaAni`. Standalone snapshots of the same
+inputs recreated all four sites after their scratch source directory was
+moved. This check covers those registration forms under that configuration.
+See [independent snapshots](ECMA.md#link-independent-snapshots).
+
+### Lightweight Runtime Core check
+
+On 2026-12-15, Runtime Core `ab549d396f` passed the
+[stage one check](PIPELINE_MIGRATION.md#stage-one-acceptance) with a Linux
+debug CLI. The script copies the plugin and its `BUILD.gn`, the NumberFormat
+implementation and `Intl.ats`, `InteropRunner.js` and the JS and ArkTS files
+from `load_sdk_class`. No system or Node include roots, runtime SDK,
+compilation database or explicit link commands were supplied.
+
+| Measurement | ANI | NAPI |
+| --- | ---: | ---: |
+| Observed registration calls or exported initializers | 2 | 1 |
+| Accepted tables or nonempty descriptor sets | 2 | 1 |
+| Resolved native entries | 16 of 16 | 7 of 9 |
+| Matched managed endpoints | 16 of 48 | 3 of 4 |
+| Registration sites in each catalog | 16 | 3 |
+
+The other ANI candidates include unrelated methods in `Intl.ats`. The
+plugin publishes two value descriptors alongside seven methods. JS uses
+`createRuntime`, `getClass` and `getFunction` on this plugin. The helper
+library is absent. Both source and offline linking recovered the same
+endpoints and descriptor coordinates. Each ECMA graph also contained one
+call from `runTest` to the ArkTS definition of `test_load_hashmap`.
+The latter is a use of a returned function and adds no native registration.
+
+A separate small comparison used debug CLIs built from `master` at
+`8807bb80` and the stage one implementation. It used the first five files
+above, with `Intl.ats` named `Intl.ets` so both revisions discover it,
+plus 100 standalone C++ files with ten pairs of directly calling functions
+each and 100 JS files with ten functions calling an unknown receiver each.
+Both runs used `--ecma-all --jobs 1`, fresh bundles, `RAYON_NUM_THREADS=2`,
+`MALLOC_ARENA_MAX=2` and a 1 GiB virtual address limit. Across three
+runs per build, median peak RSS from GNU time was 55,336 KiB on master and
+57,272 KiB on stage one (+3.5%). Both indexed 102 ECMA modules and 1,461
+ECMA edges. Native functions increased from 2,163 to 2,164 and native edges
+from 1,313 to 1,314 with the modeled registrar. The catalogs contained
+zero and 18 registrations respectively. This sample does not measure
+whole-checkout memory. A separate whole-tree attempt with a partial
+compilation database and an explicit link command was stopped for memory
+pressure. Explicit image selection retains lowered units until target
+merging and is outside this check.
+
+### Missing Node header experiment
+
+On Runtime Core `ab549d396f`, a Linux release build of Trace (binary SHA-256 prefix 969dd0707d7e4570)
+analyzed unmodified copies of two files under `static_core`:
+
+- `plugins/ets/runtime/interop_js/ets_vm_plugin.cpp`
+- `tests/vm-benchmarks/src/vmb/resources/hap/EtsRuntime.ts`
+
+Each run used `trace analyze DIR --ecma-all --bundle OUT` in a fresh output
+directory. The C++20 compile entry supplied `-I/usr/include` and the runtime
+include roots `static_core`, `plugins/ets/runtime`, `plugins/ets/runtime/ani`,
+`plugins/ets/stdlib/native/core` and `plugins/ets/runtime/interop_js` (the
+last four relative to `static_core`). The image column indicates whether
+the compilation database also linked the plugin object to
+`libets_interop_js_napi.so`. Only one header provider was selected per run.
+
+| Header provider | Image | NAPI edges | Bridge diagnostics |
+| --- | --- | ---: | --- |
+| Missing | Yes | 0 | None |
+| Temporary macro only | Yes | 1 | None |
+| Temporary macro and declarations | Yes | 1 | None |
+| Temporary macro and declarations | No | 0 | Module identity or initializer unavailable |
+| Node 22.21.1 SDK | No | 0 | Module identity or initializer unavailable |
+| Node 22.21.1 SDK | Yes | 1 | None |
+
+For the macro-only case a temporary `node_api.h` on the include path held
+the following analysis model. The second model also supplied opaque
+`napi_env` and `napi_value` handles, a forward declaration for
+`napi_property_descriptor` and a prototype for `napi_define_properties`.
+
+```c++
+#define NAPI_MODULE(name, init) extern "C" napi_value napi_register_module_v1(napi_env env, napi_value exports) { return init(env, exports); }
+```
+
+All three successful cases selected `Panda.createRuntime` →
+`ark::ets::interop::js::CreateRuntimeViaAni` (definition line 269),
+owner `ets_interop_js_napi` and descriptor line 339. Repeating those three
+runs without the five runtime include roots yielded the same bridge.
+The counts describe this pair of files and the mixed catalog only. The
+temporary include directory simulated the expansion.
+
+The subsequent automatic model check used the same two files and removed
+the runtime include roots. With the plugin image configured, one and four
+jobs and the canonical system-header option all recovered the SDK endpoint
+and descriptor at line 339, column 9. The model diagnostic identifies the
+invocation at line 352. Removing image metadata yielded zero NAPI edges.
+Offline linking after moving the source directory reproduced the edge and
+diagnostic. Ordinary C++ analysis without bridge collection produced no
+modeled entry point. A release run on the six-file Runtime Core sample above
+with runtime include paths and plugin image metadata, omitting the Node SDK
+include path, recovered three ANI sites and one NAPI site. Its sole bridge
+diagnostic recorded the modeled invocation.
+[Automatic registration recovery](ECMA.md#missing-node-headers)
+
 ### Grammar coverage
 
 The pinned checkout contains 195 ArkTS files, 33 TypeScript files and 47
@@ -620,7 +739,7 @@ to an external free function, so the exported default and canonical graphs
 had no `AppSchedulerHost::HandleScheduleAbilityStage ->
 MainThread::ScheduleAbilityStage` edge.
 
-`trace-merge` could recover the edge from the exported linking facts even on
+The native linker could recover the edge from the exported linking facts even on
 a single input: merging the pre-change database restored the same 39
 `AppSchedulerHost::Handle* -> MainThread::*` edges. It did so only as call
 edges, after the solver had run. Lowering now adds a recognized binder
@@ -1535,14 +1654,14 @@ each statement that used them. On the pinned corpora this cost:
 | Ability runtime database | 241 MB | 435 MB | 254 MB |
 | Camera database | 67 MB | 122 MB | 71 MB |
 | Ability runtime export phase | 35.8 s | 49.4 s | 37.7 s |
-| `trace-merge` of the two | 25.3 s | 81.4 s | 29.0 s |
+| the native linker of the two | 25.3 s | 81.4 s | 29.0 s |
 | Merged database | 132 MB | 271 MB | 150 MB |
 
 Measured on an 8-core, 11 GiB machine with `--jobs 8`, one analysis per
 corpus; the merge shows the slower of two rounds (v9 78.5 and 81.4 s, this
 change 28.6 and 29.0 s). Peak resident set
 size did not move: analysis peaks at 1.67 GB in every version, set by indexing,
-and `trace-merge` at 0.57 GB. The growth was in the database written and in
+and the native linker at 0.57 GB. The growth was in the database written and in
 export and merge time.
 
 With `--full-export --sequencing`, Camera falls from 171 to 98 MB, HiView from
@@ -1580,7 +1699,7 @@ The change:
   `link_dispatch_queries`) are single-table views that overlay the rewritten
   columns, and the readers of the others select every ordering column or
   look rows up by key. A plan test fails on `MATERIALIZE` for the statements
-  `trace-merge`, `read_cfgs` and slicing run on the complete graph.
+  the native linker, `read_cfgs` and slicing run on the complete graph.
 
 ### Readers
 
@@ -5022,7 +5141,7 @@ relation it reports is `may_both`, not `may_precede`: the macro's
 `do { ... } while (0)` is kept as a loop with a back edge, because constant
 conditions are not folded.
 
-**`trace-merge`.** Merging the three corpus databases:
+**the native linker.** Merging the three corpus databases:
 
 | Inputs | Wall | Peak RSS | Output bytes | Marker | Graphs / events |
 |---|---:|---:|---:|---|---:|
@@ -5340,7 +5459,7 @@ Their combined command time in the final pass is 3.49 → 3.10 s (indicative).
 Source-position lookup checks the file before fetching dictionary text for
 multiline-expression tests. Regression tests cover sharing across all nine
 relations, empty/Unicode/quoted text, duplicate operation rows, insertion-order
-determinism across job counts, both detail modes, v7/v8 merger inputs, and
+determinism across job counts, both detail modes, v7/v8 linker inputs, and
 read-only editor snapshots. The initial workspace suite passed all 2,183 tests.
 
 The views use scalar dictionary lookups. Query-plan regressions verify indexed
@@ -5419,7 +5538,7 @@ python3 scripts/test_compare_slice_outputs.py
 ```
 
 Review follow-up validation: all 2,185 workspace tests and these 21 Python tests
-pass, as does workspace Clippy with warnings denied. Merger regression coverage
+pass, as does workspace Clippy with warnings denied. Linker regression coverage
 checks formatted foreign-key errors for rowid and `WITHOUT ROWID` tables;
 schema-capability checks use actual v7 and v8 layouts. Re-running the maintained
 slice driver with the baseline reader and current v8 reader confirms identical
@@ -5695,7 +5814,7 @@ value's sources and down to its sinks, with the execution contexts (#202)
 that reach each node and a cross-context flag on edges where the value may
 change hands between threads, tasks or IPC requests. Rules:
 [Value slice](USAGE.md#value-slice-inspect-slice); CLI:
-[README.md](../README.md#trace-inspect-slice). The export adds a
+[CLI reference](../OPTIONS.md#trace-inspect-slice). The export adds a
 `flow_memory_access` table, the cells each load and store reaches read off
 the converged points-to sets (or a cell-less row when none is recorded), a
 call through a pointer field (`cb_->OnError()`) records a read of the field,
@@ -6011,7 +6130,7 @@ included, is identical at `--jobs 1` and `--jobs 8`.
 
 **Decision: stored in every export mode.** The table costs at most 32 KiB
 (0.045%) on these corpora, so it is written by the minimal export rather
-than computed at query time, as an additive v7 table. `trace-merge` carries
+than computed at query time, as an additive v7 table. The native linker carries
 the rows into a merged database with remapped ids. `scripts/eval_check.py`
 passes its 99 checks with the expectations unchanged.
 
@@ -6682,7 +6801,7 @@ namespace, as a forward declaration there would; the rules, and what is not
 guessed, are in [CXX.md](CXX.md#undeclared-receiver-classes).
 Fixture: `tests/fixtures/cpp_undeclared_receiver/`; the merge relink is
 covered by `test_undeclared_receiver_member_call_relinks_to_defining_repo`
-in `crates/trace-merge/tests/merge_test.rs`.
+in `crates/trace-cli/tests/it/link_native.rs`.
 
 Member-call sites (`call_sites.is_direct = 0`) with no row in `call_edges`,
 default options (`--jobs 8`, pinned corpora of `scripts/eval_expected.json`
@@ -6705,7 +6824,7 @@ On `ability_ability_runtime` the most frequent new externals are
 the namespace the type is written in, so `MessageParcel` is
 `OHOS::AAFwk::MessageParcel` in one component and
 `OHOS::AppExecFwk::MessageParcel` in another, as a forward declaration in
-each would be; `trace-merge` relinks those whose namespace is the defining
+each would be; the native linker relinks those whose namespace is the defining
 one. What remains without an edge is gmock `EXPECT_CALL(...)` chains, calls
 chained on a call result (`want.GetElement().GetAbilityName()`) and
 `remote->SendRequest` (a `sptr<IRemoteObject>` whose argument the tree does
@@ -8704,7 +8823,7 @@ run-to-run spread of either side. No repeatable slowdown to investigate.
 On macOS `trace analyze` now runs under libmalloc's space-efficient mode by
 re-executing itself once with `MallocSpaceEfficient=1`; the policy (what is
 respected, how to keep the default allocator, `mimalloc` builds) is in the
-[README](../README.md#trace-analyze), and a host of the C API sets the
+[CLI reference](../OPTIONS.md#trace-analyze), and a host of the C API sets the
 variable itself ([CAPI.md](CAPI.md#peak-memory-on-macos)).
 
 Why: indexing frees each translation unit's IR right after the ordered merge
@@ -17595,7 +17714,7 @@ The shared deferred schema adds
 minimal and full exports, so the existing owner query can seek definitions in
 the selected file. Schema version 7 and all row layouts are retained. Index and
 older-export compatibility rules are documented in
-[presentation metadata](SQLITE_SCHEMA.md#source-level-presentation-metadata-v7).
+[presentation metadata](SQLITE_SCHEMA.md#source-level-presentation-metadata-v7-and-later).
 
 ### Release reproduction
 
@@ -19633,9 +19752,9 @@ Reproduction (build both revisions separately before timing):
 
 ```bash
 cargo test --workspace
-cargo build --release -p trace-cli -p trace-merge
+cargo build --release -p trace-cli
 python3 scripts/eval_check.py --outdir eval-final
-./target/release/trace-merge eval-final/eval_check_camera.db -o camera-merged.db
+./target/release/trace merge eval-final/eval_check_camera.db -o camera-merged.db
 ./target/release/trace analyze ~/multimedia_media_library \
   --jobs 8 --ignore-logging -o media-final.db
 python3 scripts/bench_receiver_recovery.py \
@@ -19768,12 +19887,12 @@ The clean source checkouts were media library
 includes, or compilation commands. Reproduction after a release build:
 
 ```bash
-cargo build --release -p trace-cli -p trace-merge
+cargo build --release -p trace-cli
 target/release/trace analyze ~/multimedia_media_library --jobs 8 \
   --ignore-logging -o /tmp/media-cross-ipc-final.db
 target/release/trace analyze ~/distributeddatamgr_data_share --jobs 8 \
   --ignore-logging -o /tmp/datashare-cross-ipc-final.db
-target/release/trace-merge /tmp/media-cross-ipc-final.db \
+target/release/trace merge /tmp/media-cross-ipc-final.db \
   /tmp/datashare-cross-ipc-final.db -o /tmp/media-cross-ipc-merged-current.db
 ```
 
@@ -19791,7 +19910,7 @@ OHOS::Media::MediaLibraryManager::OpenAsset
 ```
 
 All other edges shown are `direct`; the IPC edge has no source call-site ID.
-Both input solvers converge. The merger adds 13 IPC bridges and 5527 member
+Both input solvers converge. The linker adds 13 IPC bridges and 5527 member
 edges beyond ordinary external-symbol relinking. The result has 53,935
 functions and 272,807 edges: 167,853 direct, 1136 indirect, 100,881 external,
 2842 ambiguous and 95 IPC. Those totals include the framework repository and
@@ -19806,7 +19925,7 @@ calls; original intra-repository edges remain authoritative. Alternatives
 of one source invocation share a source-site identity, avoiding repeated
 new edges when the source already has CHA alternatives. Matching and limits
 are specified in [cross-repository linking](ANALYSIS.md#invariants-and-linking-rules)
-and the [optional metadata contract](SQLITE_SCHEMA.md#merger-inputs-and-output).
+and the [optional metadata contract](SQLITE_SCHEMA.md#native-linker-inputs-and-output).
 
 | Tradeoff | Framework-summary branch | Cross-repository branch |
 |---|---|---|
@@ -19828,9 +19947,9 @@ more elaborate compact dictionary encoding. One warm optimized merge took
 5.06 seconds and 525,684 KiB peak RSS on this host, measured with
 `/usr/bin/time`; this is a single-run measurement, not a portable benchmark.
 
-Validation: 2471 workspace tests pass; all 49 merger integration tests pass
+Validation: 2471 workspace tests pass; all 49 linker integration tests pass
 after the lookup-cache optimization; all 106 pinned-corpus checks pass;
-Clippy with warnings denied and formatting/whitespace checks pass. Merger
+Clippy with warnings denied and formatting/whitespace checks pass. Linker
 regressions cover split client/dispatcher/provider inputs, staged merges,
 overload/nonvirtual/final behavior, IPC across images, ordinary member
 visibility, `--no-ipc`, legacy facts, and rejection of unsupported metadata
@@ -19943,7 +20062,7 @@ receiver classes, origins and JSON type shapes share the existing string
 pool. Equal dispatch queries share a single record. Function names and
 `is_defined` come from the existing functions table; callers come from the
 existing call-sites projection. Fact ordinals retain traversal order.
-The authoritative layout is [Linking metadata](SQLITE_SCHEMA.md#merger-inputs-and-output).
+The authoritative layout is [Linking metadata](SQLITE_SCHEMA.md#native-linker-inputs-and-output).
 
 Fresh analyses use the same source revisions and options as the comparison
 above. One warm serial run produced:
@@ -19999,7 +20118,7 @@ Validation: 2474 workspace tests, all 106 pinned-corpus checks, Clippy with
 warnings denied, and formatting/whitespace checks pass. Tests cover query,
 origin and parameter-shape deduplication, logical fact round trips, mixed
 JSON/normalized inputs and staged merges, and malformed normalized references.
-The full merger suite continues to exercise schema compatibility and output
+The full linker suite continues to exercise schema compatibility and output
 preservation on invalid inputs. Core schema v8 is unchanged; the independently
 versioned linking format advances to 2 and readers still accept version 1.
 
@@ -20016,9 +20135,9 @@ For measurements against current master after the rebase, see
 
 A separate release build of original master `609e7cb` was compared with
 `a6fde5e` using exactly the same normalized media and DataShare input databases
-from `/tmp/ipc-dedup/`. This isolates the merger; analysis and compilation
+from `/tmp/ipc-dedup/`. This isolates the linker; analysis and compilation
 are excluded. Current master had advanced to `29523e8` during the work, but
-its merger, merger dependencies and lockfile are unchanged from `609e7cb`.
+its linker, linker dependencies and lockfile are unchanged from `609e7cb`.
 The original source was archived to `/tmp/ipc-master-comparison/source` and
 built into a separate target directory, leaving the active branch untouched.
 Both binaries use the same release profile and compiler. Three warm runs
@@ -20035,10 +20154,10 @@ alternate binary order and run sequentially under `/usr/bin/time`.
 | IPC edges | 82 | 95 |
 | Reported OpenAsset-to-extension path recovered | No | Yes |
 
-In this paired comparison the current merger takes about 2.2 times as long
+In this paired comparison the current linker takes about 2.2 times as long
 (+4.24 s median), uses about 62% more peak RAM, and writes an approximately
 18% larger output. Original master ignores the optional linking metadata and
-performs ordinary symbol relinking. The current merger also reads and combines
+performs ordinary symbol relinking. The current linker also reads and combines
 declaration/dispatch facts, recovers new member targets, detects IPC pairs,
 and retains normalized facts for subsequent merges. Its output adds exactly
 5527 direct member edges and 13 IPC edges; every original-master edge remains.
@@ -20051,7 +20170,7 @@ not original master. Likewise the earlier 6.34 s deduplicated result was a
 single run; the table here reports a fresh three-run paired comparison.
 These are single-host timings with observed variation, not portable fixed
 performance guarantees. No cross-repository pointer solver runs in either
-merger.
+linker.
 
 Artifacts: `/tmp/ipc-master-comparison/` contains the original source/archive,
 release binaries, `setup.json` with binary hashes, `run.py`, `results.json`,
@@ -20124,13 +20243,13 @@ by +3.8% and CPU by
 
 ### Equal-input merge comparison
 
-Both mergers also receive exactly the same fresh current media/DataShare
+Both linkers also receive exactly the same fresh current media/DataShare
 exports, with no summary shortcuts in either input. Analysis and compilation
 are excluded. This isolates ordinary symbol relinking plus stable identities
 on master from the additional member/IPC reconstruction and retained linking
 facts on the branch.
 
-| Merger | Wall s (range) | CPU s | Peak RSS MiB |
+| Linker | Wall s (range) | CPU s | Peak RSS MiB |
 |---|---:|---:|---:|
 | Master | 5.74 (5.25–6.23) | 5.33 | 292.01 |
 | Current | 9.16 (9.13–9.34) | 8.60 | 442.49 |
@@ -20196,7 +20315,7 @@ summary edges and their associated handler evidence.
 | camera / master | 17.44 (16.91–25.51) | 52.05 | 582.91 |
 | camera / current | 17.94 (17.11–24.23) | 52.00 | 587.67 |
 
-Validation: all 2600 workspace tests pass, including all 61 merger integration
+Validation: all 2600 workspace tests pass, including all 61 linker integration
 tests. All 112 pinned-corpus checks pass; saved timed candidate exports are
 also checked against the unchanged master expectations. Clippy with warnings
 denied, formatting and whitespace checks pass. Both real-repository solvers
@@ -20220,7 +20339,7 @@ directory; archived master source/builds and excluded preliminary timings
 remain there too. Validation logs are `/tmp/trace-ipc-rebase-workspace-verified.log`,
 `/tmp/trace-ipc-rebase-eval.log` and `/tmp/trace-ipc-rebase-clippy.log`.
 
-## Cross-repository merger optimization — 2026-10-31
+## Cross-repository linker optimization — 2026-10-31
 
 The baseline is `fb76ef2`, including source-backed IPC reconstruction and
 stable edge identities. Fresh release binaries use the same Rust compiler and
@@ -20291,7 +20410,7 @@ source sites, and both outputs pass SQLite foreign-key checks. The overlapping
 case retains additional metadata/diagnostics, so its output is larger than the
 flat result despite identical graph counts.
 
-Validation: **2601 workspace tests** pass, including **62 merger integration
+Validation: **2601 workspace tests** pass, including **62 linker integration
 tests**; Clippy with warnings denied, formatting and whitespace checks pass.
 A new regression preserves an execution context whose callback edge is absent.
 The summary-rebinding regression now requires every one of two reachable
@@ -20300,19 +20419,19 @@ overlapping, legacy-schema and malformed-input regressions continue to pass.
 
 Reproduction of these historical optimization measurements uses separately
 built baseline `fb76ef2` and optimized `1677052` executables (use separate Cargo
-target directories). The latter is retained in `review-before/trace-merge`.
+target directories). The workload manifests record the archived executables.
 The current executable additionally canonicalizes facts and qualifies origins;
-its expected metadata differences are assessed in the follow-up below:
+its expected metadata differences are assessed in the follow-up below. To rerun the workloads on current versions, set `BASELINE_TRACE` and `REVIEWED_TRACE` to release CLI binaries with the same identity format. Historical commands are recorded in the archived manifests.
 
 ```bash
 python3 scripts/bench_merge.py \
-  --baseline target/benchmarks/ipc-opt/before/trace-merge \
-  --candidate target/benchmarks/ipc-opt/review-before/trace-merge \
+  --baseline "$BASELINE_TRACE" \
+  --candidate "$REVIEWED_TRACE" \
   --outdir target/benchmarks/ipc-opt/flat \
   target/benchmarks/ipc-opt/media.db target/benchmarks/ipc-opt/datashare.db
 python3 scripts/bench_merge.py \
-  --baseline target/benchmarks/ipc-opt/before/trace-merge \
-  --candidate target/benchmarks/ipc-opt/review-before/trace-merge \
+  --baseline "$BASELINE_TRACE" \
+  --candidate "$REVIEWED_TRACE" \
   --outdir target/benchmarks/ipc-opt/overlap \
   target/benchmarks/ipc-opt/flat/baseline.db target/benchmarks/ipc-opt/media.db
 ```
@@ -20326,14 +20445,14 @@ source/binary, `workspace-final.log`, `merge-final.log`, and `clippy.log`.
 
 ### Review follow-up: snapshot origins and canonical facts
 
-The final merger distinguishes independent analysis snapshots indexed at the
+The final linker distinguishes independent analysis snapshots indexed at the
 same root path, canonicalizes aliases/template bases/IDL facts, and caches
 member-recovery dependency closures. The authoritative behavior, including
 legacy origins and execution-context limits, is in the
 [linking rules](ANALYSIS.md#invariants-and-linking-rules).
 
 A fresh release executable is paired against the pre-review optimized
-executable (`1677052`, retained as `review-before/trace-merge`). The same source
+executable (`1677052`, recorded in the workload manifest). The same source
 exports are used for the flat workload. The overlap workload uses the final
 flat result plus its original media input, exercising preservation of the new
 snapshot origins. As above, each binary has one warm-up followed by three
@@ -20371,7 +20490,7 @@ input/binary hashes, comparison reports and databases are retained in
 `target/benchmarks/ipc-opt/review-flat/` and `review-overlap/`, with
 `review-graph-verification.json` in their parent.
 
-Validation: **2605 workspace tests**, including **65 merger integration tests**,
+Validation: **2605 workspace tests**, including **65 linker integration tests**,
 pass. New regressions cover equal-root snapshots in reordered, staged and
 overlapping merges with stable edge IDs; stored conflicting aliases without
 accumulation; canonical template/IDL facts; single-input implicit-member
@@ -20389,8 +20508,7 @@ the split IPC fixture. The authoritative rules and the distinction between a
 known nonvirtual declaration and an undeclared receiver's generated placeholder
 are in [linking rules](ANALYSIS.md#invariants-and-linking-rules).
 
-Fresh release binaries are paired against `e60111b`, retained in
-`target/benchmarks/ipc-opt/round2-before/trace-merge`. Both use the same fixed
+Fresh release binaries are paired against an archived build of `e60111b`. Both use the same fixed
 media/DataShare exports as above; the overlap workload uses the corrected flat
 output plus its original media input. One warm-up per binary precedes three
 serial alternating measurements, with no concurrent builds or tests. These are
@@ -20417,7 +20535,7 @@ pass and all IPC source sites remain NULL. Flat reconstruction still adds
 13 IPC bridges and 5360 member calls; overlapping its result with the original
 media input adds zero of either kind.
 
-Validation: **2614 workspace tests**, including **66 merger integration tests**,
+Validation: **2614 workspace tests**, including **66 linker integration tests**,
 pass, as do **12 Python checks**, Clippy with warnings denied, formatting and
 whitespace checks. Nine added tests cover dispatch cache order, selected
 nonvirtual/final overloads and a selected base virtual through a nearer
@@ -20426,7 +20544,7 @@ remote interface bodies without indexed overrides; legacy receiver/operator
 spellings; arrow-name export; target visibility with dependency cycles; remapped
 call ordering; and an end-to-end scoped caller with a targetless provider.
 The current release analyzer also freshly indexes all three corrected split
-IPC fixture parts, and the release merger recovers the extension-ability route.
+IPC fixture parts, and the release linker recovers the extension-ability route.
 DataShare fallback tests opt into models explicitly; their generic builder and
 the unrelated dependency-wrapper test run default analysis.
 
@@ -20435,8 +20553,8 @@ Artifacts are retained under `target/benchmarks/ipc-opt/round2-flat/` and
 reports and output databases. Their parent contains
 `round2-graph-verification.json`, the final workspace/Clippy/build logs and the
 fresh `round2-fixture/` analyses. The same `scripts/bench_merge.py` command shape
-as above reproduces each pair, using `round2-before/trace-merge` as baseline,
-`target/release/trace-merge` as candidate, and the input paths recorded in each
+as above reproduces each pair, using the archived `e60111b` build as baseline,
+`target/release/trace` as candidate, and the input paths recorded in each
 `setup.json`.
 
 ## Provider finality, parameter uncertainty and member precedence — 2026-11-01
@@ -20445,12 +20563,12 @@ This follow-up retains provider-specific final boundaries and source-specific
 parameter uncertainty, applies shared weak/strong and image selection to
 recovered definitions, and preserves already-defined nonvirtual bindings.
 The authoritative rules are in [linking rules](ANALYSIS.md#invariants-and-linking-rules);
-[format version 3](SQLITE_SCHEMA.md#merger-inputs-and-output) adds normalized
+[format version 3](SQLITE_SCHEMA.md#native-linker-inputs-and-output) adds normalized
 provider views and parameter guesses. Source finality is indexed by origin and
 function, avoiding a metadata scan for every call.
 
 Fresh release binaries are paired against `380f3f1`, retained as
-`target/benchmarks/ipc-opt/round3-before/trace-merge`. The flat case uses the
+the executable recorded in the workload manifest. The flat case uses the
 same fixed media/DataShare exports as above. The paired overlap case uses the
 baseline flat output (version 2) plus its original media input: both binaries
 can read these inputs. The old binary cannot read new version-3 outputs, so
@@ -20486,7 +20604,7 @@ The database comparison reports only expected metadata differences:
 logical projections match. The comparison tool continues to report these
 intentional differences rather than silently ignoring them.
 
-Validation: **2623 workspace tests**, including **70 merger integration tests**,
+Validation: **2623 workspace tests**, including **70 linker integration tests**,
 pass, as do **12 Python checks**, Clippy with warnings denied, formatting and
 whitespace checks. Nine new regressions cover final methods and final classes
 in distinct provider images across flat, reversed and both staged orders;
@@ -20500,8 +20618,7 @@ Artifacts are retained in `target/benchmarks/ipc-opt/round3-flat/` and
 reports and output databases. Their parent contains
 `round3-graph-verification.json`, `round3-v3-overlap.db`, `round3-fixture/` and
 final workspace/Clippy/build logs. Reproduce paired runs with
-`scripts/bench_merge.py`, the baseline binary above, `target/release/trace-merge`
-as candidate, and each workload's recorded `setup.json` input paths. Version-1
+`scripts/bench_merge.py`, the baseline binary above, `target/release/trace` as candidate, and each workload's recorded `setup.json` input paths. Version-1
 JSON and version-2 tables remain readable; legacy undeclared parameter tags
 are conservatively inferred and unattributable class-final boundaries stay open.
 
@@ -21082,3 +21199,215 @@ TMPDIR=/path/with/space target/release/trace analyze /path/to/ability_ability_ru
 TMPDIR=/path/with/space target/release/trace analyze /path/to/ability_ability_runtime \
   --canonical-system-headers --jobs 8 --timeout-secs 3600 -o /tmp/canonical.db
 ```
+
+## Shared project-header preambles and ECMA tree lifetime — 2026-12-15
+
+An experimental build on `arkcompiler_runtime_core` (`--canonical-system-headers
+--compiler g++ --jobs 8`) reused up to four assembled preambles across project
+and dependency headers. It sorted headers by TU reach. The measurements below
+include this experimental ordering, which was later removed because it changed
+call resolution. On a C++-only comparison the summed
+`merge-symbols` work fell from 656,675 calls / 642.5 s to 337,630 calls / 270.9 s
+and `type-import` from 538.7 s to 263.5 s; total index time was 314.2 s against
+348.6 s in a separate baseline run (host timing varies; CPU scopes and call
+counts are the controlled comparison). Peak RSS was 3,234,288 KiB against
+3,098,404 KiB in the earlier profile run. Pinned HDF, HiView and Camera canonical
+counts and probes match the previous binary on the same compiler.
+
+ECMA indexing now drops each module's tree-sitter tree after declaration
+collection and reparses one module at a time while lowering. On Runtime Core
+(`--languages ecma --jobs 8`) the same 27,411 modules, 152,896 functions and
+278,549 edges peak at 804,708 KiB instead of 1,710,164 KiB (−53%), with wall time
+39.1 s instead of 28.2 s. A mixed `--ecma-all` canonical Runtime Core bundle
+peaked at 4,401,844 KiB instead of 4,791,464 KiB (−7.5%), with all 124 ANI and
+the existing NAPI bridge counts preserved. C++ call resolution changed. Wall
+clock in mixed single observations was 8:16.7 against 7:48.3, while process
+user CPU fell from 1,897.2 s to 1,706.7 s; host timing varies across runs.
+
+## Warm-pass parallelism, C++ lowering fast paths and parallel ECMA parsing — 2026-12-16
+
+Header warming now runs on the worker pool through the same deferred-publication and
+journal commit protocol as translation-unit discovery: each round builds `(header,
+language)` units in serial warm order, first-language units retain source/committed
+state, second-language units record diagnostics, and the committing thread publishes
+expansions and failures in that order. On `ability_ability_runtime/services/abilitymgr`
+(`--jobs 8`, three alternating pairs) wall time averaged 5.36 s against 5.81 s and
+user CPU 10.06 s against 10.34 s; the exported database matched all 80 non-run tables
+row for row at both `--jobs 8` and `--jobs 1`. The warm-only phase on Runtime Core
+(`--canonical-system-headers --compiler g++ --jobs 8`, two alternating runs measured
+until `preprocess:` starts) fell from 18.08 s to 6.95 s (−62%), with 2,059 warm runs
+and about 395 discarded runs per round.
+
+C++ lowering now uses allocation-free fast paths for already normalized qualified and
+spaced spellings, reuses cached node kinds/field lookups in the hot recursive walks,
+and gates parse-syntax normalization scans by literal/comment/operator leading bytes.
+On `tests/fixtures/cpp_nested_containers` callgrind instruction counts fell from
+644,830,152 to 634,589,206 (−1.6%) with the exported database unchanged; paired
+`abilitymgr` `--jobs 1` runs showed user CPU around 9.81 s against 9.91 s (within host
+noise). A full C++-only Runtime Core run kept the exact 172,162 functions, 424,648
+flow facts and 2,353,815 call edges.
+
+ECMA per-file reading, UTF-8 decoding, parsing, declaration collection and line
+indexing now run concurrently on the configured worker count, with results assembled
+in sorted discovery order before IDs are assigned; lowering stays ordered. Runtime
+Core ECMA-only (`--languages ecma --jobs 8`, two alternating pairs) wall time averaged
+29.51 s against 40.31 s (−27%), the ECMA phase 23.9 s against 34.1 s, and user CPU
+39.0 s against 35.9 s; peak RSS was 830,194 KiB against 808,662 KiB (+2.7%). Module,
+function and edge counts stayed identical at 27,411 / 152,896 / 278,549, and all 13
+non-run ECMA database tables matched row for row.
+
+A separate phase-split experiment exported the C++ snapshot and released C++ state
+before ECMA indexing in mixed runs. It lowered mixed peak RSS only from 4,401,844 KiB
+to 4,377,468 KiB (−0.55%, C++ indexing already sets the peak) and added a snapshot
+copy, so it was reverted rather than kept.
+
+### Mixed Runtime Core experiment with frequency ordering
+
+Fresh sequential measurements on the same host, command:
+
+```sh
+trace analyze /home/sergei/arkcompiler_runtime_core \
+  --canonical-system-headers --compiler g++ --jobs 8 --ecma-all --bundle <DIR>
+```
+
+| Metric | Start commit `4d8d2957` | Experiment | Change |
+| --- | ---: | ---: | ---: |
+| Wall time | 8:00.96 | 7:25.42 | −35.5 s (−7.4%) |
+| Total CPU (user + system) | 1,966.8 s | 1,706.7 s | −260.1 s (−13.2%) |
+| Peak RSS | 4,629,600 KiB (4.41 GiB) | 4,378,448 KiB (4.18 GiB) | −251,152 KiB (−5.4%) |
+
+C/C++ function count (172,174), flow facts (424,652) and all ECMA counts
+(27,411 modules / 152,896 functions / 278,549 edges) matched. C/C++ call edges
+fell from 2,354,459 to 2,353,842. Comparing caller and callee signatures,
+source and expansion coordinates, and resolution kinds showed 98 lost and
+181 added distinct edges. At 23 previously resolved positions no edge
+remained, including `BasicBlock::AddSucc` in
+`compiler/optimizer/ir_builder/ir_builder.cpp:302`. Older observations for reference: `4d8d2957` at 7:48.27 /
+4,791,464 KiB and master `8807bb80` at 7:17.38 / 3,207,584 KiB. Relative to
+that master observation, the experiment is +8.0 s (+1.8%) wall and +1,170,864 KiB
+(+36.5%) peak, while indexing 27,411 ECMA modules instead of 2,242.
+
+### Verification with the original header order
+
+The preamble cache now shares exact ordered prefixes. A regression test
+(`unrelated_tu_preserves_chained_call_receiver`) adds a second TU that includes
+only the trailing-return redeclaration of `start`. The call to
+`start()->AddSucc()` stays direct with one and two workers.
+
+The corrected release build analyzed Runtime Core `ab549d396f` with
+`--languages cxx --canonical-system-headers --compiler g++ --jobs 8`.
+Compared with the C++-only snapshot from `4d8d2957`, all 19,047,362 rows in
+79 analysis tables matched, excluding `analysis_run` and `database_identity`.
+The 2,354,432 raw edges include 1,175,982 direct, 911,297 indirect and
+267,153 external edges. The direct call to `BasicBlock::AddSucc` at line 302
+is present again. Peak RSS was 3,254,640 KiB and elapsed time was 7:51.53.
+Other checks ran concurrently, so this timing cannot establish a speedup.
+Mixed mode was not remeasured after the correction.
+
+On the same host, debug canonical HiView and Camera also matched their
+previous snapshots across all 79 analysis tables. The same 12 aggregate
+expectations out of 52 checks differed from the pinned profile in both
+versions. All site and probe checks passed.
+
+### ECMA indexing regression checks
+
+Single-worker debug runs on generated TypeScript examples exercised two
+previous sources of repeated work. Analyzing 500 top-level class expressions
+took 0.12 s, down from 3.14 s. Analyzing 5,000 calls through one
+`globalThis` slot in a function without a native loader took 0.47 s, down
+from 16.75 s. With a literal NAPI load assigned to the slot before the same
+5,000 calls, elapsed time fell from 81.98 s to 0.45 s and all 5,000 call sites
+resolved to the modeled NAPI endpoint. Times are end-to-end medians of three
+runs per binary.
+
+## Runtime Core workload comparison against master — 2026-12-16
+
+The input was a clean `arkcompiler_runtime_core` checkout at `ab549d396f`.
+Both binaries were release builds with the default allocator and Rust
+1.95.0. The baseline was master `8807bb80`. The candidate was
+`b806c789` with the ETS descriptor, NAPI table and `trace merge` review
+fixes in the working tree. The retained candidate diff has SHA-256
+`2b2a0b6b34c063a59c7dcac9aef81ef0d05e094e9c45b2d2864b6b0c0fa873b7`.
+
+Every run used eight workers. The native and mixed runs used
+`--canonical-system-headers --compiler g++` with GCC 13.3 and ordinary
+source discovery. No compilation database was present. The mixed runs
+enabled ANI and NAPI with `--ecma-all --bundle`. GNU time measured each
+end-to-end run, including database export. The runs were serial and each
+cell is a single observation.
+
+| Workload | Wall time, master → candidate | Change | Peak RSS, master → candidate | Change | User + system CPU, master → candidate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C/C++ only, canonical | 447.35 → 477.10 s | +6.7% | 3,044.4 → 3,155.3 MiB | +3.6% | 1,914.90 → 1,807.18 s |
+| ECMA only, full tree | 3.88 → 38.02 s | 9.80× | 202.3 → 795.4 MiB | 3.93× | 3.18 → 54.97 s |
+| Mixed, canonical C/C++ | 437.06 → 477.39 s | +9.2% | 3,097.6 → 4,324.9 MiB | +39.6% | 1,892.77 → 1,816.76 s |
+| ECMA only, same 2,242 files | 3.04 → 3.19 s | +4.9% | 203.0 → 109.8 MiB | −45.9% | 2.85 → 3.84 s |
+
+The last pair used a copy of the exact modules in master's full ECMA
+snapshot, preserving relative paths. The full candidate run indexes
+25,169 additional `.ats` modules. Thus the full-tree ECMA ratio includes
+the change in input scope. On the common files the candidate used 93.2 MiB
+less peak RSS and kept the site count at 41,576.
+
+| Output | Master | Candidate |
+| --- | ---: | ---: |
+| C/C++-only functions | 172,162 | 172,162 |
+| C/C++-only raw call edges | 2,354,432 | 2,354,432 |
+| Mixed C/C++ functions | 172,162 | 172,174 |
+| Mixed C/C++ raw call edges | 2,354,432 | 2,354,459 |
+| Full ECMA modules | 2,242 | 27,411 |
+| Full ECMA functions | 19,206 | 152,897 |
+| Full ECMA call edges | 39,093 | 278,548 |
+| Common-files ECMA call edges | 39,093 | 39,096 |
+| ANI edges and registration sites | 0 / 0 | 124 / 124 |
+| NAPI edges and registration sites | 0 / 0 | 0 / 0 |
+
+The native-only databases matched across all 19,047,362 rows of the 79
+analysis tables, excluding run metadata and database identity. Native-only
+indexing took 363.7 → 396.8 s. Solving took 44.0 → 44.1 s and export took
+66.7 s in both runs. The mixed native graph retained every previous edge
+and added 27 direct rows at 11 distinct source positions. The additions
+include a modeled Node registration entry calling its initializer.
+Mixed native indexing took 355.9 → 357.3 s and its ECMA phase took
+2.0 → 32.3 s. Mixed process RSS increased by 1,227.3 MiB.
+The run-wide peak does not identify which phase or retained objects
+account for the increase. The mixed candidate observed four NAPI entry
+points and recovered no descriptor tables on this configuration.
+
+In the full-tree ECMA graphs, restricting callers to the common modules
+left 38,841 identical edges, 252 removed edges and 270 additions.
+Nine previously resolved source positions had no edge in the full
+candidate graph. All nine retain edges in the equal-file control.
+For example, `async/async.ts:35` resolves its import to `async/lib.ats`
+in the full candidate run. The known class has no explicit constructor,
+so the index omits the previous external constructor edge.
+
+Exact commands, binary hashes, phase logs, timings and SQLite outputs
+are in `target/runtime-perf-compare/`.
+
+### NAPI registration recovery with missing Node headers
+
+The same Runtime Core revision was checked with eight workers and the
+canonical compiler profile, both on `static_core/plugins/ets` and on the
+whole checkout. In the original whole-tree graph, the bare
+`napi_define_properties` call at `ets_vm_plugin.cpp:346` lacked a callee
+binding in its translation unit. The native resolver recovered a weak
+global declaration from `ets_vm_STValue.cpp`. The NAPI extractor now checks
+that same scoped result for bare property API calls.
+
+| Workload | NAPI registration calls | Tables | Resolved entries | Matched endpoints and sites |
+| --- | ---: | ---: | ---: | ---: |
+| ETS subtree, before → after | 4 → 11 | 0 → 1 | 0/0 → 7/9 | 0 → 3 |
+| Whole tree, before → after | 4 → 11 | 0 → 1 | 0/0 → 7/9 | 0 → 3 |
+
+The catalog links `createRuntime` to `CreateRuntimeViaAni`, `getFunction`
+to `GetEtsFunction` and `getClass` to `GetEtsClass`. The whole-tree ANI
+count stays at 124. Both language snapshots match their pre-fix analysis
+rows. This comparison excludes the analysis-run metadata and database
+identity. The seven-file check still finds 16 ANI and 3 NAPI endpoints
+through both source analysis and saved snapshots.
+
+The ETS subtree took 77.97 → 77.70 s with peak RSS of
+1,141,332 → 1,135,164 KiB. The whole-tree verification took 440.84 s and
+peaked at 4,410,852 KiB. These are single observations. Command output,
+resource logs and the catalogs are in `target/napi-canonical-recovery/`.

@@ -33,6 +33,8 @@ mod inspect_tests;
 mod integration;
 mod ipc_tests;
 mod lambda_publication;
+mod link_native;
+mod link_stable_ids;
 mod macro_paste_cases;
 mod macro_source_mapping;
 mod malloc_mode_tests;

@@ -911,7 +911,7 @@ C++-aware only where it must be — everything else reuses the C machinery.
   and data member access through the forwarded object.
   The same lookup supports functor expressions
   such as `std::move(f)()`, `(f)()`, and `static_cast<F&&>(f)()`.
-  See [moved-from values](FAQ.md#known-imprecision) for ownership semantics.
+  See [moved-from values](../FAQ.md#known-imprecision) for ownership semantics.
 - **Templates**: lowered once per primary name. Class-template members
   returning a bare type parameter (`T Get()`, `T *Get()`) preserve its
   parameter position and pointer depth as type metadata across header merges.
@@ -999,7 +999,7 @@ C++-aware only where it must be — everything else reuses the C machinery.
   general member and callback receivers such as `[q = &ga]() { q->cb(); }`,
   as well as captures holding an owning pointer.
 
-Known C++ imprecision (in addition to the [general list](FAQ.md#known-imprecision)):
+Known C++ imprecision (in addition to the [general list](../FAQ.md#known-imprecision)):
 
 - Lambda captures are instance- and flow-insensitive (by-value object captures do not invoke copy constructors; captured mutations share variable points-to sets across call sites).
 - `auto` inference needs a declaration visible in the translation unit;
@@ -1200,7 +1200,7 @@ global scope; `undeclared_class_guess`). `data.WriteInt32(1)` and
 `reply->ReadInt32()` then synthesize the externals
 `OHOS::MessageParcel::WriteInt32` and `OHOS::MessageParcel::ReadInt32`,
 exactly what `class MessageParcel;` beside the function yields, for `.` and
-`->`, so `trace-merge` relinks the edge against a database that defines the
+`->`, so `trace merge` relinks the edge against a database that defines the
 member. The callee is named from the declared type, never from the bare
 member name: `u->handler(1)` on an undeclared `Unseen` is
 `OHOS::Unseen::handler`, not a free function `handler` (#147, #153); as with
@@ -1776,7 +1776,7 @@ the interface. A handler body such as
 `AppSchedulerHost::HandleScheduleAbilityStage` therefore resolves its
 unqualified `ScheduleAbilityStage(...)` call to the interface member instead
 of a free function, and virtual-override expansion reaches
-`MainThread::ScheduleAbilityStage`. `trace-merge` also recovers that edge from
+`MainThread::ScheduleAbilityStage`. `trace merge` also recovers that edge from
 the exported base fact and implicit member call, but analysis needs the base
 earlier to keep the call's dispatch and value flow.
 

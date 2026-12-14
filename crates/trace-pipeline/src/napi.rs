@@ -1,75 +1,172 @@
 //! Match ECMA NAPI uses with configured OpenHarmony module registrations.
 
 use crate::bridge_source::{
-    callee_name, children, cxx_key, descendants, file_ids, literal, resolve_implementation,
-    stable_local, text, SourceViews,
+    callee_name, children, descendants, file_ids, is_std_array, literal, resolve_implementation,
+    shared_library_owners, stable_local, text, SourceViews,
 };
+use crate::bridges::{Methods, NapiMember, NapiRegistrations};
 use std::collections::{BTreeMap, BTreeSet};
 use trace_ecma::EcmaFacts;
-use trace_ir::{CallSite, FileId, FlowConstraint, FnId, Function, Linkage, Program, Span, VarId};
+use trace_ir::{
+    CallSite, FileId, FlowConstraint, FnId, Function, Linkage, Program, Span, TargetId, VarId,
+};
 use tree_sitter::Node;
 
-#[derive(Debug)]
-pub struct NapiBridge {
-    pub ecma: FnId,
-    pub cxx: FnId,
-    pub ecma_key: String,
-    pub cxx_key: String,
-    pub registration: Span,
-    pub module: String,
-}
+const NODE_MODEL: &str = "node-module-v1";
+const NODE_ENTRY_POINT: &str = "napi_register_module_v1";
+const PROPERTY_APIS: &[&str] = &[
+    "napi_define_properties",
+    "napi_set_named_property",
+    "napi_set_property",
+    "napi_delete_property",
+];
 
-#[derive(Debug, Default)]
-pub struct NapiLinks {
-    pub bridges: Vec<NapiBridge>,
-    pub diagnostics: Vec<String>,
-}
+pub(crate) const HEADER_MACROS: &[trace_preproc::MissingHeaderMacro] = &[
+    trace_preproc::MissingHeaderMacro {
+        header: "node_api.h",
+        language: trace_preproc::Language::Cpp,
+        name: "NAPI_MODULE",
+        params: &["name", "init"],
+        replacement: r#"extern "C" napi_value napi_register_module_v1(napi_env env, napi_value exports) { return init(env, exports); }"#,
+        model: NODE_MODEL,
+    },
+];
 
-type Methods = BTreeMap<String, Vec<Option<(FnId, Span)>>>;
 type Calls<'a> = BTreeMap<(Span, &'a str), Vec<&'a CallSite>>;
 type Copies = BTreeMap<VarId, Vec<VarId>>;
 
-pub(crate) fn link_napi(cxx: &Program, facts: &EcmaFacts, views: &SourceViews) -> NapiLinks {
-    let mut links = NapiLinks::default();
-    if facts.napi_members.is_empty() {
-        return links;
+pub(crate) fn members(facts: &EcmaFacts) -> Vec<NapiMember> {
+    let mut members: Vec<_> = facts
+        .napi_members
+        .iter()
+        .filter_map(|(&id, member)| {
+            Some(NapiMember {
+                function: id,
+                symbol_key: facts.function(id)?.symbol_key.clone(),
+                module: member.module_name.clone(),
+                name: member.export_name.clone(),
+            })
+        })
+        .collect();
+    members.sort_by_key(|member| member.function);
+    members
+}
+
+pub(crate) fn extract(cxx: &Program, views: &SourceViews) -> NapiRegistrations {
+    let mut registrations = NapiRegistrations {
+        binders: Some(0),
+        ..Default::default()
+    };
+    // Carry modeled invocations into both source and offline catalog diagnostics.
+    for diagnostic in &cxx.diagnostics {
+        if diagnostic.stage == "preprocess" && diagnostic.message.starts_with(NODE_MODEL) {
+            if let Some(file) = diagnostic.file {
+                let path = &cxx.symbols.files[file.0 as usize].path;
+                registrations.diagnostics.push(format!(
+                    "{}:{}: {}",
+                    path.display(),
+                    diagnostic.line,
+                    diagnostic.message
+                ));
+            }
+        }
     }
+    // An entry point can establish a competing module even if its body has
+    // no indexable initializer call.
+    let mut node_entries: BTreeMap<_, _> = cxx
+        .symbols
+        .functions
+        .iter()
+        .filter(|registrar| registrar.is_defined && is_node_entry_point(registrar))
+        .map(|registrar| {
+            (
+                registrar.id,
+                (registrar.tu.unwrap_or(registrar.file), registrar.target),
+            )
+        })
+        .collect();
     let units: BTreeSet<_> = cxx
         .symbols
         .call_sites
         .iter()
         .filter(|site| {
-            !site.unevaluated && site.is_direct && is_napi_api(cxx, site, "napi_module_register")
+            !site.unevaluated
+                && site.is_direct
+                && (is_napi_api(cxx, site, "napi_module_register")
+                    || is_node_entry_point(cxx.symbols.function(site.caller)))
         })
         .map(|site| site.tu.unwrap_or(site.span.file))
+        .chain(node_entries.values().map(|&(unit, _)| unit))
         .collect();
-    let mut calls_by_unit = BTreeMap::<FileId, Calls<'_>>::new();
+    let mut calls_by_unit: BTreeMap<(FileId, Option<TargetId>), Calls<'_>> = node_entries
+        .values()
+        .map(|&key| (key, Calls::new()))
+        .collect();
     for site in &cxx.symbols.call_sites {
         let unit = site.tu.unwrap_or(site.span.file);
-        if units.contains(&unit) && !site.unevaluated && site.is_direct {
+        if units.contains(&unit)
+            && !site.unevaluated
+            && (site.is_direct
+                || (site.callee_var.is_none()
+                    && PROPERTY_APIS.contains(&site.callee_name.as_str().trim_start_matches("::"))))
+        {
             calls_by_unit
-                .entry(unit)
+                .entry((unit, cxx.symbols.function(site.caller).target))
                 .or_default()
                 .entry((site.expansion_span.unwrap_or(site.span), callee_name(site)))
                 .or_default()
                 .push(site);
         }
     }
+    if calls_by_unit.is_empty() {
+        return registrations;
+    }
+    // GN can index a source set both on its own and in the shared library
+    // that links it. Prefer the library scope when both copies are available.
+    let owners = shared_library_owners(cxx);
+    let redundant: BTreeSet<_> = calls_by_unit
+        .keys()
+        .filter_map(|&(file, target)| {
+            let owner = *owners.get(&target?)?;
+            calls_by_unit
+                .contains_key(&(file, Some(owner)))
+                .then_some((file, target))
+        })
+        .collect();
+    for key in &redundant {
+        calls_by_unit.remove(key);
+    }
+    node_entries.retain(|_, key| !redundant.contains(key));
     let files = file_ids(cxx);
+    // Follow registration locals and copies into shared storage.
+    let functions: BTreeSet<_> = calls_by_unit
+        .values()
+        .flat_map(|calls| calls.values().flatten().map(|site| site.caller))
+        .collect();
     let mut copies = Copies::new();
     for flow in &cxx.flow {
         if let FlowConstraint::Copy { dst, src } = *flow {
-            copies.entry(src).or_default().push(dst);
+            if cxx
+                .symbols
+                .variable(dst)
+                .fn_id
+                .is_none_or(|id| functions.contains(&id))
+            {
+                copies.entry(src).or_default().push(dst);
+            }
         }
     }
-    let mut registry = BTreeMap::<String, Vec<Methods>>::new();
-    for (unit, calls) in calls_by_unit {
+    let mut node_methods = BTreeMap::new();
+    for ((unit, target), calls) in calls_by_unit {
+        if calls.is_empty() {
+            continue;
+        }
         let path = &cxx.symbols.files[unit.0 as usize].path;
         let Some((configured, parsed)) = views.unique_source(path).and_then(|source| {
             let parsed = source.parse().ok()?;
             Some((source, parsed))
         }) else {
-            links.diagnostics.push(format!(
+            registrations.diagnostics.push(format!(
                 "no unique configured NAPI source for {}",
                 path.display()
             ));
@@ -78,80 +175,90 @@ pub(crate) fn link_napi(cxx: &Program, facts: &EcmaFacts, views: &SourceViews) -
         let position = |n| configured.position(&files, n);
         let root = parsed.tree.root_node();
         let source = parsed.source.as_ref();
-        let definitions = Definitions::new(root, source, &calls, position);
+        let definitions = Definitions::new(root, source, unit, &calls, position);
         for (&id, definition) in &definitions.bodies {
             let registrar = cxx.symbols.function(id);
+            if node_entries.get(&id) == Some(&(unit, target)) {
+                if let Some(init) = exported_initializer(cxx, registrar, unit, definition, source) {
+                    node_methods.insert(
+                        id,
+                        definitions
+                            .methods(init, cxx, source, position, &copies)
+                            .unwrap_or_default(),
+                    );
+                }
+            }
             for call in &definition.calls {
                 if !is_napi_api(cxx, call.site, "napi_module_register") {
                     continue;
                 }
+                *registrations.binders.get_or_insert(0) += 1;
                 if let Some((module, initializer)) =
                     module_registration(root, call, registrar, cxx, source)
                 {
                     let methods = resolve_implementation(cxx, registrar, unit, &initializer)
                         .1
-                        .and_then(|init| {
-                            definitions.methods(init, unit, cxx, source, position, &copies)
-                        })
+                        .and_then(|init| definitions.methods(init, cxx, source, position, &copies))
                         .unwrap_or_default();
-                    registry.entry(module.to_owned()).or_default().push(methods);
+                    registrations
+                        .modules
+                        .entry(module.to_owned())
+                        .or_default()
+                        .push(methods);
+                } else {
+                    registrations.diagnostics.push(format!(
+                        "unsupported napi_module_register at {}:{}",
+                        path.display(),
+                        call.site.span.line
+                    ));
                 }
             }
         }
     }
-    let root = trace_ir::canonicalize(&cxx.root);
-    let members: BTreeMap<_, _> = facts.napi_members.iter().collect();
-    for (&ecma, member) in members {
-        let Some(modules) = registry.get(&member.module_name) else {
-            continue;
-        };
-        let [module] = modules.as_slice() else {
-            links
-                .diagnostics
-                .push(format!("ambiguous NAPI module {}", member.module_name));
-            continue;
-        };
-        if module.is_empty() {
-            links.diagnostics.push(format!(
-                "no supported NAPI descriptors for {}",
-                member.module_name
+    for (id, (unit, _)) in node_entries {
+        let registrar = cxx.symbols.function(id);
+        let path = &cxx.symbols.files[unit.0 as usize].path;
+        *registrations.binders.get_or_insert(0) += 1;
+        let Some((module, inferred)) = module_identity(cxx, registrar, unit) else {
+            registrations.diagnostics.push(format!(
+                "no unique shared library for NAPI entry point in {}",
+                path.display()
             ));
             continue;
-        }
-        let Some(entries) = module.get(&member.export_name) else {
-            continue;
         };
-        let Some(&(target, _)) = entries.iter().flatten().next() else {
-            continue;
-        };
-        if entries
-            .iter()
-            .any(|entry| !matches!(entry, Some((id, _)) if *id == target))
-        {
-            links.diagnostics.push(format!(
-                "ambiguous NAPI export {}.{}",
-                member.module_name, member.export_name
+        if inferred {
+            registrations.diagnostics.push(format!(
+                "{}: inferred NAPI module {module} from GN shared library",
+                path.display()
             ));
-            continue;
         }
-        let Some(function) = facts.function(ecma) else {
-            continue;
-        };
-        let positions: BTreeSet<_> = entries.iter().flatten().map(|&(_, span)| span).collect();
-        for registration in positions {
-            links.bridges.push(NapiBridge {
-                ecma,
-                cxx: target,
-                ecma_key: function.symbol_key.clone(),
-                cxx_key: cxx_key(cxx, &root, target),
-                registration,
-                module: member.module_name.clone(),
-            });
-        }
+        let methods = node_methods.remove(&id).unwrap_or_else(|| {
+            registrations.diagnostics.push(format!(
+                "unsupported NAPI initializer for {}",
+                path.display()
+            ));
+            Methods::new()
+        });
+        registrations
+            .modules
+            .entry(module)
+            .or_default()
+            .push(methods);
     }
-    links.diagnostics.sort();
-    links.diagnostics.dedup();
-    links
+    let root = trace_ir::canonicalize(&cxx.root);
+    let ids: BTreeSet<_> = registrations
+        .modules
+        .values()
+        .flatten()
+        .flat_map(|methods| methods.values().flatten().flatten().map(|&(id, _)| id))
+        .collect();
+    registrations.keys = ids
+        .into_iter()
+        .map(|id| (id, trace_db::native_bridge_key(cxx, &root, id)))
+        .collect();
+    registrations.diagnostics.sort();
+    registrations.diagnostics.dedup();
+    registrations
 }
 
 struct IndexedCall<'tree, 'index> {
@@ -167,6 +274,7 @@ struct Definition<'tree, 'index> {
 }
 
 struct Definitions<'tree, 'index> {
+    unit: FileId,
     bodies: BTreeMap<FnId, Definition<'tree, 'index>>,
 }
 
@@ -174,6 +282,7 @@ impl<'tree, 'index> Definitions<'tree, 'index> {
     fn new(
         root: Node<'tree>,
         source: &str,
+        unit: FileId,
         calls: &Calls<'index>,
         position: impl Fn(Node<'tree>) -> Option<Span>,
     ) -> Self {
@@ -224,13 +333,12 @@ impl<'tree, 'index> Definitions<'tree, 'index> {
             }
         }
         bodies.retain(|id, _| !duplicates.contains(id));
-        Self { bodies }
+        Self { unit, bodies }
     }
 
     fn methods(
         &self,
         init: FnId,
-        unit: FileId,
         cxx: &Program,
         source: &str,
         position: impl Fn(Node<'tree>) -> Option<Span>,
@@ -250,12 +358,15 @@ impl<'tree, 'index> Definitions<'tree, 'index> {
         }
         let mut bodies = BTreeSet::from([init]);
         for call in &initializer.calls {
-            if call.args.len() == 2 && forwards_parameters(cxx, initializer, call, source) {
+            if call.site.is_direct
+                && call.args.len() == 2
+                && forwards_parameters(cxx, initializer, call, source)
+            {
                 let helper = call
                     .site
                     .callee_fn_id
                     .filter(|id| self.bodies.contains_key(id))
-                    .or_else(|| resolve_implementation(cxx, function, unit, &call.name).1);
+                    .or_else(|| resolve_implementation(cxx, function, self.unit, &call.name).1);
                 if let Some(helper) = helper {
                     bodies.insert(helper);
                 }
@@ -273,13 +384,7 @@ impl<'tree, 'index> Definitions<'tree, 'index> {
             let aliases = export_aliases(exports, copies);
             for call in &definition.calls {
                 let api = call.name.trim_start_matches("::");
-                if !matches!(
-                    api,
-                    "napi_define_properties"
-                        | "napi_set_named_property"
-                        | "napi_set_property"
-                        | "napi_delete_property"
-                ) || !is_napi_api(cxx, call.site, api)
+                if !PROPERTY_APIS.contains(&api) || !is_property_api(cxx, call.site, self.unit, api)
                 {
                     continue;
                 }
@@ -316,7 +421,7 @@ impl<'tree, 'index> Definitions<'tree, 'index> {
                         if local_binding(cxx, function, &target) {
                             return None;
                         }
-                        let target = resolve_implementation(cxx, function, unit, &target).1?;
+                        let target = resolve_implementation(cxx, function, self.unit, &target).1?;
                         Some((target, position(entry)?))
                     });
                     methods.entry(name.to_owned()).or_default().push(found);
@@ -327,10 +432,120 @@ impl<'tree, 'index> Definitions<'tree, 'index> {
     }
 }
 
+/// The ABI erases the macro token. Prefer an actual link output.
+fn module_identity(
+    program: &Program,
+    registrar: &Function,
+    unit: FileId,
+) -> Option<(String, bool)> {
+    let mut owners = program.link_targets.iter().filter(|target| {
+        registrar
+            .target
+            .map_or_else(|| target.sources.contains(&unit), |id| id == target.id)
+    });
+    let target = owners.next()?;
+    if owners.next().is_some() {
+        return None;
+    }
+    if let Some(name) = &target.shared_library_hint {
+        let owns_source = target.sources.contains(&unit)
+            || program.link_targets.iter().any(|source_set| {
+                source_set.shared_library_owner == Some(target.id)
+                    && source_set.sources.contains(&unit)
+            });
+        return owns_source.then(|| (name.clone(), true));
+    }
+    registrar.target?;
+    if target.output_is_synthetic {
+        return None;
+    }
+    let output = target.output.file_name()?.to_str()?;
+    let name = if let Some(name) = output.strip_suffix(".node") {
+        name
+    } else {
+        let stem = output.strip_suffix(".so")?;
+        stem.strip_prefix("lib").unwrap_or(stem)
+    };
+    Some((name.to_owned(), false))
+}
+
+fn is_node_entry_point(function: &Function) -> bool {
+    function.c_linkage
+        && function.linkage == Linkage::External
+        && function.name.rsplit("::").next() == Some(NODE_ENTRY_POINT)
+}
+
+fn exported_initializer(
+    program: &Program,
+    registrar: &Function,
+    unit: FileId,
+    definition: &Definition<'_, '_>,
+    source: &str,
+) -> Option<FnId> {
+    let statements = children(definition.body);
+    let [statement] = statements.as_slice() else {
+        return None;
+    };
+    let [call] = definition.calls.as_slice() else {
+        return None;
+    };
+    if statement.kind() != "return_statement"
+        || !call.site.is_direct
+        || children(*statement).as_slice() != [call.node]
+        || call.args.len() != 2
+        || !forwards_parameters(program, definition, call, source)
+        || local_binding(program, registrar, &call.name)
+    {
+        return None;
+    }
+    resolve_implementation(program, registrar, unit, &call.name).1
+}
+
 fn is_napi_api(program: &Program, site: &CallSite, name: &str) -> bool {
     site.callee_fn_id
         .and_then(|id| program.symbols.function_by_id(id))
         .is_some_and(|target| target.name == name && target.linkage == Linkage::External)
+}
+
+fn is_property_api(program: &Program, site: &CallSite, unit: FileId, name: &str) -> bool {
+    if site.callee_var.is_some() || site.callee_name.as_str().trim_start_matches("::") != name {
+        return false;
+    }
+    if is_napi_api(program, site, name) {
+        return true;
+    }
+    if site.callee_name.as_str().starts_with("::") {
+        if site.callee_fn_id.is_some_and(|id| {
+            let target = program.symbols.function(id);
+            target.name != name && target.name != site.callee_name.as_str()
+        }) {
+            return false;
+        }
+        let target = program.symbols.function(site.caller).target;
+        let candidates =
+            program
+                .symbols
+                .resolve_function_candidates_in_target(name, Some(unit), target);
+        return matches!(candidates.as_slice(), [id] if {
+            let function = program.symbols.function(*id);
+            function.name == name && function.linkage == Linkage::External
+                && program.symbols.fallback_admits(*id, unit)
+        });
+    }
+    if site.callee_fn_id.is_some() {
+        return false;
+    }
+    // With missing headers the TU can have a bare, unbound call even when
+    // the whole index contains the API prototype. Use the same scoped
+    // resolver as the native graph. Require agreement with the indexed API.
+    let callees = program
+        .symbols
+        .callees_in_tu(site, Some(&program.types), unit);
+    let [id] = callees.as_slice() else {
+        return false;
+    };
+    let target = program.symbols.function(*id);
+    target.name == name && target.linkage == Linkage::External
 }
 
 fn export_aliases(exports: VarId, copies: &Copies) -> BTreeSet<VarId> {
@@ -471,6 +686,9 @@ fn descriptor_table<'tree>(
     let [_, _, count, arg] = call.args.as_slice() else {
         return None;
     };
+    if arg.kind() == "call_expression" {
+        return descriptor_std_array(body, call, *count, *arg, source);
+    }
     if arg.kind() != "identifier" {
         return None;
     }
@@ -517,6 +735,68 @@ fn descriptor_table<'tree>(
     (size <= entries.len()).then(|| entries.into_iter().take(size).collect())
 }
 
+fn descriptor_std_array<'tree>(
+    body: Node<'tree>,
+    call: &IndexedCall<'tree, '_>,
+    count: Node<'tree>,
+    data: Node<'tree>,
+    source: &str,
+) -> Option<Vec<Node<'tree>>> {
+    fn receiver<'a>(expression: Node<'_>, method: &str, source: &'a str) -> Option<&'a str> {
+        let field = expression.child_by_field_name("function")?;
+        let owner = field.child_by_field_name("argument")?;
+        (expression.kind() == "call_expression"
+            && field.kind() == "field_expression"
+            && owner.kind() == "identifier"
+            && text(field.child_by_field_name("field")?, source) == method
+            && children(expression.child_by_field_name("arguments")?).is_empty())
+        .then(|| text(owner, source))
+    }
+    let name = receiver(data, "data", source)?;
+    if receiver(count, "size", source)? != name {
+        return None;
+    }
+    let mut tables = children(body).into_iter().filter_map(|node| {
+        if node.kind() != "declaration"
+            || node.start_byte() >= call.node.start_byte()
+            || !is_std_array(node.child_by_field_name("type")?, source)
+            || !children(node)
+                .iter()
+                .any(|&part| matches!(text(part, source), "const" | "constexpr"))
+        {
+            return None;
+        }
+        initialized(node, name, source, false)
+    });
+    let (declared_name, values) = tables.next()?;
+    if tables.next().is_some()
+        || descendants(body).any(|part| {
+            part.start_byte() < call.node.start_byte()
+                && part != declared_name
+                && part.kind() == "identifier"
+                && text(part, source) == name
+        })
+    {
+        return None;
+    }
+    let entries = children(values);
+    // std::array can brace-initialize its backing array explicitly.
+    if let [inner] = entries.as_slice() {
+        if inner.kind() == "initializer_list" {
+            let nested = children(*inner);
+            if nested.iter().all(|entry| {
+                matches!(
+                    entry.kind(),
+                    "initializer_list" | "compound_literal_expression"
+                )
+            }) {
+                return Some(nested);
+            }
+        }
+    }
+    Some(entries)
+}
+
 fn initialized<'tree>(
     node: Node<'tree>,
     name: &str,
@@ -540,9 +820,15 @@ fn initialized<'tree>(
 }
 
 fn descriptor<'src>(node: Node<'_>, source: &'src str) -> Option<(&'src str, Option<String>)> {
-    if node.kind() != "initializer_list" {
-        return None;
-    }
+    let node = match node.kind() {
+        "initializer_list" => node,
+        "compound_literal_expression"
+            if text(node.child_by_field_name("type")?, source) == "napi_property_descriptor" =>
+        {
+            node.child_by_field_name("value")?
+        }
+        _ => return None,
+    };
     let name = literal(unwrap_parens(field(node, ".utf8name", 0, source)?), source)?;
     let method = field(node, ".method", 2, source).and_then(|node| callback_name(node, source));
     Some((name, method))

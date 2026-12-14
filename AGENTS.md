@@ -10,19 +10,20 @@ This file is for AI agents and human contributors working on the trace codebase.
 | `trace-preproc` | Custom C/C++ preprocessor (lexer, directives, LineMap, conditionals) |
 | `trace-cxx` | File discovery, include graph, tree-sitter C/C++ parse, AST → IR lowering, merge, compile commands |
 | `trace-ecma` | ECMA satellite frontend: discovery, `tree-sitter-arkts` parse, module resolution, IR lowering (see [docs/ECMA.md](docs/ECMA.md)) |
-| `trace-pipeline` | Typed plans and orchestration for the primary C/C++ frontend, optional satellites, and per-language solvers |
+| `trace-pipeline` | Typed frontend, solver and snapshot linking plans, including native cross-repository call graph reconstruction |
 | `trace-analysis` | PAG construction, Andersen solver, call graph, arg flow, IPC bridges, function summaries |
 | `trace-db` | SQLite schema and export (minimal/full/debug) |
 | `trace-capi` | C ABI wrapper library (`libtrace_capi`), C header (`crates/trace-capi/include/trace.h`), FFI indexing and inspect API |
-| `trace-cli` | CLI entry point (`analyze`, `inspect`, reporting examples) |
-| `trace-merge` | Cross-repository database merger & callgraph reconstruction (`trace-merge`) |
+| `trace-cli` | CLI entry point (`analyze`, `merge`, `inspect`, reporting examples) |
 | `trace-lsp` | Read-only stdio LSP server (`trace-lsp --db`): call hierarchy over an existing analysis database, via `trace-db` editor queries; see [LSP configuration](docs/LSP.md) |
 
 Analysis documentation is split by aspect:
 
 | Document | Covers |
 |----------|--------|
+| [OPTIONS.md](OPTIONS.md) | Command options and example workflows |
 | [docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md) | Multi-frontend system design: C/C++ core, satellites, trace-pipeline orchestration, late linking, database bundle |
+| [docs/PIPELINE_MIGRATION.md](docs/PIPELINE_MIGRATION.md) | Snapshot workflow migration and planned Semantic IR stages |
 | [docs/LANGUAGE_EXTENSIONS.md](docs/LANGUAGE_EXTENSIONS.md) | Fixed core/satellite policy, satellite facts, late binding and extension rules |
 | [docs/ANALYSIS.md](docs/ANALYSIS.md) | Overall C/C++ design: pipeline, source locations, symbol identity, link targets, merging |
 | [docs/IR.md](docs/IR.md) | Type and call-record storage, IR flow constraints, returns, conditions, casts, smart pointers |
@@ -31,9 +32,16 @@ Analysis documentation is split by aspect:
 | [docs/ECMA.md](docs/ECMA.md) | JavaScript/TypeScript/ArkTS frontend, grammar/normalization, module resolution, ECMA IR and schema, ANI/NAPI bridge design |
 | [docs/MODELS.md](docs/MODELS.md) | Function models, IPC bridges, callbacks, execution contexts |
 | [docs/USAGE.md](docs/USAGE.md) | Value slices, sequencing, dependency roots, compilation databases, exploration |
-| [docs/FAQ.md](docs/FAQ.md) | Known imprecision, performance notes, recommendations |
+| [FAQ.md](FAQ.md) | Known imprecision, performance notes, recommendations |
 
 ## Pipeline (do not reorder casually)
+
+`trace-pipeline` owns source plans and snapshot linking. Keep the frontend
+indexes paired with their language facts. Use `PipelineResult.cxx` and
+`PipelineResult.ecma` for scheduled analyses. The native PAG belongs to
+C/C++ export. See [execution and ownership](docs/SYSTEM_ARCHITECTURE.md#execution-and-ownership).
+
+The C/C++ source branch follows this order.
 
 ```
 discover .c/.cpp/.h → IncludeGraph → preprocess (cache) → parse/lower per TU (C or C++ grammar) → merge → build PAG → solve → export SQLite
@@ -42,8 +50,9 @@ discover .c/.cpp/.h → IncludeGraph → preprocess (cache) → parse/lower per 
 - **`.c`** and **`.cpp`/`.cc`/`.cxx`** files are indexed as TUs (grammar per extension); headers enter via `#include` in preprocessed source.
 - **`merge_unit_index`** combines per-TU `UnitIndex` into one `Program` (remap ids, deduplicate header entities).
 - **`CallReturn`** / **`fn_returns`** expand at PAG build (after merge), not at per-TU lower time.
-- **ECMA sources** (`.ets`, `.ts`, `.js`) use a separate frontend: `trace-ecma` discovers modules, parses with `tree-sitter-arkts`, applies offset-preserving `native` normalization, resolves imports/exports, and lowers into a satellite `Program` plus `EcmaFacts` (`EcmaOutput`). The CLI selects frontends and independent analyses through `trace_pipeline::PipelineConfig`. See [docs/ECMA.md](docs/ECMA.md).
-- **C API** (`trace-capi`) exposes the same pipeline for external embedders and queries exported databases via SQLite.
+- **ECMA sources** (`.ets`, `.ats`, `.ts`, `.js`) use a separate frontend: `trace-ecma` discovers modules, parses with `tree-sitter-arkts`, applies offset-preserving `native` normalization, resolves imports/exports, and lowers into a satellite `Program` plus `EcmaFacts` (`EcmaOutput`). The CLI selects frontends and independent analyses through `trace_pipeline::PipelineConfig`. See [docs/ECMA.md](docs/ECMA.md).
+- **Snapshot linking** (`trace merge`) runs through `trace_pipeline::SnapshotLink`. Native linking reconstructs cross-repository call graphs. Mixed linking consumes persisted ANI/NAPI evidence. See [system architecture](docs/SYSTEM_ARCHITECTURE.md#snapshot-linking).
+- **C API** (`trace-capi`) exposes native analysis stages and queries exported databases via SQLite.
 
 Each stage must remain independently testable.
 
@@ -68,7 +77,7 @@ changing their ordering or cache lifetimes.
 9. **Compilation databases (`--compile-commands`)**: Automatic discovery (`compile_commands.json` at target root or `build/`, or explicit flag). Commands provide per-TU include paths, macros, forced includes (`-include`), and language standards. CLI `--include` precedes compilation database `-I`, and CLI `-D` overrides database macros.
 10. **Determinism and bit-reproducibility**: The pipeline must produce identical SQLite analysis data across runs with identical inputs (excluding run metadata such as `analysis_run.created_at`). Preprocessing cache discovery publishes to the expansion cache in unit order whatever the job count (`docs/PREPROCESSOR.md`, "Parallel discovery"), so header content never depends on scheduling. Distinct strong definitions of a C++ function from separate translation units are indexed separately; within a target, a matching strong definition takes precedence over a weak one (see `docs/ANALYSIS.md`, "Link targets and weak symbols"). In translation units defining a function, direct calls resolve exclusively to that unit's definition; units without a definition treat matching definitions as equal candidates. Solver iterations and PAG traversal order must remain deterministic. Propagation order is part of that contract: the solver's reused buffers and filtered source views must be filled in the same order as the per-step vectors they replace (see [Propagation highlights](docs/POINTERS.md#propagation-highlights)).
 11. **PAG and Solver monotonic convergence**: The Andersen solver uses worklist-based propagation over PAG constraints. Parameter copy wiring and points-to sets must grow monotonically toward a fixpoint. No flow-sensitive or path-sensitive branching is permitted.
-12. **ECMA frontend isolation**: `trace-ecma` depends only on `trace-ir` and its tree-sitter grammar; it must not depend on `trace-cxx`, `trace-analysis`, or `trace-db`. Normalization must preserve byte offsets, and every exported span must use original-file coordinates. ECMA facts live in `trace_ecma::EcmaFacts` beside the satellite `Program` (`EcmaOutput`) and must not add language-specific fields to the C/C++ core. C/C++ analysis must ignore them. Cross-language bridges, when added, follow the synthetic-edge pattern (`SYNTHETIC_CALL_SITE`) and must be documented in `docs/ECMA.md`.
+12. **ECMA frontend isolation**: `trace-ecma` depends only on `trace-ir` and its tree-sitter grammar; it must not depend on `trace-cxx`, `trace-analysis`, or `trace-db`. Normalization must preserve byte offsets, and every exported span must use original-file coordinates. ECMA facts live in `trace_ecma::EcmaFacts` beside the satellite `Program` (`EcmaOutput`) and must not add language-specific fields to the C/C++ core. C/C++ analysis must ignore them. ANI/NAPI links use database-scoped endpoints and registration sites in the mixed catalog. Document bridge changes in `docs/ECMA.md`.
 13. **Core/satellite and late binding**: C/C++ is the primary program model. Additional languages are optional satellites that emit a common `Program` subset plus typed satellite facts; they must not add language-specific fields to shared core structures. Cross-language work is late-bound through stable symbol keys and bridge records, not through a joint merged `Program` or joint solver. The target contract is fixed in [docs/LANGUAGE_EXTENSIONS.md](docs/LANGUAGE_EXTENSIONS.md).
 
 ## IR flow constraints (`trace-ir/src/flow.rs`)
@@ -133,7 +142,7 @@ Register external function summaries and function models (`FnModelSet`, loaded v
 - Unit tests in each crate (`#[cfg(test)]`)
 - Integration fixtures in `tests/fixtures/<name>/`
 - Each fixture: `*.c` / `*.cpp` sources + optional `expected.json` metadata
-- ECMA frontend fixtures may use `.ets` / `.ts` / `.js` under `tests/fixtures/<name>/` or `tempfile` trees; keep the `tree-sitter-arkts` pin exact and update the grammar-coverage measurements in `docs/ECMA.md` when it changes
+- ECMA frontend fixtures may use `.ets` / `.ats` / `.ts` / `.js` under `tests/fixtures/<name>/` or `tempfile` trees; keep the `tree-sitter-arkts` pin exact and update the grammar-coverage measurements in `docs/ECMA.md` when it changes
 - Run: `cargo test --workspace`
 - Tests that need a scratch tree or a scratch SQLite file use `tempfile` (`tempfile::tempdir()`, or `common::TempDb` in `trace-cli` integration tests): the directory is removed when the value drops, on a failed assertion too, so no PID-suffixed paths and no manual `remove_dir_all`
 - C++ member-call result typing (receiver cv, ref-qualifiers, value categories, casts, lambdas, fields, smart pointers) is checked against a real compiler by `python3 scripts/cpp_overload_diff.py` (needs `clang++` and `target/release/trace`; exits 1 when the exported call edge is a different overload than the compiler picks, `--strict` also when the receiver is left untyped; `--volatile` adds the overload sets that differ in `volatile`, which the analyzer does not model)
@@ -216,8 +225,8 @@ Use `cargo run -p trace-cli --release -- …` (or rebuild `target/release/trace`
 | Function models / summaries | `trace-analysis/src/summaries.rs` (`FnModelSet`, `--models`) → `docs/MODELS.md` |
 | Value slice with execution-context hints (`inspect slice`), memory access edges (`mem_read` / `mem_write`) | `trace-db/src/inspect/slice.rs` (`resolve_slice_start`, `value_slice`, `render_slice`), `trace-analysis/src/memory.rs` (`memory_accesses`), `trace-db/src/export.rs` (`export_flow_graph`, `export_memory_origins`), `trace-cxx/src/lower.rs` (`read_field_receiver`) → `docs/USAGE.md` ("Value slice"), `docs/POINTERS.md` ("Memory access edges") |
 | Callbacks a callee runs / thread entry points (`invoke`, `pthread_create`, `std::thread`) | `trace-analysis/src/summaries.rs` (`Effect::Invoke`, `InvokeArgs`), `solver.rs` (`wire_invocations`, `callback_edges`) → `docs/MODELS.md` ("Callback invocation") |
-| Call order between calls (`--sequencing`, `cfg_*` tables, `inspect sequence`) | `trace-ir/src/cfg.rs` (`FunctionCfg`, `add_variant`, `compact`, `remap`), `trace-cxx/src/cfg_build.rs` (`CfgRecorder`, `build_function_cfg`), `merge.rs` (`merge_unit`), `trace-db/src/export.rs` (`export_cfg`, `read_cfgs`), `trace-db/src/inspect/sequence.rs` (`sequence_graph`, `render_sequence`), `trace-merge/src/lib.rs` (`site_keys`) → `docs/USAGE.md` ("Call sequencing") |
-| Execution contexts (thread/task starts, IPC handlers, multi-instance evidence; `execution_contexts` table) | `trace-analysis/src/contexts.rs`, `summaries.rs` (`ContextKind`), `solver.rs` (`callback_edges`), `trace-cxx/src/lower.rs` (`repeats_in_loop`, `CallSite::in_loop`), `trace-db/src/export.rs`, `trace-merge` → `docs/MODELS.md` ("Execution contexts") |
+| Call order between calls (`--sequencing`, `cfg_*` tables, `inspect sequence`) | `trace-ir/src/cfg.rs` (`FunctionCfg`, `add_variant`, `compact`, `remap`), `trace-cxx/src/cfg_build.rs` (`CfgRecorder`, `build_function_cfg`), `merge.rs` (`merge_unit`), `trace-db/src/export.rs` (`export_cfg`, `read_cfgs`), `trace-db/src/inspect/sequence.rs` (`sequence_graph`, `render_sequence`), `trace-pipeline/src/native_link/mod.rs` (`site_keys`) → `docs/USAGE.md` ("Call sequencing") |
+| Execution contexts (thread/task starts, IPC handlers, multi-instance evidence; `execution_contexts` table) | `trace-analysis/src/contexts.rs`, `summaries.rs` (`ContextKind`), `solver.rs` (`callback_edges`), `trace-cxx/src/lower.rs` (`repeats_in_loop`, `CallSite::in_loop`), `trace-db/src/export.rs`, `trace-pipeline/src/native_link/` → `docs/MODELS.md` ("Execution contexts") |
 | OpenHarmony task/thread primitives (`ffrt::submit`, `PostTask`, `ThreadPool`, timers, HDF work), framework entries (`Thread::Run`, `ProcessEvent`, `OnRemoteDied`), qualified model matching, the receiver a task is queued on | `trace-analysis/src/summaries.rs` (`builtin`, `ModelLookup`: `lookup`, `model`, `entry`; `class_may_be`), `contexts.rs` (`framework_entries`), `trace-cxx/src/lower.rs` (`Receiver`, `CallSite::receiver`) → `docs/MODELS.md` ("Model matching", "Built-in models", "Execution contexts") |
 | Noise macro filtering (`--ignore-macro`, `--ignore-logging`) | `trace-preproc/src/line_map.rs`, `trace-cxx/src/lower.rs`, `trace-analysis/src/summaries.rs` → `docs/USAGE.md` |
 | ECMA source discovery / module resolver | `trace-ecma/src/discover.rs`, `resolve.rs` → [docs/ECMA.md](docs/ECMA.md) |
@@ -226,5 +235,6 @@ Use `cargo run -p trace-cli --release -- …` (or rebuild `target/release/trace`
 | ECMA database / bundle export | `trace-db/src/ecma.rs` (`export_ecma_to_sqlite`, `export_bundle`) → [docs/ECMA.md](docs/ECMA.md) |
 | Multi-language pipeline / CLI | `crates/trace-pipeline/src/lib.rs`, `trace-cli/src/main.rs` (`--languages`, `--bundle`) → [docs/ECMA.md](docs/ECMA.md) |
 | ArkTS eval expectations | `scripts/eval_expected.json` (`arkts` corpus) → [docs/EVAL_REPORT.md](docs/EVAL_REPORT.md) |
+| Lightweight bridge verification | `python3 scripts/check_runtime_bridges.py ~/arkcompiler_runtime_core` after a debug CLI build. Use isolated source files and runtime models. See [stage one](docs/PIPELINE_MIGRATION.md#stage-one-acceptance). |
 | ANI and NAPI linking | `crates/trace-pipeline/src/ani.rs`, `napi.rs`, `bridge_source.rs`, `trace-db/src/ecma.rs`, [ANI demo](docs/ECMA.md#ani-linking-demo), [NAPI demo](docs/ECMA.md#napi-linking-demo) |
 | Builtin fallback macros | `trace-preproc/src/preprocessor.rs`, `tests/fixtures/builtin_macros/` → `docs/PREPROCESSOR.md` |

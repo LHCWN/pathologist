@@ -3,6 +3,7 @@ use crate::TextPool;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,23 @@ pub fn export_to_sqlite(
     pag: &Pag,
     analysis: &AnalysisResult,
     opts: &ExportOptions,
+) -> Result<()> {
+    export_to_sqlite_with_bridge_facts(program, pag, analysis, opts, None)
+}
+
+/// Bridge payload and the native functions whose keys must be exported.
+pub struct NativeBridgeEvidence<'a> {
+    pub payload: &'a str,
+    pub endpoints: &'a BTreeSet<FnId>,
+}
+
+/// Export a native snapshot with optional versioned bridge evidence.
+pub fn export_to_sqlite_with_bridge_facts(
+    program: &Program,
+    pag: &Pag,
+    analysis: &AnalysisResult,
+    opts: &ExportOptions,
+    bridge_facts: Option<NativeBridgeEvidence<'_>>,
 ) -> Result<()> {
     let temp = opts.output.with_extension("db.tmp");
     if let Some(parent) = temp.parent() {
@@ -133,6 +151,10 @@ pub fn export_to_sqlite(
         export_diagnostics(&conn, program, analysis)?;
         conn.execute_batch(INDEXES_V8)?;
         crate::publish_verified(&conn)?;
+        if let Some(evidence) = bridge_facts {
+            crate::ecma::write_bridge_facts(&conn, Some(evidence.payload))?;
+            crate::ecma::write_native_bridge_keys(&conn, program, evidence.endpoints)?;
+        }
         crate::record_database_identity(&conn)?;
         conn.execute_batch("COMMIT;")?;
     }
@@ -1257,7 +1279,7 @@ fn export_call_sites_filtered(
 
 /// The call-order graphs, in function and variant order; row ids count up
 /// from 1 across graphs (see `docs/SQLITE_SCHEMA.md`, "Call sequencing
-/// tables"). Nothing to write without `--sequencing`. trace-merge writes
+/// tables"). Nothing to write without `--sequencing`. the native linker writes
 /// its carried graphs through this too; [`read_cfgs`] reads them back.
 pub fn export_cfg<'a>(
     conn: &Connection,
@@ -2087,6 +2109,9 @@ mod tests {
         let file = program.symbols.add_file(PathBuf::from("/fixture/main.c"));
         program.link_targets = vec![
             trace_ir::LinkTarget {
+                shared_library_hint: None,
+                shared_library_owner: None,
+                output_is_synthetic: false,
                 id: TargetId(0),
                 name: "app".into(),
                 output: PathBuf::from("/fixture/app"),
@@ -2094,6 +2119,9 @@ mod tests {
                 dependencies: vec![TargetId(1)],
             },
             trace_ir::LinkTarget {
+                shared_library_hint: None,
+                shared_library_owner: None,
+                output_is_synthetic: false,
                 id: TargetId(1),
                 name: "lib".into(),
                 output: PathBuf::from("/fixture/lib.so"),

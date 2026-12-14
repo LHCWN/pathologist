@@ -64,9 +64,12 @@ pub(crate) fn record_link_targets(program: &mut Program, links: &LinkDatabase) {
     for (index, spec) in links.targets.iter().enumerate() {
         let id = TargetId(index as u32);
         program.link_targets.push(LinkTarget {
+            shared_library_hint: spec.shared_library_hint.clone(),
+            shared_library_owner: spec.shared_library_owner.map(|id| TargetId(id as u32)),
             id,
             name: spec.name.clone(),
             output: spec.output.clone(),
+            output_is_synthetic: spec.output_is_synthetic,
             sources: spec
                 .sources
                 .iter()

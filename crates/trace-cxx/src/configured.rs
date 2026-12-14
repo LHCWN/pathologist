@@ -147,6 +147,8 @@ pub(super) fn build(
                 config.accumulate_macros = false;
             }
             config.record_conditionals = opts.explore || opts.record_conditionals;
+            config.missing_header_macros = opts.missing_header_macros;
+            config.default_missing_header_macros = opts.default_missing_header_macros;
             config.source_observer.clone_from(&opts.source_observer);
             if config.source_cache.is_none() {
                 config.source_cache.clone_from(&raw_sources);

@@ -1,0 +1,10 @@
+/* Package header and native declarations keep their source positions. */
+package std.core;
+export namespace Intl {
+    export class DisplayNames {
+        private native static ofNative(value: int): int;
+        static of(value: int): int { return DisplayNames.ofNative(value); }
+    }
+}
+export native function nativeTestFunction(value: long): long;
+export function run(): long { return nativeTestFunction(1); }

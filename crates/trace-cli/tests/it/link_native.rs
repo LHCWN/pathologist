@@ -1,51 +1,18 @@
+use super::common::link_native_snapshots;
 use rusqlite::Connection;
 use std::fs;
 use std::process::Command;
 use tempfile::tempdir;
-use trace_merge::{merge_databases, MergeOptions, WarningKind};
+use trace_pipeline::LinkWarningKind;
 
-fn trace_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_trace-merge")
+fn trace_cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_trace")
 }
 
-fn trace_cli_bin() -> std::path::PathBuf {
-    static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        // Let cargo decide whether `trace` is fresh and where it lives: the
-        // compiler-artifact message carries the executable path, so this works
-        // for any target dir, profile or `--target` layout.
-        let release = std::path::Path::new(env!("CARGO_BIN_EXE_trace-merge"))
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n == "release");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let mut cmd = Command::new(cargo);
-        cmd.args([
-            "build",
-            "-q",
-            "-p",
-            "trace-cli",
-            "--bin",
-            "trace",
-            "--message-format=json",
-        ]);
-        if release {
-            cmd.arg("--release");
-        }
-        let output = cmd.output().expect("failed to run cargo build");
-        assert!(
-            output.status.success(),
-            "failed to build trace-cli:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|msg| msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "trace")
-            .and_then(|msg| msg["executable"].as_str().map(std::path::PathBuf::from))
-            .expect("cargo reported no `trace` executable")
-    })
-    .clone()
+fn link_command() -> Command {
+    let mut command = Command::new(trace_cli_bin());
+    command.arg("merge");
+    command
 }
 
 /// `trace analyze repo -o db` with the workspace's own CLI.
@@ -70,14 +37,7 @@ fn merged_database_exposes_lambda_free_public_relations() {
     let input = tmp.path().join("input.db");
     analyze_repo(&fixture, &input);
     let output = tmp.path().join("merged.db");
-    merge_databases(
-        &[input],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[input], &output).unwrap();
     let conn = Connection::open(&output).unwrap();
     let count: i64 = conn
         .query_row(
@@ -100,6 +60,21 @@ fn merged_database_exposes_lambda_free_public_relations() {
         )
         .unwrap();
     assert!(lambdas > 0);
+    for (identity_table, parent) in [
+        ("merge_function_identities", "functions"),
+        ("merge_target_identities", "link_targets"),
+        ("merge_call_site_identities", "call_sites_data"),
+    ] {
+        let (relation, kind): (String, String) = conn
+            .query_row(
+                r#"SELECT fk."table", parent.type FROM pragma_foreign_key_list(?1) fk
+               JOIN sqlite_schema parent ON parent.name = fk."table""#,
+                [identity_table],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((relation.as_str(), kind.as_str()), (parent, "table"));
+    }
     assert_eq!(
         conn.query_row(
             "SELECT count(*) FROM functions WHERE instr(name,'::$lambda')>0",
@@ -127,14 +102,7 @@ fn merged_database_exposes_lambda_free_public_relations() {
     };
     let ids = projected_ids(&conn);
     let output_again = tmp.path().join("merged-again.db");
-    merge_databases(
-        &[output],
-        &MergeOptions {
-            output: output_again.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[output], &output_again).unwrap();
     let again = Connection::open(&output_again).unwrap();
     assert_eq!(
         again
@@ -161,14 +129,7 @@ fn merged_database_exposes_lambda_free_public_relations() {
         )
         .unwrap();
     let extended = tmp.path().join("extended.db");
-    merge_databases(
-        &[extra, output_again],
-        &MergeOptions {
-            output: extended.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[extra, output_again], &extended).unwrap();
     assert_eq!(
         projected_ids(&Connection::open(extended).unwrap()),
         ids,
@@ -204,14 +165,7 @@ fn merge_keeps_unresolved_internal_calls_file_local() {
         inputs.push(db);
     }
     let output = tmp.path().join("merged.db");
-    let report = merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&inputs, &output).unwrap();
     let conn = Connection::open(output).unwrap();
     let callee: (String, i64) = conn.query_row(
         "SELECT f.linkage, f.is_defined FROM call_edges e JOIN functions f ON f.id=e.callee_fn_id
@@ -295,18 +249,11 @@ fn shared_header_images_do_not_collide_or_make_external_calls_ambiguous() {
         if reverse {
             inputs.reverse();
         }
-        let report = merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: output.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        let report = link_native_snapshots(&inputs, &output).unwrap();
         let collisions: Vec<_> = report
             .warnings
             .iter()
-            .filter(|w| w.kind == WarningKind::MultipleDefinitions)
+            .filter(|w| w.kind == LinkWarningKind::MultipleDefinitions)
             .map(|w| w.symbol.as_deref().unwrap())
             .collect();
         assert_eq!(
@@ -397,14 +344,7 @@ fn ambiguous_legacy_declaration_stays_separate_in_either_input_order() {
             inputs.reverse();
         }
         let output = tmp.path().join(format!("merged-{reverse}.db"));
-        merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: output.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        link_native_snapshots(&inputs, &output).unwrap();
         let conn = Connection::open(output).unwrap();
         let declarations: (i64, i64) = conn
             .query_row(
@@ -452,18 +392,11 @@ fn strong_definition_collisions_include_legacy_signatures() {
         }
         inputs.push(db);
     }
-    let report = merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: tmp.path().join("merged.db"),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&inputs, &tmp.path().join("merged.db")).unwrap();
     let collisions: Vec<_> = report
         .warnings
         .iter()
-        .filter(|warning| warning.kind == WarningKind::MultipleDefinitions)
+        .filter(|warning| warning.kind == LinkWarningKind::MultipleDefinitions)
         .collect();
     assert_eq!(collisions.len(), 1);
     assert_eq!(collisions[0].symbol.as_deref(), Some("take"));
@@ -520,14 +453,7 @@ int main() { return take(nullptr) + shared_decl(nullptr); }
     let output = tmp.path().join("merged.db");
     let mut first_edge_ids = None;
     for _ in 0..2 {
-        let report = merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: output.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        let report = link_native_snapshots(&inputs, &output).unwrap();
         assert_eq!(report.ambiguous_calls, 0);
         let conn = Connection::open(&output).unwrap();
         let direct_images: i64 = conn
@@ -612,14 +538,7 @@ fn shared_header_unresolved_callgraph_matches_joint_analysis() {
     let joint = tmp.path().join("joint.db");
     analyze_repo(&sources, &joint);
     let merged = tmp.path().join("merged.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: merged.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &merged).unwrap();
 
     let mut graphs = Vec::new();
     for (db, copies) in [(&joint, 1), (&merged, 2)] {
@@ -705,14 +624,7 @@ fn shared_header_prototypes_deduplicate_across_images_and_keep_owner_visibility(
         if reverse {
             inputs.reverse();
         }
-        let report = merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: output.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        let report = link_native_snapshots(&inputs, &output).unwrap();
         assert_eq!(report.header_functions_deduped, 1);
         let conn = Connection::open(&output).unwrap();
         let prototypes: (i64, i64, i64) = conn.query_row(
@@ -797,14 +709,7 @@ fn merge_preserves_functions_in_distinct_link_targets() {
         vec![&input, &provider_db],
         vec![&provider_db, &input],
     ] {
-        let report = merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: output.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        let report = link_native_snapshots(&inputs, &output).unwrap();
         assert_eq!(
             graph(&output),
             before,
@@ -813,7 +718,7 @@ fn merge_preserves_functions_in_distinct_link_targets() {
         assert!(!report
             .warnings
             .iter()
-            .any(|w| w.kind == WarningKind::WeakOverride));
+            .any(|w| w.kind == LinkWarningKind::WeakOverride));
     }
 }
 
@@ -823,7 +728,7 @@ fn merge_keeps_all_exact_candidates_in_the_callers_target() {
     let input = tmp.path().join("input.db");
     empty_merge_input(&input);
     // Exercise an unresolved edge directly: the ordinary analyzer already
-    // resolves these definitions and does not leave that edge for the merger.
+    // resolves these definitions and does not leave that edge for the native linker.
     Connection::open(&input).unwrap().execute_batch(
         "INSERT INTO files VALUES (1, '/source/code.cpp', '', 0);
          INSERT INTO link_targets VALUES (1, 'app', 'app'), (2, 'other', 'other');
@@ -838,14 +743,7 @@ fn merge_keeps_all_exact_candidates_in_the_callers_target() {
          INSERT INTO call_edges VALUES (1,1,1,2,'external');"
     ).unwrap();
     let output = tmp.path().join("merged.db");
-    let report = merge_databases(
-        &[input],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&[input], &output).unwrap();
     assert_eq!(report.ambiguous_calls, 1);
     let conn = Connection::open(output).unwrap();
     let rows = conn
@@ -895,14 +793,7 @@ fn fallback_strength_selection_requires_matching_bindings() {
             inputs.push(db);
         }
         let output = tmp.path().join("merged.db");
-        let report = merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: output.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        let report = link_native_snapshots(&inputs, &output).unwrap();
         assert_eq!(report.ambiguous_calls, usize::from(missing_bindings));
         let conn = Connection::open(output).unwrap();
         let targets: Vec<(i64, String)> = conn
@@ -940,14 +831,7 @@ fn merge_fallback_does_not_discard_a_different_weak_overload() {
         inputs.push(db);
     }
     let output = tmp.path().join("merged.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &output).unwrap();
     let conn = Connection::open(output).unwrap();
     let callees = conn
         .prepare(
@@ -1040,14 +924,7 @@ fn test_cross_repo_callgraph_restoration() {
     }
 
     // Now run merge
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge failed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge failed");
 
     assert_eq!(report.input_dbs.len(), 2);
     assert_eq!(report.cross_repo_calls_resolved, 1);
@@ -1156,14 +1033,8 @@ fn test_merge_problem_reporting() {
         analyze_repo(repo, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b, &db_c],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should complete with warnings");
+    let report = link_native_snapshots(&[&db_a, &db_b, &db_c], &db_merged)
+        .expect("merge should complete with warnings");
 
     assert_eq!(report.input_dbs.len(), 3);
     assert_eq!(report.external_calls_unresolved, 1);
@@ -1172,7 +1043,7 @@ fn test_merge_problem_reporting() {
     let collision_warning = report
         .warnings
         .iter()
-        .find(|w| w.kind == WarningKind::MultipleDefinitions);
+        .find(|w| w.kind == LinkWarningKind::MultipleDefinitions);
     assert!(collision_warning.is_some());
     let w = collision_warning.unwrap();
     assert_eq!(w.symbol.as_deref(), Some("shared_calc"));
@@ -1182,7 +1053,7 @@ fn test_merge_problem_reporting() {
     let unresolved_warning = report
         .warnings
         .iter()
-        .find(|w| w.kind == WarningKind::UnresolvedExternal);
+        .find(|w| w.kind == LinkWarningKind::UnresolvedExternal);
     assert!(unresolved_warning.is_some());
     let u = unresolved_warning.unwrap();
     assert_eq!(u.symbol.as_deref(), Some("missing_system_api"));
@@ -1200,7 +1071,7 @@ fn test_merge_problem_reporting() {
 }
 
 #[test]
-fn test_cli_trace_merge() {
+fn test_cli_link_native() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
 
@@ -1224,8 +1095,8 @@ fn test_cli_trace_merge() {
         analyze_repo(repo, db);
     }
 
-    // Run trace-merge CLI binary
-    let output = Command::new(trace_bin())
+    // Run trace merge CLI binary
+    let output = link_command()
         .args([
             db_a.to_str().unwrap(),
             db_b.to_str().unwrap(),
@@ -1234,7 +1105,7 @@ fn test_cli_trace_merge() {
             "--verbose",
         ])
         .output()
-        .expect("failed to run trace-merge binary");
+        .expect("failed to run trace merge binary");
 
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1287,19 +1158,12 @@ fn test_weak_symbol_override_across_repos() {
         analyze_repo(repo, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     assert!(report
         .warnings
         .iter()
-        .any(|w| w.kind == WarningKind::WeakOverride));
+        .any(|w| w.kind == LinkWarningKind::WeakOverride));
 
     // Verify in merged DB that the call from check_version is retargeted to Repo B's strong definition
     let conn = Connection::open(&db_merged).unwrap();
@@ -1325,24 +1189,12 @@ fn test_invalid_and_duplicate_inputs() {
     let root = tmp.path();
 
     // Empty inputs
-    let err = merge_databases::<&str>(
-        &[],
-        &MergeOptions {
-            output: root.join("out.db"),
-            verbose: false,
-        },
-    );
+    let err = link_native_snapshots::<&str>(&[], &root.join("out.db"));
     assert!(err.is_err());
     assert!(err.unwrap_err().to_string().contains("no input databases"));
 
     // Non-existent input
-    let err = merge_databases(
-        &[root.join("nonexistent.db")],
-        &MergeOptions {
-            output: root.join("out.db"),
-            verbose: false,
-        },
-    );
+    let err = link_native_snapshots(&[root.join("nonexistent.db")], &root.join("out.db"));
     assert!(err.is_err());
 }
 
@@ -1396,14 +1248,7 @@ fn test_cross_repo_cpp_overload_resolution() {
 
     analyze_repo(&repo_b, &db_b);
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     // Both calls should be resolved without treating overloads as multiple definition collisions
     assert_eq!(report.cross_repo_calls_resolved, 2);
@@ -1411,7 +1256,7 @@ fn test_cross_repo_cpp_overload_resolution() {
         report
             .warnings
             .iter()
-            .filter(|w| w.kind == WarningKind::MultipleDefinitions)
+            .filter(|w| w.kind == LinkWarningKind::MultipleDefinitions)
             .count(),
         0
     );
@@ -1500,14 +1345,8 @@ fn test_ambiguous_calls_produce_edges_to_all_candidates() {
         analyze_repo(dir, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b, &db_app],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report =
+        link_native_snapshots(&[&db_a, &db_b, &db_app], &db_merged).expect("merge should succeed");
 
     assert!(report.ambiguous_calls >= 2);
 
@@ -1609,14 +1448,7 @@ fn test_array_parameter_decay_signature_matching() {
         analyze_repo(dir, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     assert_eq!(report.cross_repo_calls_resolved, 1);
     assert_eq!(report.external_calls_unresolved, 0);
@@ -1693,14 +1525,8 @@ fn test_multi_weak_summary_count_and_edge_deduplication() {
         analyze_repo(repo, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b, &db_c],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report =
+        link_native_snapshots(&[&db_a, &db_b, &db_c], &db_merged).expect("merge should succeed");
 
     // Summary line reports ambiguous call count matching the multi-weak arm!
     assert_eq!(report.ambiguous_calls, 1);
@@ -1786,14 +1612,7 @@ fn test_fallback_overloads_emit_ambiguous_and_no_duplicates() {
         analyze_repo(repo, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     assert_eq!(report.ambiguous_calls, 1);
 
@@ -1876,14 +1695,7 @@ fn test_fn_prefix_overload_resolution_not_treated_as_generic() {
         analyze_repo(repo, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     assert_eq!(report.cross_repo_calls_resolved, 1);
     assert_eq!(report.ambiguous_calls, 0);
@@ -1944,14 +1756,7 @@ fn test_indirect_call_resolution_preserves_indirect_resolution() {
         analyze_repo(repo, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     assert_eq!(report.cross_repo_calls_resolved, 1);
 
@@ -2012,21 +1817,14 @@ fn test_weak_override_only_emitted_for_cross_repo_override() {
         analyze_repo(repo, db);
     }
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged,
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     // Intra-repo weak overrides must NOT trigger WeakOverride warning
     assert!(
         !report
             .warnings
             .iter()
-            .any(|w| w.kind == WarningKind::WeakOverride),
+            .any(|w| w.kind == LinkWarningKind::WeakOverride),
         "intra-repo weak override must not generate cross-repo WeakOverride warning"
     );
 }
@@ -2118,14 +1916,7 @@ fn test_header_function_dedup_clears_is_dep_for_owner_repo() {
     assert!(status_b.success());
 
     // Merge databases: db_a first (where svc_action had is_dep = 1), then db_b (owner where is_dep = 0)
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: true,
-        },
-    )
-    .expect("merge should succeed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge should succeed");
 
     assert!(report.header_functions_deduped >= 1);
 
@@ -2156,13 +1947,7 @@ fn test_cannot_overwrite_input_database() {
 
     analyze_repo(&repo_a, &db_a);
 
-    let err = merge_databases(
-        &[&db_a],
-        &MergeOptions {
-            output: db_a.clone(),
-            verbose: false,
-        },
-    );
+    let err = link_native_snapshots(&[&db_a], &db_a);
 
     assert!(err.is_err());
     let msg = err.unwrap_err().to_string();
@@ -2203,11 +1988,11 @@ fn merged_database_permissions_follow_umask() {
         let result = Command::new("sh")
             .args([
                 "-c",
-                "umask \"$1\" && exec \"$2\" \"$3\" -o \"$4\"",
-                "trace-merge-umask",
+                "umask \"$1\" && exec \"$2\" merge \"$3\" -o \"$4\"",
+                "snapshot-merge-umask",
                 mask,
             ])
-            .arg(trace_bin())
+            .arg(trace_cli_bin())
             .arg(&input)
             .arg(&output)
             .output()
@@ -2235,14 +2020,7 @@ fn merge_staging_does_not_overwrite_an_input_and_replaces_existing_output() {
     let before = fs::read(&input).unwrap();
     fs::write(&output, "previous output").unwrap();
 
-    merge_databases(
-        &[&input],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[&input], &output).unwrap();
 
     assert_eq!(
         fs::read(&input).unwrap(),
@@ -2271,14 +2049,7 @@ fn failed_merge_publication_keeps_destination_and_cleans_staging() {
     fs::create_dir(&output).unwrap();
     fs::write(output.join("keep"), "existing data").unwrap();
 
-    let error = merge_databases(
-        &[&input],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap_err();
+    let error = link_native_snapshots(&[&input], &output).unwrap_err();
 
     assert!(error.to_string().contains("failed to publish"));
     assert_eq!(fs::read(&input).unwrap(), before);
@@ -2375,14 +2146,7 @@ fn test_undeclared_receiver_member_call_relinks_to_defining_repo() {
         ]
     );
 
-    let report = merge_databases(
-        &[&db_a, &db_b],
-        &MergeOptions {
-            output: db_merged.clone(),
-            verbose: false,
-        },
-    )
-    .expect("merge failed");
+    let report = link_native_snapshots(&[&db_a, &db_b], &db_merged).expect("merge failed");
     assert_eq!(report.cross_repo_calls_resolved, 2);
     assert_eq!(report.external_calls_unresolved, 0);
 
@@ -2410,11 +2174,9 @@ fn schema_compatibility_checks_versions_and_required_v7_and_v8_structures() {
     .unwrap();
     drop(conn);
     let output = tmp.path().join("merged.db");
-    let options = MergeOptions {
-        output: output.clone(),
-        verbose: false,
-    };
-    let error = merge_databases(&[&old], &options).unwrap_err().to_string();
+    let error = link_native_snapshots(&[&old], &output)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("database has version 6, expected 7"),
         "{error}"
@@ -2422,7 +2184,7 @@ fn schema_compatibility_checks_versions_and_required_v7_and_v8_structures() {
     assert!(error.contains("re-analyze"), "{error}");
     assert!(!output.exists());
     fs::write(&output, b"existing output").unwrap();
-    assert!(merge_databases(&[&old], &options).is_err());
+    assert!(link_native_snapshots(&[&old], &output).is_err());
     assert_eq!(fs::read(&output).unwrap(), b"existing output");
 
     let mut current = Vec::new();
@@ -2466,9 +2228,9 @@ fn schema_compatibility_checks_versions_and_required_v7_and_v8_structures() {
         current.push(path);
     }
     // Every input is checked, including an old database following a valid one.
-    assert!(merge_databases(&[&current[0], &old], &options).is_err());
+    assert!(link_native_snapshots(&[&current[0], &old], &output).is_err());
     assert_eq!(fs::read(&output).unwrap(), b"existing output");
-    let report = merge_databases(&current, &options).unwrap();
+    let report = link_native_snapshots(&current, &output).unwrap();
     assert_eq!(report.functions_defined, 2);
     let merged = Connection::open(&output).unwrap();
     let version: i64 = merged
@@ -2491,9 +2253,11 @@ fn schema_compatibility_checks_versions_and_required_v7_and_v8_structures() {
             .unwrap();
         drop(broken);
         fs::write(&output, b"existing output").unwrap();
-        let error = merge_databases(&current, &options).unwrap_err().to_string();
+        let error = link_native_snapshots(&current, &output)
+            .unwrap_err()
+            .to_string();
         assert!(
-            error.contains("missing trace-merge capability"),
+            error.contains("missing snapshot linking capability"),
             "{table}: {error}"
         );
         assert!(
@@ -2586,17 +2350,10 @@ fn merged_export_reports_dataflow_limitation_before_symbol_lookup() {
         error.contains("untouched") && error.contains("no value-flow node"),
         "{error}"
     );
-    assert!(!error.contains("trace-merge"), "{error}");
+    assert!(!error.contains("merged C/C++ database"), "{error}");
 
     let output = tmp.path().join("merged.db");
-    merge_databases(
-        &[&original],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[&original], &output).unwrap();
     let merged = Connection::open(&output).unwrap();
     for table in [
         "variables",
@@ -2620,7 +2377,7 @@ fn merged_export_reports_dataflow_limitation_before_symbol_lookup() {
     assert!(!unavailable.status.success());
     let error = String::from_utf8_lossy(&unavailable.stderr);
     for expected in [
-        "trace-merge output",
+        "merged C/C++ database",
         "PAG flow graphs or provenance",
         "original trace analyze database",
         "combined source tree",
@@ -2665,14 +2422,7 @@ fn execution_contexts_carry_over_with_remapped_ids() {
     analyze_repo(&repo_a, &db_a);
     analyze_repo(&repo_b, &db_b);
     let merged = root.join("merged.db");
-    merge_databases(
-        &[db_a, db_b],
-        &MergeOptions {
-            output: merged.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[db_a, db_b], &merged).unwrap();
 
     let conn = Connection::open(&merged).unwrap();
     let mut stmt = conn
@@ -2789,14 +2539,7 @@ fn a_context_started_at_a_declared_callback_enters_its_definition() {
     analyze_repo(&repo_a, &db_a);
     analyze_repo(&repo_b, &db_b);
     let merged = root.join("merged.db");
-    merge_databases(
-        &[db_a, db_b],
-        &MergeOptions {
-            output: merged.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[db_a, db_b], &merged).unwrap();
 
     let conn = Connection::open(&merged).unwrap();
     let rows: Vec<(String, i64, i64)> = conn
@@ -2873,14 +2616,7 @@ fn merged_execution_contexts_list_ipc_handlers_last() {
     analyze_repo(&repo_a, &db_a);
     analyze_repo(&repo_b, &db_b);
     let merged = root.join("merged.db");
-    merge_databases(
-        &[db_a, db_b],
-        &MergeOptions {
-            output: merged.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[db_a, db_b], &merged).unwrap();
 
     let conn = Connection::open(&merged).unwrap();
     let mut stmt = conn
@@ -2907,7 +2643,7 @@ fn merged_execution_contexts_list_ipc_handlers_last() {
 /// `execution_contexts` is an additive v7 table: an input exported before it
 /// existed still merges, contributes no rows and is named in a merge-stage
 /// diagnostic; an input that has the table must have every column the
-/// merger reads.
+/// native linker reads.
 #[test]
 fn execution_contexts_are_optional_in_v7_inputs_and_validated_when_present() {
     let tmp = tempdir().unwrap();
@@ -2935,15 +2671,11 @@ fn execution_contexts_are_optional_in_v7_inputs_and_validated_when_present() {
         .unwrap();
 
     let output = root.join("merged.db");
-    let options = MergeOptions {
-        output: output.clone(),
-        verbose: false,
-    };
-    let report = merge_databases(&[&current, &earlier], &options).unwrap();
+    let report = link_native_snapshots(&[&current, &earlier], &output).unwrap();
     let missing: Vec<_> = report
         .warnings
         .iter()
-        .filter(|w| w.kind == WarningKind::MissingExecutionContexts)
+        .filter(|w| w.kind == LinkWarningKind::MissingExecutionContexts)
         .collect();
     assert_eq!(missing.len(), 1, "{:?}", report.warnings);
     assert!(
@@ -2986,17 +2718,20 @@ fn execution_contexts_are_optional_in_v7_inputs_and_validated_when_present() {
     assert_eq!(diagnostics, 1);
     drop(merged);
 
-    // A nominal v7 input whose table lacks a column the merger reads is
+    // A nominal v7 input whose table lacks a column the native linker reads is
     // rejected before any output is replaced.
     Connection::open(&current)
         .unwrap()
         .execute_batch("ALTER TABLE execution_contexts RENAME COLUMN multi_instance TO other")
         .unwrap();
     fs::write(&output, b"existing output").unwrap();
-    let error = merge_databases(&[&current], &options)
+    let error = link_native_snapshots(&[&current], &output)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("missing trace-merge capability"), "{error}");
+    assert!(
+        error.contains("missing snapshot linking capability"),
+        "{error}"
+    );
     assert!(
         error.contains("execution_contexts") && error.contains("multi_instance"),
         "{error}"
@@ -3042,14 +2777,7 @@ fn merged_execution_contexts_keep_their_model() {
     analyze_repo(&repo_a, &db_a);
     analyze_repo(&repo_b, &db_b);
     let merged = root.join("merged.db");
-    merge_databases(
-        &[db_a, db_b],
-        &MergeOptions {
-            output: merged.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[db_a, db_b], &merged).unwrap();
 
     let conn = Connection::open(&merged).unwrap();
     let mut stmt = conn
@@ -3112,15 +2840,11 @@ fn sequencing_inputs(
         .collect()
 }
 
-fn merge_into(inputs: &[std::path::PathBuf], output: &std::path::Path) -> trace_merge::MergeReport {
-    merge_databases(
-        inputs,
-        &MergeOptions {
-            output: output.to_path_buf(),
-            verbose: false,
-        },
-    )
-    .unwrap()
+fn merge_into(
+    inputs: &[std::path::PathBuf],
+    output: &std::path::Path,
+) -> trace_pipeline::NativeLinkReport {
+    link_native_snapshots(inputs, output).unwrap()
 }
 
 fn sequencing_marker(conn: &Connection) -> serde_json::Value {
@@ -3232,7 +2956,7 @@ fn sequenced_inputs_merge_into_a_complete_call_order() {
         !report
             .warnings
             .iter()
-            .any(|w| w.kind == WarningKind::MissingSequencing),
+            .any(|w| w.kind == LinkWarningKind::MissingSequencing),
         "{:?}",
         report.warnings
     );
@@ -3297,7 +3021,7 @@ fn mixed_inputs_merge_into_partial_sequencing_with_a_diagnostic() {
     let missing: Vec<_> = report
         .warnings
         .iter()
-        .filter(|w| w.kind == WarningKind::MissingSequencing)
+        .filter(|w| w.kind == LinkWarningKind::MissingSequencing)
         .collect();
     assert_eq!(missing.len(), 1, "{:?}", report.warnings);
     assert!(
@@ -3356,7 +3080,7 @@ fn unsequenced_inputs_merge_without_call_order() {
         !report
             .warnings
             .iter()
-            .any(|w| w.kind == WarningKind::MissingSequencing),
+            .any(|w| w.kind == LinkWarningKind::MissingSequencing),
         "nothing to diagnose when no input is sequenced: {:?}",
         report.warnings
     );
@@ -3801,14 +3525,7 @@ fn a_cfg_row_naming_an_unknown_file_is_an_error() {
         input.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
         input.execute(update, []).unwrap();
         drop(input);
-        let error = merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: tmp.path().join("merged.db"),
-                verbose: false,
-            },
-        )
-        .unwrap_err();
+        let error = link_native_snapshots(&inputs, &tmp.path().join("merged.db")).unwrap_err();
         let error = format!("{error:#}");
         assert!(
             error.contains("9999") && error.contains("repo_a.db"),
@@ -3827,16 +3544,13 @@ fn a_sequenced_input_must_have_every_cfg_column() {
         .unwrap();
     let output = tmp.path().join("merged.db");
     fs::write(&output, b"existing output").unwrap();
-    let error = merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("missing trace-merge capability"), "{error}");
+    let error = link_native_snapshots(&inputs, &output)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("missing snapshot linking capability"),
+        "{error}"
+    );
     assert!(
         error.contains("cfg_events") && error.contains("expansion_col"),
         "{error}"
@@ -4014,14 +3728,7 @@ fn merge_rekeys_summary_ipc_callers_to_all_reachable_sender_definitions() {
     let out = root.join("out.db");
     analyze_datashare_repo(&media, &m);
     analyze_repo(&framework, &f);
-    merge_databases(
-        &[m, f],
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[m, f], &out).unwrap();
     let c = Connection::open(&out).unwrap();
     assert_eq!(count_reachable_media_stubs(&c), 1);
     let bridges: i64 = c.query_row("SELECT count(*) FROM call_edges e JOIN functions caller ON caller.id=e.caller_fn_id WHERE e.resolution='ipc' AND e.call_site_id IS NULL AND caller.name='OHOS::DataShare::DataShareHelper::OpenFile' AND caller.is_defined=1", [], |r|r.get(0)).unwrap();
@@ -4062,14 +3769,7 @@ fn separate_repositories_restore_send_transact_cmd_bridges() {
         .iter()
         .all(|db| !named_edges(db).iter().any(|(_, _, r)| r == "ipc")));
     let output = tmp.path().join("merged.db");
-    let report = merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&inputs, &output).unwrap();
     assert_eq!(report.ipc_bridges_added, 7);
     let edges: std::collections::BTreeSet<_> = named_edges(&output)
         .into_iter()
@@ -4141,18 +3841,11 @@ fn separate_repositories_restore_ipc_and_virtual_provider_path() {
         .iter()
         .all(|db| !named_edges(db).iter().any(|(_, _, r)| r == "ipc")));
     let output = tmp.path().join("all.db");
-    let report = merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&inputs, &output).unwrap();
     assert!(report.ipc_bridges_added > 0);
     assert!(report.member_calls_added > 0);
     let cli_output = tmp.path().join("cli.db");
-    let cli = Command::new(trace_bin())
+    let cli = link_command()
         .args(&inputs)
         .arg("-o")
         .arg(&cli_output)
@@ -4220,33 +3913,12 @@ fn separate_repositories_restore_ipc_and_virtual_provider_path() {
         .unwrap();
     drop(legacy);
     let mixed = tmp.path().join("mixed.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: mixed.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &mixed).unwrap();
     assert_eq!(edges, named_edges(&mixed));
     let stage = tmp.path().join("stage.db");
-    merge_databases(
-        &inputs[1..],
-        &MergeOptions {
-            output: stage.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs[1..], &stage).unwrap();
     let nested = tmp.path().join("nested.db");
-    merge_databases(
-        &[inputs[0].clone(), stage],
-        &MergeOptions {
-            output: nested.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[inputs[0].clone(), stage], &nested).unwrap();
     assert_eq!(edges, named_edges(&nested));
 }
 
@@ -4266,44 +3938,23 @@ fn cross_repo_linking_respects_no_ipc_and_legacy_metadata() {
     let stub = tmp.path().join("stub.db");
     analyze_repo(&cross_ipc_fixture("stub"), &stub);
     let output = tmp.path().join("merged.db");
-    merge_databases(
-        &[proxy.clone(), stub.clone()],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&[proxy.clone(), stub.clone()], &output).unwrap();
     assert!(named_edges(&output).iter().all(|(_, _, r)| r != "ipc"));
     Connection::open(&proxy)
         .unwrap()
         .execute_batch("DROP TABLE linking_facts")
         .unwrap();
-    let report = merge_databases(
-        &[proxy.clone(), stub.clone()],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&[proxy.clone(), stub.clone()], &output).unwrap();
     assert!(report
         .warnings
         .iter()
-        .any(|w| w.kind == WarningKind::MissingLinkingFacts));
+        .any(|w| w.kind == LinkWarningKind::MissingLinkingFacts));
     Connection::open(&stub)
         .unwrap()
         .execute("UPDATE linking_facts SET version=99", [])
         .unwrap();
     let before = fs::read(&output).unwrap();
-    assert!(merge_databases(
-        &[proxy, stub],
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false
-        }
-    )
-    .is_err());
+    assert!(link_native_snapshots(&[proxy, stub], &output).is_err());
     assert_eq!(before, fs::read(output).unwrap());
 }
 
@@ -4347,14 +3998,7 @@ fn cross_repo_members_keep_overload_nonvirtual_and_final_rules() {
         inputs.push(db);
     }
     let out = tmp.path().join("out.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let c = Connection::open(&out).unwrap();
     let methods:Vec<String>=c.prepare("SELECT f.signature FROM call_edges e JOIN functions a ON a.id=e.caller_fn_id JOIN functions f ON f.id=e.callee_fn_id WHERE a.name='api::invoke' AND f.name='api::Derived::Run'").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
     assert_eq!(methods.len(), 1, "{methods:?}");
@@ -4404,14 +4048,7 @@ fn cross_repo_ipc_crosses_images_but_member_recovery_requires_link_visibility() 
         inputs.push(db);
     }
     let output = tmp.path().join("all.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &output).unwrap();
     let c = Connection::open(&output).unwrap();
     let ipc:i64=c.query_row("SELECT count(*) FROM call_edges e JOIN functions a ON a.id=e.caller_fn_id JOIN functions b ON b.id=e.callee_fn_id WHERE e.resolution='ipc' AND a.target_id!=b.target_id",[],|r|r.get(0)).unwrap();
     assert!(ipc > 0);
@@ -4881,14 +4518,7 @@ void qualified_pointer(const T*&&) {}
         inputs.push(db);
     }
     let out = tmp.path().join("out.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let conn = Connection::open(&out).unwrap();
     let mut stmt = conn
         .prepare(
@@ -5168,14 +4798,7 @@ template<> int* realloc<int, long>(int, long&&) { return nullptr; }
         assert_eq!(count, 1, "{identity} in {}", db.display());
     }
     let out = tmp.path().join("out.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let conn = Connection::open(&out).unwrap();
     let mut stmt = conn
         .prepare(
@@ -5268,14 +4891,7 @@ template<class T> int* malloc(int) { return nullptr; }
         assert_eq!(signature, "app::malloc(int) <template>");
     }
     let out = tmp.path().join("out.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let conn = Connection::open(out).unwrap();
     let mut stmt = conn
         .prepare(
@@ -5325,14 +4941,7 @@ fn legacy_unmarked_allocator_keeps_template_and_strong_ordinary_candidates() {
         inputs.push(db);
     }
     let out = dir.path().join("merged.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let conn = Connection::open(out).unwrap();
     let mut stmt = conn
         .prepare(
@@ -5405,14 +5014,7 @@ template<> int* malloc<2>(int) { return nullptr; }
         inputs.push(db);
     }
     let out = dir.path().join("merged.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let conn = Connection::open(out).unwrap();
     for (caller, identity) in [
         (
@@ -5471,14 +5073,7 @@ fn mixed_allocator_signature_versions_prefer_strong_ordinary_definitions() {
             inputs.push(db);
         }
         let out = dir.path().join("merged.db");
-        merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: out.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        link_native_snapshots(&inputs, &out).unwrap();
         let conn = Connection::open(out).unwrap();
         let mut stmt = conn
             .prepare(
@@ -5539,14 +5134,7 @@ fn unresolved_allocator_arguments_keep_distinct_weak_specializations() {
 
     for (count, weak) in [(3, 1), (4, 0)] {
         let out = dir.path().join(format!("merged-{count}.db"));
-        merge_databases(
-            &inputs[..count],
-            &MergeOptions {
-                output: out.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        link_native_snapshots(&inputs[..count], &out).unwrap();
         let conn = Connection::open(out).unwrap();
         let mut stmt = conn
             .prepare(
@@ -5638,14 +5226,7 @@ fn check_mixed_padded_specializations(weak_caller: bool) {
             1
         );
         let out = dir.path().join(format!("mixed-{case}.db"));
-        let report = merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: out.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        let report = link_native_snapshots(&inputs, &out).unwrap();
         let merged = Connection::open(&out).unwrap();
         let strengths: (i64, i64) = merged
             .query_row(
@@ -5665,7 +5246,8 @@ fn check_mixed_padded_specializations(weak_caller: bool) {
         );
         assert_eq!(
             report.warnings.iter().any(|w| {
-                w.kind == WarningKind::WeakOverride && w.symbol.as_deref() == Some("app::malloc")
+                w.kind == LinkWarningKind::WeakOverride
+                    && w.symbol.as_deref() == Some("app::malloc")
             }),
             weak_caller && !unresolved_written_slot,
             "legacy input {legacy_input} with {legacy}",
@@ -5711,14 +5293,7 @@ fn allocator_relinking_preserves_pack_length_with_unresolved_arguments() {
     }
 
     let out = dir.path().join("merged.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let merged = Connection::open(out).unwrap();
     let mut stmt = merged
         .prepare(
@@ -5785,14 +5360,7 @@ template<> int* malloc<int, long>(int, long*) { return nullptr; }
         inputs.push(db);
     }
     let out = dir.path().join("merged.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: out.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &out).unwrap();
     let merged = Connection::open(out).unwrap();
     let mut stmt = merged
         .prepare(
@@ -5860,14 +5428,7 @@ template<> int* malloc<2>(int) {{ return nullptr; }}
                       WHERE name = 'app::malloc' AND instr(signature, ?1) > 0";
         assert_eq!(conn.execute(update, spellings).unwrap(), 1);
         let out = dir.path().join(format!("merged-{legacy_input}.db"));
-        merge_databases(
-            &inputs,
-            &MergeOptions {
-                output: out.clone(),
-                verbose: false,
-            },
-        )
-        .unwrap();
+        link_native_snapshots(&inputs, &out).unwrap();
         let merged = Connection::open(out).unwrap();
         let mut stmt = merged
             .prepare(
@@ -5944,14 +5505,7 @@ fn legacy_unknown_allocator_arguments_keep_fixed_and_empty_pack_candidates() {
         inputs.push(db);
     }
     let output = dir.path().join("merged.db");
-    merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    link_native_snapshots(&inputs, &output).unwrap();
     let conn = Connection::open(output).unwrap();
     let targets: Vec<(String, String)> = conn
         .prepare(
@@ -6069,19 +5623,13 @@ fn check_allocator_header_origins(
     analyze_repo(&caller, &db);
     inputs.push(db);
     let output = dir.path().join("merged.db");
-    let report = merge_databases(
-        &inputs,
-        &MergeOptions {
-            output: output.clone(),
-            verbose: false,
-        },
-    )
-    .unwrap();
+    let report = link_native_snapshots(&inputs, &output).unwrap();
     let collisions = report
         .warnings
         .iter()
         .filter(|w| {
-            w.kind == WarningKind::MultipleDefinitions && w.symbol.as_deref() == Some("app::malloc")
+            w.kind == LinkWarningKind::MultipleDefinitions
+                && w.symbol.as_deref() == Some("app::malloc")
         })
         .count();
     assert_eq!(collisions, usize::from(distinct_origins), "{spellings:?}");
@@ -6290,7 +5838,7 @@ fn legacy_allocator_pack_slot_does_not_override_fixed_padding() {
     assert!(!report
         .warnings
         .iter()
-        .any(|w| w.kind == WarningKind::WeakOverride));
+        .any(|w| w.kind == LinkWarningKind::WeakOverride));
     let conn = Connection::open(output).unwrap();
     let edges: (i64, i64) = conn
         .query_row(
@@ -6354,7 +5902,7 @@ fn short_legacy_allocator_pack_does_not_override_fixed_padding() {
     assert!(!report
         .warnings
         .iter()
-        .any(|w| w.kind == WarningKind::WeakOverride));
+        .any(|w| w.kind == LinkWarningKind::WeakOverride));
 }
 
 #[test]

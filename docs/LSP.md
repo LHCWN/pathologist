@@ -9,8 +9,14 @@ target/release/trace analyze ./project -o analysis.db
 target/release/trace-lsp --db analysis.db
 ```
 
-The `--db` option is required. Both minimal and full exports of schema v7 and v8 work,
-without `--debug-points-to`. Missing, invalid, older, and newer databases are
+The `--db` option accepts a C/C++ snapshot with a supported v7, v8 or v9 schema.
+Minimal and full analysis exports and native linked graphs support call
+hierarchy without `--debug-points-to`. Both generations of linked graphs are
+readable with absolute stored source paths. The version-2 identity requirement
+applies when using a graph as input to a new link.
+[Snapshot migration](PIPELINE_MIGRATION.md#sqlite-compatibility)
+
+For a mixed bundle, pass its C/C++ member database to the server. Missing, invalid, older, and newer databases are
 rejected on startup with errors on stderr. The server never creates databases,
 migrates schemas, or adds indexes. Stdout contains only Content-Length-framed
 JSON-RPC messages; logs and startup errors go to stderr.
@@ -78,7 +84,7 @@ Relative stored paths require one unambiguous recorded `target_root` across
 all analysis runs; a relative target root is interpreted relative to the
 database directory. Relative paths in a merged database or a database with
 different source roots are rejected with a startup error, because the schema
-does not associate files with individual runs. `trace-merge` records its input
+does not associate files with individual runs. `trace merge` records its input
 database paths in `target_root`, not a source root. Absolute stored paths work
 with either kind of metadata and do not depend on `target_root`.
 

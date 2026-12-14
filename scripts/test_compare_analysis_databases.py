@@ -87,6 +87,17 @@ class LogicalComparisons(unittest.TestCase):
         self.assertTrue(report["equal"])
         self.assertEqual(report["relations"]["flow_origins"]["rows_after"], 2)
 
+    def test_raw_run_excludes_timestamps_but_compares_options(self):
+        for path in (self.before, self.after):
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE VIEW raw_analysis_run AS SELECT * FROM analysis_run")
+        self.assertTrue(compare_databases(self.before, self.after)["equal"])
+        with closing(sqlite3.connect(self.after)) as conn:
+            conn.execute("UPDATE analysis_run SET options_json='different'")
+            conn.commit()
+        report = compare_databases(self.before, self.after)
+        self.assertFalse(report["relations"]["raw_analysis_run"]["equal"])
+
     def test_v8_matches_v8_with_different_dictionary_ids(self):
         other = Path(self.scratch.name) / "other.db"
         fixture(other, True, 100)

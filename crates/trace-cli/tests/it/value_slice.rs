@@ -1013,7 +1013,7 @@ fn inspect_dataflow_stays_on_the_constraint_edges() {
 
 #[test]
 fn a_merge_output_is_refused() {
-    // trace-merge keeps call graphs only: its flow tables are empty.
+    // C/C++ snapshot linking keeps call graphs only: its flow tables are empty.
     let db = cli_analyze(&fixture("value_slice"), &[]);
     let conn = Connection::open(db.path()).unwrap();
     conn.execute(
@@ -1023,7 +1023,7 @@ fn a_merge_output_is_refused() {
     .unwrap();
     let (line, col) = pos("callback_;", 0, 2);
     let err = resolve_slice_start(&conn, FILE, line, col, None).unwrap_err();
-    assert!(err.to_string().contains("trace-merge"), "{err}");
+    assert!(err.to_string().contains("merged C/C++ database"), "{err}");
 }
 
 #[test]

@@ -14,7 +14,7 @@ The analysis documentation is split by aspect:
 | [C++ support](CXX.md) | Classes, templates, automatic objects, factories, syntax reuse and IDL interfaces. |
 | [Models](MODELS.md) | Function models, IPC bridges, callbacks and execution contexts. |
 | [User features](USAGE.md) | Value slices, sequencing, dependency roots, compilation databases, exploration and dataflow presentation. |
-| [FAQ](FAQ.md) | Known imprecision, performance notes and recommendations. |
+| [FAQ](../FAQ.md) | Known imprecision, performance notes and recommendations. |
 
 ## Properties
 
@@ -129,26 +129,29 @@ preprocessor contract. Compilation-database indexing and
 conditional recording/exploration retain inline system headers. See the
 [preprocessor cache contract](PREPROCESSOR.md#shared-system-header-bundles).
 
-Before lowering a source TU that consumes dependency headers, indexing caches
+Before lowering a source TU that has selected header units, indexing caches
 its assembled header preamble, keyed by the exact ordered header units (and
 therefore their languages and expansion variants). A preamble contains the
 existing types, declarations and shared-header facts before the TU's own source
 is visited. Reusing an assembled preamble avoids merging overlapping header
 tables again; recorded include relationships, function ownership and name
-lookup selections are preserved directly. For settled ordinary system-header
-indexing, a metadata-only pass selects
-recurring complete preambles and shared prefixes before TU lowering. The
-bounded plan favors the imports each additional checkpoint avoids, with source
-order breaking ties. It retains up to 16 full/prefix snapshots, including useful
-prefixes shorter than 32 units, and skips one-off combinations. Other paths
-retain bounded first-use admission and prefixes at 32-unit intervals;
+lookup selections are preserved directly. A metadata-only pass selects recurring
+complete preambles and shared prefixes before TU lowering. Planning and
+lowering both follow the global include order. Reordering declarations by
+header frequency can change the inferred return type of a call and lose
+the next call in a chain when an unrelated TU includes one of the headers.
+The bounded plan favors the imports each additional checkpoint avoids, with
+source order breaking ties. It retains up to 4 full/prefix snapshots, including
+useful prefixes shorter than 32 units, and skips one-off combinations. Other
+paths retain bounded first-use admission and prefixes at 32-unit intervals;
 uncached combinations follow the same merge order so cache admission cannot
 change output. The source file is interned after a reused preamble and then
 lowered in its own context. Project source definitions are never selected from
 a representative TU. Consumers still clone the mutable context: this is not
 yet a lookup layer that borrows all declarations without importing them.
-Inline fallback headers still lower within their consuming TU.
-Runs without dependency headers keep the ordinary preamble path.
+Inline fallback headers still lower within their consuming TU. Conditional
+recording and exploration skip the metadata plan and use bounded first-use
+admission when importing header units.
 
 Standalone orphan headers settle before the final header-variant plan and
 contribute their replayed variants and nested prerequisites alongside TUs.
@@ -257,9 +260,9 @@ after indexing and before analysis, releasing these merge-only tables in both
 scoped and unscoped runs. Rust callers that will merge more units retain the
 state until their final merge is complete.
 
-### Database merger header copies
+### Database linker header copies
 
-`trace-merge` has source coordinates and normalized signatures, but no expanded
+`trace merge` has source coordinates and normalized signatures, but no expanded
 body text or TU lookup contexts. It recognizes a source origin by the remapped
 `(file_id, line_start, name, signature)` with a positive line number. This is a
 source-based approximation: different preprocessing configurations at the same
@@ -734,6 +737,24 @@ and module-test target forms and standard GN equivalents. `source_set` and
 `group` contribute dependency membership; config, action, and `data_deps`
 entries do not supply linked symbols.
 
+The GN reader also supplies a source-time `LinkTarget.shared_library_hint`
+for direct, unconditional literal source membership in a shared library or
+in a source set with one direct shared-library dependent. The source and
+owning library dependency assignments must each have a literal list as their
+entire right-hand side. Duplicate labels, conditional membership, competing
+dependents and explicit output overrides suppress that hint. GN adds the
+toolchain's `lib` output prefix when the name lacks it. With the default
+prefix, target names `foo` and `libfoo` both yield a loader hint of `foo`.
+OpenHarmony's `ohos_shared_library` passes the target name to GN. [GN output
+naming](https://gn.googlesource.com/gn/+/main/src/gn/target.cc#709)
+· [OpenHarmony template](https://github.com/openharmony/build/blob/master/templates/cxx/cxx.gni#L937)
+
+The hint models a loader name. It leaves target IDs, symbol scopes and persisted
+link target rows unchanged. The [NAPI extractor](ECMA.md#missing-node-headers)
+uses direct source membership or the proven source-set owner and records use of
+this inference. The synthetic `.trace-gn` paths record graph targets with no
+observed linker output.
+
 GN is parsed as data. Local imports and literal variables are evaluated with
 bounded recursion; enumerable conditional alternatives are conservatively
 unioned. Each imported file is read and lexed once per run but evaluated at
@@ -914,29 +935,29 @@ the same facts at N times the cost — and a diagnostic names the ignored
 configurations. Missing metadata cannot establish which independently built
 image a symbol belongs to.
 
-## Cross-repository callgraph reconstruction (`trace-merge`)
+## Cross-repository callgraph reconstruction (`trace merge`)
 
 Large multi-repository software systems (such as OpenHarmony or Android subsystems) are organized and built as distinct repositories with separate build configurations, include paths, dependencies, and git trees. Running whole-program static analysis across multiple separate repositories simultaneously is intractable due to incompatible build roots, header namespace collisions, and massive memory footprints.
 
-Instead, `trace` decouples intra-repository static analysis from cross-repository linking via the `trace-merge` tool:
+Instead, `trace` decouples intra-repository static analysis from cross-repository linking via the `trace merge` tool:
 
 1. **Intra-repository analysis**: Each repository is analyzed separately using `trace analyze`, producing a standalone SQLite database containing its callgraph, internal/external function definitions, call sites, and intra-repo points-to/dataflow facts.
-2. **Cross-repository merge (`trace-merge`)**: Merges multiple per-repository SQLite databases into a unified database, reconstructing the cross-repository callgraph without running static analysis or dataflow solvers during the merge phase.
+2. **Cross-repository native linking (`trace merge`)**: Merges multiple per-repository SQLite databases into a unified database, reconstructing the cross-repository callgraph without running static analysis or dataflow solvers during the merge phase.
 
 When implementation sources are available, prefer indexing each application,
 framework and service repository into its own database, then merging the results.
-The [README cross-project example](../README.md#cross-project-analysis-with-framework-sources)
+The [cross-project example](../OPTIONS.md#cross-project-analysis-with-framework-sources)
 shows the complete analyze/merge/query workflow and a call-chain depth that
 covers the DataShare framework route. For partial checkouts, choose among
 [declarations and explicit IPC fallbacks](MODELS.md#datashare-sources-and-fallbacks).
 
 ### Invariants and linking rules
 
-- **No analysis during merge**: Andersen pointer analysis, PAG construction, and interprocedural dataflow solvers do **not** run during the merge stage. Intra-repository dataflow facts (`flow_nodes`, `flow_edges`, `arg_flow_edges`) remain strictly within their original repository databases. The merge stage is purely a deterministic linker that reconnects external call edges across repositories. Its shared-schema output leaves flow tables empty and call-site variable bindings NULL; see the [merger output contract](SQLITE_SCHEMA.md#merger-inputs-and-output).
+- **No analysis during merge**: Andersen pointer analysis, PAG construction, and interprocedural dataflow solvers do **not** run during the merge stage. Intra-repository dataflow facts (`flow_nodes`, `flow_edges`, `arg_flow_edges`) remain strictly within their original repository databases. The merge stage is purely a deterministic linker that reconnects external call edges across repositories. Its shared-schema output leaves flow tables empty and call-site variable bindings NULL; see the [linker output contract](SQLITE_SCHEMA.md#native-linker-inputs-and-output).
   Existing indirect and IPC edges carry over. New exports also retain compact
   linking facts: declared classes and aliases, inheritance and template bases,
   method signatures/virtual flags, IPC senders and IDL identities, and member
-  call receivers. After ordinary symbol linking, the merger combines these
+  call receivers. After ordinary symbol linking, the linker combines these
   facts, expands virtual calls to newly indexed overrides, and runs the same
   pure IPC detector as analysis. New bridges have resolution `ipc`, no source
   call site, and an `ipc_handler` execution context. IPC matching crosses link
@@ -997,9 +1018,7 @@ covers the DataShare framework route. For partial checkouts, choose among
   identity, rather than using its root path alone. Different snapshots indexed
   at the same path (for example `/workspace/repo` in independent CI jobs) remain
   distinct; repeated snapshots retain the same origin. Already merged inputs
-  preserve their inherited origins, including legacy path-only origins. An
-  older merged database cannot recover distinctions it already lost; merge its
-  original analysis databases again to obtain snapshot-qualified origins.
+  preserve their inherited origins when their identity format is current.
   These facts are retained by merged outputs for subsequent merges. Inputs
   sharing an inherited source site contribute its linking call fact once;
   reconstructed edges use the same [stable identity](#stable-merged-call-edge-ids)
@@ -1018,15 +1037,15 @@ covers the DataShare framework route. For partial checkouts, choose among
   ordinary linker's shared signature, strength and image preference rules:
   a weak body cannot be reintroduced after a matching strong definition wins.
   Strength competes within a signature; distinct weak overloads remain possible.
-- **Execution contexts carry over**: `execution_contexts` rows are copied with their function and call-site ids remapped, and one whose function or call site did not survive the merge is dropped. A context a call site starts enters what the edge from that site to its entry now goes to: the definition another repository holds of a callback this one only declares (the callback edge is re-linked to it, and so is the context), or each candidate of an ambiguous edge, one row per candidate. `receiver_var_id` is NULL in the merged database, which carries no variables. Rows several inputs contribute for one context (same start, modelled callee, parameter, entry, kind and model: an IPC handler or an override entry a shared header defines, distinctly analysed header copies keep their call sites; repeated inherited occurrences coalesce under the stable identity contract) are kept once, with the evidence of all: `self_concurrent` when any input says so, and the first `multi_instance` that applies in the analysis' order. Merged rows are ordered as `trace analyze` orders them, by call site, then the entries no call site starts by entry. The evidence is otherwise each input's own: a cross-repository edge re-linked here is not searched for new cycles or parents ([Execution contexts](MODELS.md#execution-contexts)). Which inputs supply the table, and what an input exported before it contributes, is part of the [merger output contract](SQLITE_SCHEMA.md#merger-inputs-and-output).
+- **Execution contexts carry over**: `execution_contexts` rows are copied with their function and call-site ids remapped, and one whose function or call site did not survive the merge is dropped. A context a call site starts enters what the edge from that site to its entry now goes to: the definition another repository holds of a callback this one only declares (the callback edge is re-linked to it, and so is the context), or each candidate of an ambiguous edge, one row per candidate. `receiver_var_id` is NULL in the merged database, which carries no variables. Rows several inputs contribute for one context (same start, modelled callee, parameter, entry, kind and model: an IPC handler or an override entry a shared header defines, distinctly analysed header copies keep their call sites; repeated inherited occurrences coalesce under the stable identity contract) are kept once, with the evidence of all: `self_concurrent` when any input says so, and the first `multi_instance` that applies in the analysis' order. Merged rows are ordered as `trace analyze` orders them, by call site, then the entries no call site starts by entry. The evidence is otherwise each input's own: a cross-repository edge re-linked here is not searched for new cycles or parents ([Execution contexts](MODELS.md#execution-contexts)). Which inputs supply the table, and what an input exported before it contributes, is part of the [linker output contract](SQLITE_SCHEMA.md#native-linker-inputs-and-output).
   In particular, a newly reconstructed IPC handler has `self_concurrent = 1`,
   but that evidence is not propagated to contexts started by its reachable code.
   A worker thread started below such a handler may keep
   `multi_instance = 'unknown'` and `self_concurrent = 0` after a merge, while analyzing all sources
   together can establish `multi_instance = 'parent'` and `self_concurrent = 1`.
 - **External call re-linking and may-analysis over-approximation**:
-  - In individual repositories, calls to functions declared but not defined in that repository are emitted with `resolution = 'external'` (or point to `is_defined = 0` declarations). `trace-merge` matches these calls against exported strong definitions (`is_defined = 1`, `linkage = 'external'`) from other repositories, updating `call_edges.callee_fn_id` to the survivor's unified ID and retargeting `resolution` to `'direct'` (or `'ambiguous'` if conflicting definitions exist), while preserving original non-direct resolutions (`indirect` and `ipc`). Unresolved external calls retain their original resolution.
-  - When multiple distinct source definitions exist across different repositories (or multiple weak definitions from distinct origins), `trace-merge` emits an ambiguous edge (`resolution = 'ambiguous'`) to **every candidate definition**, satisfying the may-analysis invariant (AGENTS.md §2). Copies of one source origin retain every selected image's edge with a resolved classification; see [Database merger header copies](#database-merger-header-copies). This ensures downstream path queries such as `trace inspect callchain` do not miss valid paths.
+  - In individual repositories, calls to functions declared but not defined in that repository are emitted with `resolution = 'external'` (or point to `is_defined = 0` declarations). `trace merge` matches these calls against exported strong definitions (`is_defined = 1`, `linkage = 'external'`) from other repositories, updating `call_edges.callee_fn_id` to the survivor's unified ID and retargeting `resolution` to `'direct'` (or `'ambiguous'` if conflicting definitions exist), while preserving original non-direct resolutions (`indirect` and `ipc`). Unresolved external calls retain their original resolution.
+  - When multiple distinct source definitions exist across different repositories (or multiple weak definitions from distinct origins), `trace merge` emits an ambiguous edge (`resolution = 'ambiguous'`) to **every candidate definition**, satisfying the may-analysis invariant (AGENTS.md §2). Copies of one source origin retain every selected image's edge with a resolved classification; see [Database linker header copies](#database-linker-header-copies). This ensures downstream path queries such as `trace inspect callchain` do not miss valid paths.
   - Recovery is conservative when multiple inputs contain independent copies
     of the same classes: calls and proxies can link to every compatible override
     and stub in other snapshots. Reconstructed edge counts can therefore grow
@@ -1037,14 +1056,14 @@ covers the DataShare framework route. For partial checkouts, choose among
 - **ELF linker semantics**:
   - `static` / internal-linkage functions are strictly kept file-local and are never exported for cross-repository resolution. An unresolved internal declaration also stays local: a same-name external definition cannot satisfy it.
   - Strong definitions (`is_weak = 0`) supersede unscoped weak definitions (`is_weak = 1`) across repositories. If an external call in Repo A binds to an unscoped weak fallback in Repo A, but Repo B supplies a strong definition for the same symbol and signature, the caller in Repo A is retargeted to Repo B's strong definition. Calls already bound to defined weak functions in a known link target retain that image's selection; definitions in another image do not override them or produce `WeakOverride` diagnostics for them.
-  - For exact-signature matches with competing strong definitions, the caller's known target takes precedence when it supplies candidates. All candidates within that target remain reachable; the merger never arbitrarily selects the first definition. Without a candidate in that target, cross-repository matching is conservative: distinct original images remain separate after inherited copies coalesce, and the merger does not infer new target-dependency links between inputs. The caller's canonical function supplies target ownership, including when older merge metadata cannot identify its repeated target rows.
+  - For exact-signature matches with competing strong definitions, the caller's known target takes precedence when it supplies candidates. All candidates within that target remain reachable; the linker never arbitrarily selects the first definition. Without a candidate in that target, cross-repository matching is conservative: distinct original images remain separate after inherited copies coalesce, and the linker does not infer new target-dependency links between inputs. The caller's canonical function supplies target ownership, including when older merge metadata cannot identify its repeated target rows.
 - **Header deduplication and dependency tracking**:
-  - Shared files deduplicate by path, declarations share source identity across targets, and definitions retain image ownership. Project-file ownership propagates to every function copy, preserving `--exclude-deps` visibility. The authoritative rules, including shared declarations' target metadata and the deduplication counter, are in [Database merger header copies](#database-merger-header-copies).
+  - Shared files deduplicate by path, declarations share source identity across targets, and definitions retain image ownership. Project-file ownership propagates to every function copy, preserving `--exclude-deps` visibility. The authoritative rules, including shared declarations' target metadata and the deduplication counter, are in [Database linker header copies](#database-linker-header-copies).
 - **Signature-aware C++ overload disambiguation and normalized matching**:
   - `trace-db` exports normalized parameter signatures in `functions.signature` (e.g. `process(int)`, `process(double)`). Top-level array parameters decay to pointers (`int[]` -> `int*`), while qualifiers (`const`, `volatile`) and signedness are dropped.
-  - `trace-merge` groups exported definitions by `(name, signature)` before collision detection. Valid C++ overloads do not trigger false `MultipleDefinitions` warnings.
-  - Calls to overloaded external functions first match candidates by exact signature (`orig_callee.signature == candidate.signature`). If no candidate matches by exact signature, `trace-merge` over-approximates by falling back to every same-name candidate rather than dropping the call, preventing lossy spelling discrepancies from stranding calls as unresolved.
-  - When candidates originate from the same-name fallback rather than an exact signature match, `trace-merge` retains every selected candidate rather than applying same-database/same-target preference (which applies only to conflicting definitions of the same overload). Distinct source origins make the call ambiguous; copies of one source origin retain a resolved classification as described in [Database merger header copies](#database-merger-header-copies).
+  - `trace merge` groups exported definitions by `(name, signature)` before collision detection. Valid C++ overloads do not trigger false `MultipleDefinitions` warnings.
+  - Calls to overloaded external functions first match candidates by exact signature (`orig_callee.signature == candidate.signature`). If no candidate matches by exact signature, `trace merge` over-approximates by falling back to every same-name candidate rather than dropping the call, preventing lossy spelling discrepancies from stranding calls as unresolved.
+  - When candidates originate from the same-name fallback rather than an exact signature match, `trace merge` retains every selected candidate rather than applying same-database/same-target preference (which applies only to conflicting definitions of the same overload). Distinct source origins make the call ambiguous; copies of one source origin retain a resolved classification as described in [Database linker header copies](#database-linker-header-copies).
   - Strong-over-weak preference applies separately to each normalized storage signature and compatible reference binding in the fallback pool. Older signatures without binding facts can match current exports.
 - **Problem detection and diagnostic reporting**:
   - `MultipleDefinitions`: Multiple strong definitions with the same signature and distinct source origins found across different repositories. Shared-origin image copies do not constitute a collision. Reported as a collision warning and recorded with `stage = 'merge'`.
@@ -1057,7 +1076,7 @@ covers the DataShare framework route. For partial checkouts, choose among
 
 ### Stable merged call-edge IDs
 
-`trace-merge` assigns `call_edges.id` from edge identity, independently of
+`trace merge` assigns `call_edges.id` from edge identity, independently of
 input order, edge emission order and the other databases being merged.
 An existing edge retains its ID when unchanged input databases are added or
 reordered, including when a new candidate changes its `resolution` from
@@ -1066,36 +1085,40 @@ If linking replaces a declaration or weak definition with a different callee,
 that is a different edge and receives a different ID. Function, call-site and
 other row IDs remain local to each output database.
 
-Identity version 1 uses SHA-256 with a domain string and length-prefixed byte
-fields (lengths are unsigned 64-bit big-endian integers). An input's namespace
+Identity version 2 uses SHA-256. Hash the UTF-8 domain tag followed by
+each field in order. Prefix the tag and each field separately with its byte
+length as an unsigned 64-bit big-endian integer. Every tag starts with
+`native-link/` followed by the indicated suffix. Registration of an analysis
+origin uses `linking-origin-v2`.
+An input's namespace
 hashes its 32-byte [database content identity](SQLITE_SCHEMA.md#database-identity)
-under `trace-merge-input-v1`. Current producers persist that identity; the
-merger computes it read-only for older inputs. Database filenames and
+under the `input-v2` domain. Current producers persist that identity. The
+native linker computes it read-only for older inputs. Database filenames and
 canonical filesystem paths do not participate. Copies with the same database
 identity are duplicate inputs and contribute once. Canonical paths still
 guard against overwriting any input and recognize repeated filesystem names.
 A call occurrence hashes the input namespace and its
-original call-site ID under `trace-merge-call-site-v1`; this keeps repeated
+original call-site ID under the `call-site-v2` domain. This keeps repeated
 macro calls and otherwise identical source positions distinct. Function
-identity follows [database merger source deduplication](#database-merger-header-copies):
+identity follows [database linker source deduplication](#database-linker-header-copies):
 path, starting line, name, normalized signature and declaration/definition
-status under `trace-merge-source-function-v1`, plus the original input namespace
-and target ID (hashed under `trace-merge-target-v1`) for an image-owned body.
+status under the `source-function-v2` domain, plus the original input namespace
+and target ID (hashed under the `target-v2` domain) for an image-owned body.
 Declarations ignore images. Functions without a deduplicable source origin,
 including internal functions, use the input namespace and original function
-ID under `trace-merge-local-function-v1`. All row IDs and source lines in
-identity fields use signed 64-bit big-endian encoding; definition status is
-one byte, zero or one, and absent target/call-site identities are empty fields.
+ID under the `local-function-v2` domain. All row IDs and source lines in
+identity fields use signed 64-bit big-endian encoding. Definition status is
+one byte, zero or one, and absent target or call-site identities are empty fields.
 
 The edge hashes the caller, callee and optional call occurrence identities
-under `trace-merge-call-edge-v1`. The first eight digest bytes, interpreted
+under the `call-edge-v2` domain. The first eight digest bytes, interpreted
 big-endian with the sign bit cleared, become the nonnegative SQLite INTEGER
 ID. Synthetic IPC edges have no call occurrence and use their final rebound
-endpoints. The merger checks complete digests for numeric ID collisions and
+endpoints. The linker checks complete digests for numeric ID collisions and
 fails before publishing output rather than assigning an input-dependent
 replacement. Repeated copies of the same edge identity are emitted once.
 
-Merger-only tables retain the full 32-byte identities of targets, functions
+Linker-only tables retain the full 32-byte identities of targets, functions
 and call sites; see the [schema contract](SQLITE_SCHEMA.md#merged-identity-metadata).
 A subsequent merge reuses them, preserving IDs even when an intermediate
 merged database is renamed. Overlapping inputs, such as `A + merge(A, B)` or
@@ -1107,12 +1130,8 @@ caller's copy of a function without its outgoing edges. Target source and
 dependency rows are unioned. Distinct original images and distinct call
 occurrences remain separate.
 
-Earlier stable-ID outputs with function/site identities but no target
-identity table still canonicalize their function/site endpoints; their targets
-use the input namespace fallback. Inputs without any identity metadata
-establish every identity from their database content namespace. This does not
-change the existing linking rules or promise that nested and flat merges
-select identical edges; it preserves the identity of edges both produce.
-Moving, renaming or copying original or merged databases
-preserves edge IDs. Stability does not cover re-analysis or source edits.
-The first merge with this version replaces the old sequential edge IDs.
+Staged linking requires the current identity version. Edge IDs are stable
+for unchanged analysis snapshots, including copies and renamed files.
+Re-analysis, source edits or an identity format change can assign new IDs.
+Flat and staged linking can select different candidates. Shared edges keep
+their identity in both plans. [Migration](PIPELINE_MIGRATION.md#move-existing-workflows)

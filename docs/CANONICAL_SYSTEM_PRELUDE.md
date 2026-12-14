@@ -7,6 +7,12 @@ and the same peak memory, instead of 3.3 times the default time; the [evaluation
 holds the measurements. The [preprocessor contract](PREPROCESSOR.md#canonical-system-preamble)
 is authoritative for the rules summarized here.
 
+Use canonical mode for a first pass on C/C++ sources, especially in large
+checkouts. Use compilation commands for small projects or focused analyses
+when the result depends on exact per-file settings. Investigate additional
+conditional branches with a bounded `--explore` run when needed.
+[Choosing analysis options](../FAQ.md#when-should-i-use-compilation-commands-or-explore)
+
 ## Motivation
 
 Bare-tree `--system-includes` asks the host compiler for its default search
@@ -135,7 +141,7 @@ enters the shared state. It produces three things:
 1. **Declarations.** The output is lowered as one header `UnitIndex` and
    compacted (merge descriptors, header-merge type compaction, no flow or
    initializer ranges). Lowering runs on its own thread with the indexing
-   stack size while the sequential warm pass proceeds; it needs only the
+   stack size while the warm pass proceeds; it needs only the
    dependency roots and path interning, so it uses a private graph instead of
    the growing project graph. The lowerer publishes the small index of modeled
    C++ container declarations before compacting the prelude. Project headers
@@ -295,13 +301,12 @@ project headers are shared.
   to 8.3-9.2 s; the remainder is mostly the standard macros now expanding in
   project headers.
 - **Lowering the prelude before the warm pass** added its 2.9 s to the
-  critical path; it now overlaps the sequential warm pass. Lowering it with a
+  critical path; it now overlaps the warm pass. Lowering it with a
   private graph produced all 567,165 subset and 9,286,412 complete-tree
   analysis rows unchanged.
-- **Reusable project-only preambles** (planned when canonical mode removed
-  system units from preamble keys) are not used: with default sharing the
-  default admission rule applies and preamble building costs what it does in
-  default indexing.
+- **Reusable project-only preambles** share ordered prefixes in canonical and
+  default indexing. Both use the same [preamble planning and import
+  order](ANALYSIS.md#shared-header-functions).
 
 ## Compile-commands companion change
 
@@ -573,4 +578,4 @@ counters. Compare exact analysis rows with `compare_databases` from
 | Closure seeding and covered-include skip | `crates/trace-preproc/src/preprocessor.rs` (`apply_canonical_prelude`, `canonical_base_key`, `process_file`) |
 | Preamble generation, prelude run, lowering thread, final merge | `crates/trace-cxx/src/lower.rs` |
 | Regression tests | `canonical_prelude_seeds_every_run_and_skips_only_the_headers_it_read` (preprocessor), `canonical_system_tests` (`lower.rs`), `canonical_mode_lowers_project_headers_like_default_indexing` and `canonical_scratch_names_do_not_change_exported_analysis` (`system_header_units.rs`) |
-| User docs | `README.md`, `docs/PREPROCESSOR.md`, `docs/EVAL_REPORT.md`, `CHANGELOG.md` |
+| User docs | `OPTIONS.md`, `docs/PREPROCESSOR.md`, `docs/EVAL_REPORT.md`, `CHANGELOG.md` |

@@ -61,6 +61,16 @@ class PerCrateTest(unittest.TestCase):
         text = lcov((r"C:\repo\crates\alpha\src\lib.rs", [1, 0]))
         self.assertEqual(coverage_check.per_crate(text), {"alpha": (2, 1)})
 
+    def test_native_link_retains_its_floor_inside_the_pipeline(self):
+        text = lcov(
+            ("crates/trace-pipeline/src/native_link/mod.rs", [1, 0]),
+            ("crates/trace-pipeline/src/lib.rs", [1]),
+        )
+        self.assertEqual(coverage_check.per_crate(text), {
+            "trace-pipeline": (1, 0),
+            "trace-pipeline::native_link": (2, 1),
+        })
+
     def test_reports_each_crate_below_its_floor(self):
         per_crate = {"alpha": (10, 1), "beta": (10, 0), "gamma": (10, 5)}
 
@@ -86,8 +96,11 @@ class PerCrateTest(unittest.TestCase):
     def defaults_with(self, overrides):
         records = {crate: [1] for crate in coverage_check.DEFAULT_FLOORS}
         records.update(overrides)
-        return lcov(*[(f"crates/{crate}/src/lib.rs", counts)
-                      for crate, counts in records.items()])
+        def source(group):
+            crate, _, module = group.partition("::")
+            return f"crates/{crate}/src/{module + '/' if module else ''}lib.rs"
+
+        return lcov(*[(source(group), counts) for group, counts in records.items()])
 
     def run_check(self, path, *args):
         return subprocess.run(

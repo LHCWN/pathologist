@@ -155,7 +155,9 @@ pub struct EcmaUnit {
     pub module_key: String,
     pub source: String,
     pub line_starts: Vec<usize>,
-    pub tree: tree_sitter::Tree,
     pub decls: ModuleDecl,
     pub file: trace_ir::FileId,
+    pub language: trace_ir::Language,
+    /// `(count, first line)` from the initial parse, retained after its tree is dropped.
+    pub parse_errors: (usize, u32),
 }

@@ -2,21 +2,22 @@
 
 All workspace crates share the version in `[workspace.package]` in the root
 `Cargo.toml`. A release tag must be exactly that version prefixed by `v`; for
-example, workspace version `0.2.0` is released as `v0.2.0`. The validator also
+example, workspace version `0.3.0` uses `v0.3.0`. The validator also
 requires the `vMAJOR.MINOR.PATCH` shape and rejects any other tag before
 reading the manifest.
 
 ## Release checklist
 
-1. Update `[workspace.package].version` in `Cargo.toml`.
-2. Move the relevant entries from `CHANGELOG.md`'s Unreleased section into a
-   `## X.Y.Z - YYYY-MM-DD` section.
+1. Update `[workspace.package].version` in `Cargo.toml`, refresh the workspace
+   entries in `Cargo.lock`, and update the Doxygen project versions.
+2. Write a `## X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`. Give breaking
+   changes a separate heading and link to the upgrade guide from the README.
 3. Verify the release tree:
 
    ```bash
    cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
+   cargo clippy --locked --workspace --all-targets -- -D warnings
+   cargo test --locked --workspace
    sh scripts/check_release_tag.sh vX.Y.Z
    ```
 
