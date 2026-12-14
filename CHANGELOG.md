@@ -22,6 +22,13 @@ to explicitly registered C++ implementations. The catalog retains
 synthetic bridge edges and original registration sites. See the
 [runnable ANI demo](docs/ECMA.md#ani-linking-demo).
 
+### Isolate fields of local callback tables
+
+Local struct objects with tracked callback-field accesses keep separate
+field cells. Direct accesses and simple local aliases reach the object's own
+cell. Escaping tables and unresolved accesses continue using field summaries.
+See [Isolated local callback fields](docs/POINTERS.md#isolated-local-callback-fields).
+
 ### Cover standard headers behind external headers in the canonical prelude
 
 The canonical preamble scan read only project sources and headers. A standard

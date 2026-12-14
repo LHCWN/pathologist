@@ -1,5 +1,154 @@
 # Evaluation Report
 
+## Isolated local callback fields
+
+The [hybrid field model](POINTERS.md#isolated-local-callback-fields) keeps
+the existing field summaries for escaping or unresolved storage. Automatic
+callback tables with tracked local addresses use concrete cells. The earlier
+full field-sensitivity prototype exhausted the 90 s solve budget on HDF with
+1,470,000 worklist pops and exposed callback and C++ recall regressions.
+Its source snapshot and HDF logs are in
+`target/field-eval/full-prototype.zip` and `target/field-eval/hdf-v3-probe.log`.
+
+The baseline is `f165cda7ebff840f3ab8f64fd6d10f59a8eb87ae`. The initial
+hybrid was built from a working tree based on that commit. Both executables
+were built on Windows x64 with Rust 1.99.1, the default features, and the
+repository release profile.
+The canonical corpus profile uses MinGW GCC 15.2.0. The baseline and hybrid
+binary SHA-256 prefixes are `E7ED8F33BE95` and `F7EDDE64D155`.
+
+The local callback fixture went from 36 indirect edges to 11 (C from 24 to
+seven, C++ from 12 to four). Each isolated member call reaches its own
+callback. A write through a local alias adds a target only to the addressed
+object's field. External registration and an ordinary helper still reach the
+registered callback. The slice test starts at `run of first` and finds the
+corresponding writer. The points-to exports from one and eight indexing jobs
+match across all analysis relations except run metadata.
+
+The follow-up aggregate-copy checks exercise both C and C++ field stores
+with a second, unrelated table of the same type. Master `f165cda` reports
+both callbacks at each destination call. The hybrid reports the copied
+callback alone. For two shadowed C tables, master reports both callbacks
+at each call and the hybrid reports the callback of the table in scope.
+
+The C++ fixture also copies a locally initialized table with `new Api(source)`
+and calls the copied callback through a parameter. In Ability Runtime the
+same pattern initializes `CJRuntimeAPI` in unit tests, then installs the heap
+copy through `SetLazyApis`. Lowering records the copy source so those tables
+remain eligible for field summaries even when the scalar copy is absent from
+the IR.
+
+All 200 checks passed in the default profile across HDF, HiView, Camera and
+Ability Runtime. The previous canonical snapshot missed 29 aggregate
+checks on both binaries. For example, it expected 15,834 external function
+declarations in HDF and both binaries indexed 16,177. The
+[canonical expectations](../scripts/eval_expected_canonical.json) were
+recaptured against Windows master `f165cda` with MSYS2 MinGW GCC
+15.2.0 Rev13, with the existing comparison modes, tolerances and probes.
+That profile passed all 92 checks on both sets of exports.
+
+Ability Runtime's canonical centers were part of the December 11 recapture.
+The release build of `f165cda` indexed pinned revision `6c18fdc9bdef` on
+Windows x64 with MSYS2 MinGW GCC 15.2.0 Rev13, the embedded models,
+`--canonical-system-headers --compiler g++ --ignore-logging`, and eight jobs.
+That export recorded 89,096 functions (20,447 external), 425,503 call edges
+(164,246 external), and 464,680 argument-flow rows. It is saved in
+`target/field-eval/baseline-canonical/eval_check_ability_runtime.db`.
+
+Every run reached a fixpoint. In both profiles, the initial hybrid matched
+the baseline's normalized raw and public call edges, worklist pop counts,
+argument-flow row counts, and database sizes. That comparison is recorded in
+`target/field-eval/final-corpus-call-diffs.json`.
+The expected indirect-edge count for Ability Runtime held at 2,537 in the
+default profile and 2,540 in the canonical profile. The initial hybrid's
+HDF debug run passed all 63 default-profile checks and reached fixpoint after
+566,534 worklist pops. Its HDF release export matched the baseline across
+the analysis relations. The database identities and run metadata differed.
+
+### Release measurements after the review — 2026-12-13
+
+The paired runs compare the release executable from `f165cda` (SHA-256
+prefix `E7ED8F33BE95`) with `target/field-eval/review-remeasure-release.exe`
+(SHA-256 prefix `52F7DE52FF40`), built from `3acd137` with the subsequent
+callback-flow review fixes. The earlier `F7EDDE64D155` binary preceded those
+fixes. Its results are archived under `target/field-eval/final-hdf-paired`.
+
+The runs used a Ryzen 7 8845HS, Rust 1.99.1, eight jobs, minimal export and
+unlimited solver budgets. Each executable had one warm-up and three measured
+runs per profile. The harness alternated the launch order. All HDF runs
+reached a fixpoint. The table gives medians and the measured ranges for wall
+time and peak working set.
+
+| HDF measurement | Default baseline | Default hybrid | Canonical baseline | Canonical hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| Wall time through export | 15.293 s (14.972–15.556) | 15.532 s (15.447–15.608) | 20.019 s (19.807–20.812) | 20.058 s (19.616–20.441) |
+| Indexing | 6.5 s | 6.7 s | 10.7 s | 10.6 s |
+| Analysis including PAG construction | 4.1 s | 4.4 s | 4.4 s | 4.4 s |
+| SQLite export | 4.4 s | 4.4 s | 4.8 s | 4.6 s |
+| Peak working set | 339.11 MiB (337.77–339.68) | 339.46 MiB (336.72–339.73) | 407.60 MiB (405.02–415.38) | 413.78 MiB (411.64–418.31) |
+| Minimal database | 47.55 MiB | 47.53 MiB | 56.39 MiB | 56.39 MiB |
+| Worklist pops | 566,534 | 564,199 | 569,036 | 563,474 |
+| Indirect edges | 5,212 | 5,116 | 5,212 | 5,116 |
+| Argument-flow rows | 72,694 | 72,574 | 76,694 | 76,574 |
+
+Wall-time ranges overlap in both profiles. The canonical hybrid's median
+peak working set is 6.18 MiB higher than the baseline's.
+
+The generated workload with 200 independent local objects had 40,000
+indirect edges and one shared field summary at baseline. The hybrid had
+200 edges and 200 concrete field cells. Across three measurements after
+warm-up, median wall time went from 242 ms to 96 ms, peak working set went
+from 17.39 MiB to 14.50 MiB, and worklist pops went from 62,298 to 2,200.
+A structural check with 1,000 objects found 1,000,000 indirect edges at
+baseline and verified 1,000 exact targets and 1,000 field cells in the hybrid.
+Worklist pops went from 1,511,498 to 11,000 in that check.
+Raw results are in the `results.jsonl` files under
+`target/field-eval/review-remeasure-hdf-default`,
+`target/field-eval/review-remeasure-hdf-canonical`,
+`target/field-eval/review-remeasure-local-200`, and
+`target/field-eval/review-remeasure-local-1000`.
+
+The [Windows measurement harness](../scripts/measure_local_callback_fields.py)
+uses the pinned corpus definitions, checks convergence before recording a
+measurement and validates every synthetic target in the hybrid.
+
+### HDF after the aggregate-copy fixes
+
+Both profiles reached 5,116 indirect edges, down from 5,212. The same
+96 edges disappeared in each profile. They were twelve codec, audio-info,
+CPU DAI, and SAPM callbacks at each of eight unrelated sites. The sites
+were two HDMI hot-plug calls, three UART configuration calls, the watchdog
+`unlocked_ioctl` call, and two `MessageParcel` write calls. The default
+probe requires all eight sites to be present and excludes those audio targets.
+The named positive HDF probes still pass.
+
+Six external edges were added and one removed in the HDI-generator headers.
+They come from recovered initializer spellings such as `mPtr(other.mPtr)`
+and `value_(value)`, and from `std::string` construction. Public edge totals
+were 78,835 in the default profile and 80,215 in the canonical profile.
+The HDF expectation centers reflect this audit and the measured argument-flow
+counts.
+
+The reviewed release reached a fixpoint on all four pinned corpora and
+passed 200 default and 92 canonical checks. The canonical recheck used
+MSYS2 MinGW GCC 15.2.0 Rev13 with OpenSSL 4.1.1 and TRE 0.9.0. The system
+header closure grew by 30 files in HDF, 54 in HiView and 51 in Camera.
+The Ability Runtime recheck reproduced every December 11 aggregate metric,
+including all the exact centers, with the same 6,679 indexed file paths.
+Its export is saved in
+`target/field-eval/review-remeasure-eval-canonical/eval_check_ability_runtime.db`.
+Both recaptures use the existing comparison modes, tolerances and named probes.
+[Default expectations](../scripts/eval_expected.json) ·
+[Canonical expectations](../scripts/eval_expected_canonical.json)
+
+```powershell
+$baselineTrace = "target/field-eval/baseline-build/release/trace.exe"
+$hybridTrace = "target/field-eval/review-remeasure-release.exe"
+python scripts/measure_local_callback_fields.py target/field-eval/hdf-repeat hdf --baseline $baselineTrace --candidate $hybridTrace --runs 3
+python scripts/measure_local_callback_fields.py target/field-eval/hdf-canonical-repeat hdf --baseline $baselineTrace --candidate $hybridTrace --runs 3 --canonical
+python scripts/measure_local_callback_fields.py target/field-eval/local-repeat local-200 --baseline $baselineTrace --candidate $hybridTrace --synthetic-size 200 --runs 3
+```
+
 ## Ability Runtime indexing performance
 
 On Windows x64, nested container owners and allocator call bindings had each
@@ -864,10 +1013,10 @@ python scripts/eval_check.py --corpus-base target/eval-corpora --outdir target/e
 ```
 
 The canonical profile adds `--canonical-system-headers --compiler g++` to
-the default profile's arguments and uses the embedded models. Its
-header-dependent totals were captured with MSYS2 MinGW GCC 15.2.0 on
-Windows 11 x64. It also checks the named callback targets and argument flow
-in the raw graph. [Default expectations](../scripts/eval_expected.json) ·
+the default profile's arguments and uses the embedded models. The current
+reference uses MSYS2 MinGW GCC 15.2.0 Rev13, OpenSSL 4.1.1 and TRE 0.9.0 on
+Windows 11 x64. The profile also checks named callback targets and argument
+flow in the raw graph. [Default expectations](../scripts/eval_expected.json) ·
 [Canonical expectations](../scripts/eval_expected_canonical.json)
 
 ### Call graph checks against master

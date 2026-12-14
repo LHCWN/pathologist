@@ -3,6 +3,7 @@
 mod callgraph;
 mod constraints;
 mod contexts;
+mod field_isolation;
 mod ipc;
 mod linking;
 mod memory;
