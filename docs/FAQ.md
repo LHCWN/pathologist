@@ -4,7 +4,7 @@ Known limits of the analysis and practical guidance. Part of the [analysis docum
 
 ## Recommendations
 
-- Prefer a source-backed analysis or `trace-merge` over an IPC fallback model when the framework's sources are available; use `--models` for implementations that genuinely cannot be indexed. See [Function models](MODELS.md) and the [source-backed workflow](../README.md#cross-project-analysis-with-framework-sources).
+- Prefer a source-backed analysis or `trace merge` over an IPC fallback model when the framework's sources are available; use `--models` for implementations that genuinely cannot be indexed. See [Function models](MODELS.md) and the [source-backed workflow](../README.md#cross-project-analysis-with-framework-sources).
 - Supply `--include`, `--dep` and `--compile-commands` when declarations, receiver types or build flags are missing. See [Dependency roots](USAGE.md#dependency-roots) and [Compilation databases](USAGE.md#compilation-databases-62).
 - Use `--explore` for configuration-dependent code and read [its limits](USAGE.md#limits-of---explore) before relying on the extra facts.
 - Treat `trace inspect slice` as an adviser query, not a race report; it shows evidence under a bounded walk. See [Value slice](USAGE.md#value-slice-inspect-slice).

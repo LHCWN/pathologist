@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Enforce per-crate line-coverage floors from an lcov report.
+"""Enforce workspace line-coverage floors from an lcov report.
 
 Usage:
     coverage_check.py lcov.info [--floor crate=PERCENT ...] [--total-floor PERCENT]
 
 Counts every executable line under ``crates/<name>/src/`` inside the
 workspace, including inline ``#[cfg(test)]`` modules. Paths are normalized, so
-``src/../build_support.rs`` is not treated as a source file. Separate
+``src/../build_support.rs`` is not treated as a source file.
+The native snapshot linker keeps its own floor within trace-pipeline. Separate
 test/example/bench directories, crate-root build scripts, and dependency
 checkouts under ``.cargo/``, ``vendor/`` or ``target/`` are ignored. Floors
 are set below the baseline measured by the coverage CI job.
@@ -29,7 +30,7 @@ DEFAULT_FLOORS = {
     "trace-db": 95.0,
     "trace-ir": 96.0,
     "trace-lsp": 94.0,
-    "trace-merge": 92.0,
+    "trace-pipeline::native_link": 92.0,
     "trace-cxx": 94.0,
     "trace-preproc": 94.0,
 }
@@ -57,7 +58,7 @@ def _source_path(path: str, root: Path | None) -> str | None:
 
 
 def per_crate(text: str, root: Path | None = None) -> dict[str, tuple[int, int]]:
-    """Return ``{crate: (lines, missed)}`` for workspace ``src/`` files only.
+    """Group workspace source lines by crate, with a separate linker group.
 
     ``root`` restricts absolute paths to the workspace; when omitted, paths
     are assumed to belong to it (tests and relative lcov reports).
@@ -69,6 +70,8 @@ def per_crate(text: str, root: Path | None = None) -> dict[str, tuple[int, int]]
             relative = _source_path(line[3:], root)
             match = _CRATE_SOURCE.search(relative) if relative else None
             current = match.group(1) if match else None
+            if current == "trace-pipeline" and relative[match.end():].startswith("native_link/"):
+                current = "trace-pipeline::native_link"
         elif line.startswith("DA:") and current is not None:
             try:
                 _, count = line[3:].split(",", 1)

@@ -9,7 +9,6 @@ members = [
     "crates/trace-db",
     "crates/trace-capi",
     "crates/trace-cli",
-    "crates/trace-merge",
     "crates/trace-lsp",
     "crates/trace-pipeline",
 ]

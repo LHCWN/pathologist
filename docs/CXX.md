@@ -1200,7 +1200,7 @@ global scope; `undeclared_class_guess`). `data.WriteInt32(1)` and
 `reply->ReadInt32()` then synthesize the externals
 `OHOS::MessageParcel::WriteInt32` and `OHOS::MessageParcel::ReadInt32`,
 exactly what `class MessageParcel;` beside the function yields, for `.` and
-`->`, so `trace-merge` relinks the edge against a database that defines the
+`->`, so `trace merge` relinks the edge against a database that defines the
 member. The callee is named from the declared type, never from the bare
 member name: `u->handler(1)` on an undeclared `Unseen` is
 `OHOS::Unseen::handler`, not a free function `handler` (#147, #153); as with
@@ -1776,7 +1776,7 @@ the interface. A handler body such as
 `AppSchedulerHost::HandleScheduleAbilityStage` therefore resolves its
 unqualified `ScheduleAbilityStage(...)` call to the interface member instead
 of a free function, and virtual-override expansion reaches
-`MainThread::ScheduleAbilityStage`. `trace-merge` also recovers that edge from
+`MainThread::ScheduleAbilityStage`. `trace merge` also recovers that edge from
 the exported base fact and implicit member call, but analysis needs the base
 earlier to keep the call's dispatch and value flow.
 

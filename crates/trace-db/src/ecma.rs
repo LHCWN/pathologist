@@ -256,6 +256,17 @@ pub fn export_ecma_to_sqlite(
     analysis: &AnalysisResult,
     opts: &EcmaExportOptions<'_>,
 ) -> Result<()> {
+    export_ecma_with_bridge_facts(program, facts, analysis, opts, None)
+}
+
+/// Export an ECMA snapshot with optional versioned bridge evidence.
+pub fn export_ecma_with_bridge_facts(
+    program: &Program,
+    facts: &EcmaFacts,
+    analysis: &AnalysisResult,
+    opts: &EcmaExportOptions<'_>,
+    bridge_facts: Option<&str>,
+) -> Result<()> {
     write_snapshot(opts.output, ECMA_SCHEMA, |conn| {
         conn.execute(
             "INSERT INTO analysis_run (trace_version, schema_version, target_root, created_at, options_json) \
@@ -288,8 +299,93 @@ pub fn export_ecma_to_sqlite(
         export_call_sites(conn, program)?;
         export_call_edges(conn, analysis)?;
         export_diagnostics(conn, program, analysis)?;
+        write_bridge_facts(conn, bridge_facts)?;
         Ok(())
     })
+}
+
+pub(crate) fn write_bridge_facts(conn: &Connection, facts: Option<&str>) -> Result<()> {
+    if let Some(payload) = facts {
+        conn.execute_batch(
+            "CREATE TABLE bridge_facts (
+                version INTEGER PRIMARY KEY CHECK (version = 1),
+                payload TEXT NOT NULL
+             );",
+        )?;
+        conn.execute("INSERT INTO bridge_facts VALUES (1, ?1)", [payload])?;
+    }
+    Ok(())
+}
+
+/// Symbol key shared by native bridge extraction and snapshot export.
+pub fn native_bridge_key(program: &Program, root: &Path, id: FnId) -> String {
+    let function = program.symbols.function(id);
+    let path = &program.symbols.files[function.file.0 as usize].path;
+    let path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let image = function
+        .target
+        .and_then(|id| program.link_targets.iter().find(|target| target.id == id))
+        .map_or("", |target| target.name.as_str());
+    format!(
+        "cxx:{path}:{}:{}#{}@{image}",
+        function.span.line, function.span.col, function.name
+    )
+}
+
+pub(crate) fn write_native_bridge_keys(
+    conn: &Connection,
+    program: &Program,
+    endpoints: &BTreeSet<FnId>,
+) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE bridge_native_endpoints (
+        function_id INTEGER PRIMARY KEY REFERENCES functions(id),
+        symbol_key TEXT NOT NULL
+    );",
+    )?;
+    let root = trace_ir::canonicalize(&program.root);
+    let mut insert = conn.prepare("INSERT INTO bridge_native_endpoints VALUES (?1, ?2)")?;
+    for &id in endpoints {
+        if !program
+            .symbols
+            .function_by_id(id)
+            .is_some_and(|function| function.is_defined)
+        {
+            bail!(
+                "cannot export native bridge key for undefined or missing function {}",
+                id.0
+            );
+        }
+        insert.execute(params![id.0, native_bridge_key(program, &root, id)])?;
+    }
+    Ok(())
+}
+
+/// Load evidence and the immutable snapshot identity that scopes its local IDs.
+pub fn read_bridge_facts(path: &Path) -> Result<(crate::DatabaseIdentity, String)> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !crate::table_exists(&conn, "bridge_facts")? {
+        bail!(
+            "{} has no bridge facts; analyze with --emit-bridge-facts",
+            path.display()
+        );
+    }
+    let (version, facts): (i64, String) = conn
+        .query_row("SELECT version, payload FROM bridge_facts", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .with_context(|| format!("read bridge facts from {}", path.display()))?;
+    if version != 1 {
+        bail!(
+            "unsupported bridge facts version {version} in {}",
+            path.display()
+        );
+    }
+    Ok((database_identity(&conn)?, facts))
 }
 
 fn write_snapshot(
@@ -759,14 +855,14 @@ pub fn export_linked_bundle(
             bail!("bridge export requires both language databases");
         };
         for bridge in links.bridges {
-            if !facts
+            if facts
                 .function(bridge.caller)
-                .is_some_and(|f| f.symbol_key == bridge.caller_key)
+                .is_none_or(|f| f.symbol_key != bridge.caller_key)
                 || ecma.symbols.function_by_id(bridge.caller).is_none()
-                || !cxx
+                || cxx
                     .symbols
                     .function_by_id(bridge.callee)
-                    .is_some_and(|f| f.is_defined)
+                    .is_none_or(|f| !f.is_defined)
             {
                 bail!(
                     "unknown bridge endpoint: {} -> {}",
@@ -831,16 +927,195 @@ pub fn export_linked_bundle(
         });
     }
 
+    let symbols: BTreeSet<_> = ecma
+        .into_iter()
+        .flat_map(|(_, facts, _)| {
+            facts
+                .exports
+                .iter()
+                .map(|export| export.symbol_key.as_str())
+                .chain(
+                    facts
+                        .functions
+                        .values()
+                        .filter(|function| function.is_exported)
+                        .map(|function| function.symbol_key.as_str()),
+                )
+        })
+        .collect();
     export_meta(
         &stage.path().join("trace.meta.db"),
         opts.target_root,
         opts.trace_version,
         &databases,
-        ecma.map(|(_, facts, _)| facts),
-        cxx.map(|(program, _, _)| program),
+        symbols,
+        |file| {
+            cxx?.0
+                .symbols
+                .files
+                .get(file.0 as usize)
+                .map(|file| file.path.display().to_string())
+        },
         &links,
     )?;
+    finish_bundle(opts.output_dir, stage, cxx_path, ecma_path, meta)
+}
 
+/// Assemble the regular catalog from two independently produced snapshots.
+pub fn export_snapshot_bundle(
+    cxx: (&Path, crate::DatabaseIdentity),
+    ecma: (&Path, crate::DatabaseIdentity),
+    output_dir: &Path,
+    trace_version: &str,
+    links: BundleLinks<'_>,
+) -> Result<BundlePaths> {
+    let cxx_path = output_dir.join("trace.cxx.db");
+    let ecma_path = output_dir.join("trace.ecma.db");
+    let meta_path = output_dir.join("trace.meta.db");
+    let canonical_input = |path: &Path| {
+        path.canonicalize()
+            .with_context(|| format!("failed to access input snapshot {}", path.display()))
+    };
+    let inputs = [canonical_input(cxx.0)?, canonical_input(ecma.0)?];
+    for destination in [&cxx_path, &ecma_path, &meta_path] {
+        match destination.canonicalize() {
+            Ok(path) if inputs.contains(&path) => bail!(
+                "bundle output '{}' matches an input snapshot; cannot overwrite an active input snapshot",
+                destination.display()
+            ),
+            Ok(_) => {},
+            Err(err) if err.kind() == ErrorKind::NotFound => {},
+            Err(err) => return Err(err).with_context(|| format!("check bundle output {}", destination.display())),
+        }
+    }
+    fs::create_dir_all(output_dir)?;
+    let stage = tempfile::tempdir_in(output_dir)?;
+    let mut databases = Vec::new();
+    let mut connections = Vec::new();
+    for (language, input, relative_path, supported) in [
+        ("cxx", cxx, "trace.cxx.db", crate::SUPPORTED_SCHEMA_VERSIONS),
+        ("ecma", ecma, "trace.ecma.db", &[ECMA_SCHEMA_VERSION][..]),
+    ] {
+        let path = stage.path().join(relative_path);
+        fs::copy(input.0, &path)
+            .with_context(|| format!("stage {language} snapshot {}", input.0.display()))?;
+        let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let schema_version =
+            conn.query_row("SELECT schema_version FROM analysis_run", [], |row| {
+                row.get(0)
+            })?;
+        if !supported.contains(&schema_version) || database_identity(&conn)? != input.1 {
+            bail!(
+                "incompatible or replaced {language} snapshot {}",
+                input.0.display()
+            );
+        }
+        databases.push(DatabaseEntry {
+            language,
+            relative_path,
+            schema_version,
+            identity: *input.1.as_bytes(),
+        });
+        connections.push(conn);
+    }
+    let native = &connections[0];
+    let managed = &connections[1];
+    crate::use_raw_relations(native)?;
+    if !links.bridges.is_empty() && !crate::table_exists(native, "bridge_native_endpoints")? {
+        bail!("C/C++ snapshot has no native bridge endpoint keys; re-analyze with --emit-bridge-facts");
+    }
+    let mut files = BTreeMap::new();
+    let mut native_endpoint = native.prepare("SELECT is_defined FROM functions WHERE id = ?1")?;
+    let mut managed_endpoint = managed.prepare("SELECT symbol_key FROM functions WHERE id = ?1")?;
+    let mut file = native.prepare("SELECT path FROM files WHERE id = ?1")?;
+    let mut checked_native = BTreeMap::new();
+    let mut checked_managed = BTreeSet::new();
+    for bridge in links.bridges {
+        let key = match checked_native.entry(bridge.callee) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let defined = native_endpoint
+                    .query_row([bridge.callee.0], |row| row.get::<_, bool>(0))
+                    .with_context(|| {
+                        format!("unknown native bridge endpoint: {}", bridge.callee_key)
+                    })?;
+                if !defined {
+                    bail!("native bridge endpoint has no body: {}", bridge.callee_key);
+                }
+                let key = native
+                    .prepare_cached(
+                        "SELECT symbol_key FROM bridge_native_endpoints WHERE function_id = ?1",
+                    )?
+                    .query_row([bridge.callee.0], |row| row.get::<_, String>(0))
+                    .with_context(|| {
+                        format!(
+                            "missing native bridge endpoint key for function {}",
+                            bridge.callee.0
+                        )
+                    })?;
+                entry.insert(key)
+            }
+        };
+        if key != bridge.callee_key {
+            bail!(
+                "native bridge endpoint key mismatch for function {}: expected {}, got {}",
+                bridge.callee.0,
+                key,
+                bridge.callee_key
+            );
+        }
+        if checked_managed.insert((bridge.caller, bridge.caller_key))
+            && managed_endpoint
+                .query_row([bridge.caller.0], |row| row.get::<_, String>(0))
+                .with_context(|| {
+                    format!("unknown managed bridge endpoint: {}", bridge.caller_key)
+                })?
+                != bridge.caller_key
+        {
+            bail!("unknown managed bridge endpoint: {}", bridge.caller_key);
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            files.entry(bridge.registration.file)
+        {
+            entry.insert(
+                file.query_row([bridge.registration.file.0], |row| row.get::<_, String>(0))?,
+            );
+        }
+    }
+    let symbols = managed.prepare(
+        "SELECT symbol_key FROM exports UNION SELECT symbol_key FROM functions WHERE is_exported",
+    )?.query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let root = managed.query_row("SELECT target_root FROM analysis_run", [], |row| {
+        row.get::<_, String>(0)
+    })?;
+    export_meta(
+        &stage.path().join("trace.meta.db"),
+        Path::new(&root),
+        trace_version,
+        &databases,
+        symbols.iter().map(String::as_str),
+        |file| files.get(&file).cloned(),
+        &links,
+    )?;
+    drop((native_endpoint, managed_endpoint, file));
+    drop(connections);
+    finish_bundle(
+        output_dir,
+        stage,
+        Some(cxx_path),
+        Some(ecma_path),
+        meta_path,
+    )
+}
+
+fn finish_bundle(
+    output_dir: &Path,
+    stage: tempfile::TempDir,
+    cxx_path: Option<PathBuf>,
+    ecma_path: Option<PathBuf>,
+    meta: PathBuf,
+) -> Result<BundlePaths> {
     // Serialise writers and publish the catalog last. Readers can match each
     // database's persisted identity to the catalog while an update is in flight.
     let lock = fs::OpenOptions::new()
@@ -848,7 +1123,7 @@ pub fn export_linked_bundle(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(opts.output_dir.join(".trace-bundle.lock"))?;
+        .open(output_dir.join(".trace-bundle.lock"))?;
     lock.lock()?;
     let members: Vec<_> = cxx_path
         .iter()
@@ -869,7 +1144,7 @@ pub fn export_linked_bundle(
         {
             bail!(
                 "bundle members would change in {}; choose a different --bundle directory",
-                opts.output_dir.display()
+                output_dir.display()
             );
         }
     }
@@ -942,13 +1217,13 @@ struct DatabaseEntry<'a> {
     identity: [u8; 32],
 }
 
-fn export_meta(
+fn export_meta<'a>(
     output: &Path,
     target_root: &Path,
     trace_version: &str,
     databases: &[DatabaseEntry<'_>],
-    ecma_facts: Option<&EcmaFacts>,
-    cxx: Option<&Program>,
+    ecma_symbols: impl IntoIterator<Item = &'a str>,
+    file_path: impl Fn(trace_ir::FileId) -> Option<String>,
     links: &BundleLinks<'_>,
 ) -> Result<()> {
     write_snapshot(output, META_SCHEMA, |conn| {
@@ -980,31 +1255,21 @@ fn export_meta(
                     entry.identity.as_slice(),
                 ],
             )?;
-            if entry.language == "ecma" {
-                if let Some(facts) = ecma_facts {
-                    let symbols: BTreeSet<_> = facts
-                        .exports
-                        .iter()
-                        .map(|export| export.symbol_key.as_str())
-                        .chain(
-                            facts
-                                .functions
-                                .values()
-                                .filter(|function| function.is_exported)
-                                .map(|function| function.symbol_key.as_str()),
-                        )
-                        .collect();
-                    for symbol in symbols {
-                        conn.execute(
-                            "INSERT OR IGNORE INTO symbol_owners (symbol_key, language, db_id) VALUES (?1, ?2, ?3)",
-                            params![symbol, "ecma", db_id],
-                        )?;
-                    }
-                }
+        }
+        if let Some((db_id, _)) = (1i64..)
+            .zip(databases)
+            .find(|(_, entry)| entry.language == "ecma")
+        {
+            let mut insert = conn.prepare_cached(
+                "INSERT OR IGNORE INTO symbol_owners (symbol_key, language, db_id)
+                 VALUES (?1, 'ecma', ?2)",
+            )?;
+            for symbol in ecma_symbols {
+                insert.execute(params![symbol, db_id])?;
             }
         }
-        if let Some(cxx) = cxx.filter(|_| !links.bridges.is_empty()) {
-            write_bridges(conn, databases, cxx, links.bridges)?;
+        if !links.bridges.is_empty() {
+            write_bridges(conn, databases, file_path, links.bridges)?;
         }
         for message in links.diagnostics {
             conn.execute(
@@ -1019,7 +1284,7 @@ fn export_meta(
 fn write_bridges(
     conn: &Connection,
     databases: &[DatabaseEntry<'_>],
-    cxx: &Program,
+    file_path: impl Fn(trace_ir::FileId) -> Option<String>,
     bridges: &[BundleBridge<'_>],
 ) -> Result<()> {
     let database_id = |language| {
@@ -1063,15 +1328,10 @@ fn write_bridges(
         ])?;
         for entry in entries {
             let span = entry.registration;
-            let path = &cxx
-                .symbols
-                .files
-                .get(span.file.0 as usize)
-                .context("bridge registration file is missing")?
-                .path;
+            let path = file_path(span.file).context("bridge registration file is missing")?;
             sites.execute(params![
                 id,
-                path.display().to_string(),
+                path,
                 span.line,
                 span.col,
                 entry.owner,
@@ -1087,6 +1347,196 @@ mod tests {
     use super::*;
     use trace_analysis::analyze;
     use trace_ecma::EcmaOptions;
+
+    #[test]
+    fn read_bridge_facts_rejects_missing_empty_and_unsupported_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.db");
+        let conn = Connection::open(&path).unwrap();
+        let error = || read_bridge_facts(&path).unwrap_err().to_string();
+        assert!(error().contains("no bridge facts"));
+        conn.execute_batch("CREATE TABLE bridge_facts (version INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        assert!(error().contains("read bridge facts"));
+        conn.execute("INSERT INTO bridge_facts VALUES (2, '{}')", [])
+            .unwrap();
+        assert!(error().contains("unsupported bridge facts version 2"));
+    }
+
+    #[test]
+    fn snapshot_bundle_links_legacy_native_graphs_and_rejects_invalid_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let cxx = dir.path().join("native.db");
+        let ecma = dir.path().join("managed.db");
+        let native = Connection::open(&cxx).unwrap();
+        native
+            .execute_batch(
+                "CREATE TABLE analysis_run (schema_version INTEGER);
+            CREATE TABLE functions (id INTEGER PRIMARY KEY, is_defined INTEGER);
+            INSERT INTO functions VALUES (1, 1), (2, 0), (4, 1);
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            INSERT INTO files VALUES (1, 'native.cpp');
+            CREATE TABLE bridge_native_endpoints (function_id INTEGER PRIMARY KEY, symbol_key TEXT);
+            INSERT INTO bridge_native_endpoints VALUES (1, 'cxx:native.cpp:1:5#Echo@'), (4, 'cxx:native.cpp:1:28#Echo@');",
+            )
+            .unwrap();
+        let managed = Connection::open(&ecma).unwrap();
+        managed
+            .execute_batch(
+                "CREATE TABLE analysis_run (schema_version INTEGER, target_root TEXT);
+            CREATE TABLE functions (id INTEGER PRIMARY KEY, symbol_key TEXT, is_exported INTEGER);
+            CREATE TABLE exports (symbol_key TEXT);
+            INSERT INTO functions VALUES (1, 'managed#echo', 1);",
+            )
+            .unwrap();
+        managed
+            .execute(
+                "INSERT INTO analysis_run VALUES (?1, '.')",
+                [ECMA_SCHEMA_VERSION],
+            )
+            .unwrap();
+        let managed_id = database_identity(&managed).unwrap();
+        let mut bridge = BundleBridge {
+            kind: "napi",
+            caller: FnId(1),
+            callee: FnId(1),
+            caller_key: "managed#echo",
+            callee_key: "cxx:native.cpp:1:5#Echo@",
+            registration: Span::new(trace_ir::FileId(1), 4, 2),
+            owner: "demo",
+            signature: None,
+        };
+        let publish = |id, output: &Path, bridges: &[BundleBridge<'_>]| {
+            export_snapshot_bundle(
+                (&cxx, id),
+                (&ecma, managed_id),
+                output,
+                "test",
+                BundleLinks {
+                    passes: &["napi"],
+                    bridges,
+                    diagnostics: &[],
+                },
+            )
+        };
+        for version in [7, 8] {
+            native
+                .execute_batch(&format!(
+                    "DELETE FROM analysis_run; INSERT INTO analysis_run VALUES ({version});"
+                ))
+                .unwrap();
+            let id = database_identity(&native).unwrap();
+            let paths = publish(
+                id,
+                &dir.path().join(format!("bundle-{version}")),
+                std::slice::from_ref(&bridge),
+            )
+            .unwrap();
+            assert!(paths.meta.is_file());
+        }
+        let rejected = dir.path().join("rejected");
+        let id = database_identity(&native).unwrap();
+        assert!(
+            publish(managed_id, &rejected, std::slice::from_ref(&bridge))
+                .unwrap_err()
+                .to_string()
+                .contains("incompatible or replaced cxx snapshot")
+        );
+        for (callee, message) in [
+            (FnId(2), "native bridge endpoint has no body"),
+            (FnId(3), "unknown native bridge endpoint"),
+            (FnId(4), "native bridge endpoint key mismatch"),
+        ] {
+            bridge.callee = callee;
+            assert!(publish(id, &rejected, std::slice::from_ref(&bridge))
+                .unwrap_err()
+                .to_string()
+                .contains(message));
+        }
+        bridge.callee = FnId(1);
+        let incorrect_key = BundleBridge {
+            callee_key: "cxx:native.cpp:1:28#Echo@",
+            ..bridge
+        };
+        let repeated = [bridge, incorrect_key];
+        assert!(publish(id, &rejected, &repeated)
+            .unwrap_err()
+            .to_string()
+            .contains("native bridge endpoint key mismatch"));
+        let [mut bridge, _] = repeated;
+        bridge.caller = FnId(3);
+        assert!(publish(id, &rejected, std::slice::from_ref(&bridge))
+            .unwrap_err()
+            .to_string()
+            .contains("unknown managed bridge endpoint"));
+        bridge.caller = FnId(1);
+        native
+            .execute_batch("DROP TABLE bridge_native_endpoints")
+            .unwrap();
+        let id = database_identity(&native).unwrap();
+        assert!(publish(id, &rejected, std::slice::from_ref(&bridge))
+            .unwrap_err()
+            .to_string()
+            .contains("no native bridge endpoint keys"));
+        native.execute_batch("UPDATE analysis_run SET schema_version = 9; CREATE TABLE lambda_owners (id INTEGER);").unwrap();
+        let id = database_identity(&native).unwrap();
+        assert!(publish(id, &rejected, std::slice::from_ref(&bridge))
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete raw graph: raw_functions"));
+        assert_eq!(rejected.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn snapshot_bundle_rejects_all_input_destination_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("bundle");
+        fs::create_dir(&out).unwrap();
+        let other = dir.path().join("other.db");
+        fs::write(&other, "other input").unwrap();
+        let identity = database_identity(&Connection::open_in_memory().unwrap()).unwrap();
+        for name in ["trace.cxx.db", "trace.ecma.db", "trace.meta.db"] {
+            let input = out.join(name);
+            fs::write(&input, "protected input").unwrap();
+            for (cxx, ecma) in [(&input, &other), (&other, &input)] {
+                let err = export_snapshot_bundle(
+                    (cxx, identity),
+                    (ecma, identity),
+                    &out,
+                    "test",
+                    BundleLinks::default(),
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("matches an input snapshot"),
+                    "{err:#}"
+                );
+                assert_eq!(fs::read_to_string(&input).unwrap(), "protected input");
+                assert_eq!(out.read_dir().unwrap().count(), 1);
+            }
+            fs::remove_file(input).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let input = dir.path().join("native.db");
+            fs::write(&input, "protected input").unwrap();
+            let destination = out.join("trace.ecma.db");
+            std::os::unix::fs::symlink(&input, &destination).unwrap();
+            let err = export_snapshot_bundle(
+                (&input, identity),
+                (&other, identity),
+                &out,
+                "test",
+                BundleLinks::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("matches an input snapshot"),
+                "{err:#}"
+            );
+            assert_eq!(fs::read_link(&destination).unwrap(), input);
+        }
+    }
 
     #[test]
     fn exports_ecma_schema_and_call_graph() {

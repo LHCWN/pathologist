@@ -1235,22 +1235,27 @@ fn normalize_cpp_parse_syntax_checked(source: &Arc<str>) -> (Arc<str>, Vec<usize
     let mut member_type_prefix_bounds: Option<Vec<usize>> = None;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"//") {
-            i = line_comment_end(bytes, i);
-            continue;
+        let byte = bytes[i];
+        if byte == b'/' {
+            if bytes[i..].starts_with(b"//") {
+                i = line_comment_end(bytes, i);
+                continue;
+            }
+            if bytes[i..].starts_with(b"/*") {
+                i = bytes[i + 2..]
+                    .windows(2)
+                    .position(|window| window == b"*/")
+                    .map_or(bytes.len(), |n| i + n + 4);
+                continue;
+            }
         }
-        if bytes[i..].starts_with(b"/*") {
-            i = bytes[i + 2..]
-                .windows(2)
-                .position(|window| window == b"*/")
-                .map_or(bytes.len(), |n| i + n + 4);
-            continue;
+        if matches!(byte, b'\'' | b'"' | b'u' | b'U' | b'L' | b'R') {
+            if let Some(end) = literal_end(bytes, i) {
+                i = end;
+                continue;
+            }
         }
-        if let Some(end) = literal_end(bytes, i) {
-            i = end;
-            continue;
-        }
-        if bytes[i..].starts_with(b"[[") {
+        if byte == b'[' && bytes[i..].starts_with(b"[[") {
             let mut curr = i;
             let mut attr_spans = Vec::new();
             while curr < bytes.len() && bytes[curr..].starts_with(b"[[") {
@@ -1312,7 +1317,7 @@ fn normalize_cpp_parse_syntax_checked(source: &Arc<str>) -> (Arc<str>, Vec<usize
             }
             continue;
         }
-        if bytes[i..].starts_with(b"...") {
+        if byte == b'.' && bytes[i..].starts_with(b"...") {
             i += 3;
             continue;
         }
@@ -1354,9 +1359,9 @@ fn normalize_cpp_parse_syntax_checked(source: &Arc<str>) -> (Arc<str>, Vec<usize
             }
         }
         if member_call_candidates {
-            let width = if bytes[i..].starts_with(b"->*") {
+            let width = if byte == b'-' && bytes[i..].starts_with(b"->*") {
                 3
-            } else if bytes[i..].starts_with(b".*") {
+            } else if byte == b'.' && bytes[i..].starts_with(b".*") {
                 2
             } else {
                 0
@@ -1788,12 +1793,22 @@ fn keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
 /// `None` when `at` is not a literal start. A digit separator (`1'000`) is
 /// not a literal start; an unterminated literal runs to the end of input.
 fn literal_end(bytes: &[u8], at: usize) -> Option<usize> {
-    let raw_at = match bytes[at..] {
-        [b'u', b'8', b'R', b'"', ..] => at + 2,
-        [b'u' | b'U' | b'L', b'R', b'"', ..] => at + 1,
-        _ => at,
+    let first = *bytes.get(at)?;
+    let raw_at = if first == b'u'
+        && bytes.get(at + 1) == Some(&b'8')
+        && bytes.get(at + 2) == Some(&b'R')
+        && bytes.get(at + 3) == Some(&b'"')
+    {
+        at + 2
+    } else if matches!(first, b'u' | b'U' | b'L')
+        && bytes.get(at + 1) == Some(&b'R')
+        && bytes.get(at + 2) == Some(&b'"')
+    {
+        at + 1
+    } else {
+        at
     };
-    if bytes[raw_at..].starts_with(b"R\"") {
+    if bytes.get(raw_at) == Some(&b'R') && bytes[raw_at..].starts_with(b"R\"") {
         // `R` must be a raw-literal token, possibly with an encoding prefix,
         // not the tail of a user-defined suffix: `"a"_R"b"` is two strings.
         let mut start = raw_at;
@@ -1804,13 +1819,14 @@ fn literal_end(bytes: &[u8], at: usize) -> Option<usize> {
             return Some(raw_string_end(bytes, raw_at).unwrap_or(bytes.len()));
         }
     }
-    if bytes[at] == b'\'' && is_digit_separator(bytes, at) {
+    if first == b'\'' && is_digit_separator(bytes, at) {
         return None;
     }
-    if !matches!(bytes[at], b'\'' | b'"') {
+    let quote = if matches!(first, b'\'' | b'"') {
+        first
+    } else {
         return None;
-    }
-    let quote = bytes[at];
+    };
     let mut j = at + 1;
     while j < bytes.len() {
         if bytes[j] == b'\\' {

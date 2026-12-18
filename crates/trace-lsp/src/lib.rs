@@ -342,7 +342,7 @@ fn relative_path_base(conn: &Connection, database: &Path) -> Result<PathBuf> {
         let (root, options) = row?;
         let options: Value = serde_json::from_str(&options)
             .context("invalid analysis metadata for relative source paths")?;
-        if options.get("stage").and_then(Value::as_str) == Some("merge") {
+        if trace_db::is_native_link_run(&options) {
             bail!("cannot locate relative source paths in a merged database: target_root lists input databases, not a source root; regenerate with absolute source paths");
         }
         if root.is_empty() {

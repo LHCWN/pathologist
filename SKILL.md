@@ -1,29 +1,56 @@
 ---
 name: trace
-description: Use when the user wants to analyze a C/C++ codebase's static call graph, verify indirect/virtual/function-pointer/dlsym call resolution, trace how a variable value flows through functions, or audit the output of the `trace` analysis tool (commands: trace analyze, trace inspect calls/callgraph/dataflow, --format json/graphviz/mermaid). Covers the SQLite schema escape hatch for ad-hoc queries.
+description: Analyze C/C++, JavaScript, TypeScript and ArkTS with trace. Use for call resolution, native value flow, cross-repository graphs, ANI/NAPI registration evidence, snapshot linking, and SQLite queries.
 ---
 
-# trace — static analysis CLI for C/C++
+# trace — source analysis and snapshot linking
 
-`trace` analyzes C/C++ source trees with a may-analysis (Andersen-style
-intraprocedural + interprocedural points-to analysis) and writes a SQLite
-database that you query with `trace inspect` or raw SQL. Use it whenever the
-question is about **who could be called** or **where a value flows** — it does
-not do taint tracking, path-sensitivity, or runtime behavior.
+Build `cargo build --locked --release -p trace-cli` and use `target/release/trace`
+for the commands below. Use a release binary for measurements.
 
-Build the tool before use: `cargo build --release` (CLI binary at
-`target/release/trace`) or `cargo build -p trace-capi --release` (C ABI library
-at `target/release/libtrace_capi.{so,dylib,dll,a}`). Always use the release binary,
-not the debug one, for measured runs.
+## Choose inputs and output
 
-## Pipeline (fixed order)
+| Goal | Command |
+| --- | --- |
+| C/C++ call graph and value flow | `trace analyze ./native -o native.db` |
+| JS, TS and ArkTS module graph | `trace analyze ./managed --languages ecma -o managed.db` |
+| Mixed checkout, including ANI and NAPI | `trace analyze . --ecma-all --bundle mixed` |
+| Cross-repository native graph with IPC and dispatch recovery | `trace merge app.db service.db -o unified.db` |
+
+To link independently analyzed projects after their sources move, capture
+registration evidence in each analysis. Start with project sources and a
+small set of relevant registrations. For Node-style NAPI check
+`bridge_diagnostics` for the missing-header model and GN library inference.
+Use the [coverage counters](docs/ECMA.md#bridge-coverage) to locate the gap.
+Avoid adding SDK or system include roots solely to recover a runtime macro.
+For Runtime Core use `python3 scripts/check_runtime_bridges.py ~/arkcompiler_runtime_core`
+with the debug CLI to check both link paths on a small source subset.
+
+```sh
+trace analyze ./native --emit-bridge-facts -o native.db
+trace analyze ./managed --languages ecma --emit-bridge-facts -o managed.db
+trace merge --cxx native.db --ecma managed.db --bundle mixed
+sqlite3 mixed/trace.meta.db 'SELECT kind, count(*) FROM language_bridges GROUP BY kind'
+```
+
+Keep the catalog with `trace.cxx.db` and `trace.ecma.db`. Join each bridge
+endpoint by database and function ID. Inspect `bridge_sites` for the original
+registration and `bridge_diagnostics` for ambiguity. For source-level value
+flow, open the original C/C++ analysis snapshot. Native linked graphs support
+call queries. For staged linking, rebuild older linked graphs from the original
+analysis snapshots. Current stages use `merge`, version-2 edge identities
+and all three `merge_*_identities` tables. Source snapshots use
+their own schemas and need `--emit-bridge-facts` for independent mixed linking.
+[Architecture](docs/SYSTEM_ARCHITECTURE.md) · [Migration](docs/PIPELINE_MIGRATION.md) · [ECMA examples](docs/ECMA.md)
+
+## C/C++ analysis and inspection
 
 ```
 discover .c/.cpp/.h → IncludeGraph → preprocess (cache) → parse/lower per TU → merge → build PAG → solve → export SQLite
 ```
 
 - `.c` and `.cpp`/`.cc`/`.cxx` files are indexed as translation units; headers
-  enter only via `#include` in preprocessed source.
+  enter through includes or standalone orphan-header indexing.
 - Analysis is **may-analysis** (sound over-approximation): if a target is
   *possible*, it may appear as an edge. `static` functions/variables resolve by
   file scope; default-export is minimal (call graph + arg-flow + flow graph).
@@ -41,8 +68,7 @@ discover .c/.cpp/.h → IncludeGraph → preprocess (cache) → parse/lower per 
 | "Dump back the raw analysis" | `inspect` has no raw mode; query the DB (schema below) — or analyze with `--full-export`/`--debug-points-to` |
 
 Line numbers in every output refer to **original files on disk** (the
-preprocessor's LineMap): a call site inside a macro expansion is reported at
-the expansion site's origin file/line/col.
+preprocessor's LineMap): a call spelled in a macro replacement list uses its definition position. The outer invocation is recorded separately in `expansion_file_id`, `expansion_line` and `expansion_col`.
 
 ## 1. `trace analyze` — build a database
 
@@ -52,8 +78,13 @@ trace analyze [OPTIONS] <TARGET>
 
 | Option | Meaning |
 |--------|---------|
-| `<TARGET>` | Root directory to scan recursively for `*.c/.cpp/.cc/.cxx`. |
+| `<TARGET>` | Source tree or an ECMA source file. Native analysis is the default. |
 | `-o, --output <PATH>` | Output SQLite path. Default `trace.db`. |
+| `--languages cxx,ecma` | Select one or both frontends. ECMA discovers `.js`, `.ts`, `.ets` and `.ats`. |
+| `--bundle <DIR>` | Publish language snapshots and a catalog. |
+| `--ecma-all` | Run both frontends with ANI and NAPI. Select individual passes with `--link-ani` and `--link-napi` in a mixed run. |
+| `--emit-bridge-facts` | Persist evidence for later linking in a standalone snapshot. |
+| `--link-commands <PATH>` | Supply native build target ownership. |
 | `--include <PATH>` | Add an `#include` search path. Repeatable. |
 | `-D <NAME>` / `-D <NAME=VALUE>` | Define a preprocessor macro. Repeatable. |
 | `--jobs <N>` | Parallel parse/lower jobs. Default: logical CPUs. |
@@ -298,19 +329,20 @@ entities for Mermaid), so arbitrary C++ names and paths stay valid.
 
 ## 7. SQL escape hatch (schema essentials)
 
-`trace inspect` covers the common 80%. For "which indirect sites never
-resolved", "which stores feed a location", or big cross-check queries, query
-the DB directly. Default (minimal) export contains:
+Current C/C++ exports use schema v9. Consult the [schema contract](docs/SQLITE_SCHEMA.md)
+for v7/v8 capabilities. Public relations omit lambda bodies. Use the corresponding
+`raw_*` relations to inspect the complete graph. The following examples use
+the public projection of a native analysis database.
 
 | Table | Contents |
 |-------|----------|
-| `analysis_run`, `files` | `analysis_run(id, trace_version, options_json, ...)` (schema v4); `files(id, path, sha256, is_dep)`. |
+| `analysis_run`, `files` | `analysis_run(id, trace_version, options_json, ...)`; `files(id, path, sha256, is_dep)`. |
 | `functions` | `id, name, file_id, line_start, line_end, linkage, signature, is_defined, is_dep` (external linkage and dependency roots included). |
-| `call_sites` | `id, caller_fn_id, file_id, line, col, callee_text, is_direct`. Every *resolved* site plus every *indirect* site (resolved or not) — direct-without-argflow and fully resolved direct sites with no arg flow may be filtered out (call site export filter). |
+| `call_sites` | `id, caller_fn_id, file_id, line, col, callee_text, is_direct`. Macro calls carry separate spelling and expansion coordinates. |
 | `call_edges` | `id, call_site_id, caller_fn_id, callee_fn_id, resolution` (`direct`/`indirect`/`ambiguous`/`external`/`ipc`). `call_site_id` is `NULL` for synthetic IPC bridges; always read the caller from `caller_fn_id`. |
 | `arg_flow_edges` | `id, call_site_id, arg_index, actual_var_id, actual_fn_id, formal_var_id`. `actual_fn_id` is set when the actual is a function pointer (fn-ptr arg flow), else `actual_var_id`. |
 | `flow_nodes`, `flow_edges` | PAG value-flow graph backing `dataflow` (`flow_nodes.kind`: `var`/`loc`/`call_target`/`terminator`; `flow_edges.kind`: `copy`/`addr_of`/`load`/`store`/`gep`/`dlsym`/`points_to`/`call_arg`/`terminates`). |
-| `variables`, `locations`, `types`, `points_to`, `diagnostics` | `variables` full / PAG-referenced in minimal; `locations`/`types` only with `--full-export`; `points_to` only with `--debug-points-to`; `diagnostics` always. |
+| `variables`, `locations`, `types`, `points_to`, `diagnostics` | `variables` full / PAG-referenced in minimal; `types` with `--full-export`, `locations` with full or debug export; `points_to` only with `--debug-points-to`; `diagnostics` always. |
 
 ```sql
 -- Unresolved indirect call sites: indirect, yet no call_edges row (README canonical)
@@ -345,30 +377,21 @@ WHERE af.actual_fn_id IS NOT NULL;
 
 ## 8. Limitations — read before reporting weird results
 
-Extra targets are almost always documented over-approximation, not bugs:
+For unexpected targets, check the source, selected build configuration and
+the modeling rules for the relevant operation.
 
-1. **Instance-insensitive `FieldSummary`**: all instances of a struct type share
-   field cells. A `nullptr`-initialized local `entry.Init` still resolves to the
-   global `g_sampleDriverEntry.Init` target (both are `struct DriverEntry`).
-   `tests/fixtures/array_table_designated` local table entries likewise pollute
-   global-table loads.
-2. **Whole-class CHA** for virtual calls: `pa->fa()` with `pa` pointing at an
-   `AB` (multiple inheritance) resolves `A::fa` **and** `AB::fa`.
-3. **Array summary**: constant subscripts do not narrow (`table[0]` → all
-   initializer elements).
-4. **`dlsym`** resolution uses only the literal string argument at known call
-   patterns; it cannot model dynamically composed names.
-5. **Dependency roots (`--dep`)**: sources under dependency roots never become
-   translation units; headers contribute declarations only (`is_dep = 1`,
-   `is_defined = 0`, no call sites, locals, or value flow). Filter them in
-   inspect with `trace inspect calls --exclude-deps`.
-6. **Configuration coverage**: without database entries or `--explore`, a single
-   inferred configuration is used; `--explore` explores bounded configuration
-   variants (capped by `--explore-budget`).
-7. No flow-sensitivity, no path-sensitivity, no taint model. Compilation database
-   (`compile_commands.json`) is supported opportunistically or via `--compile-commands PATH`.
-8. Macros: code inside expansions attributes to the expansion call site (via
-   LineMap); the custom preprocessor is the source of truth (Clang/gcc not used).
+- [Field and array modeling](docs/POINTERS.md) covers shared field summaries,
+  isolated local callback tables, and array summaries.
+- [C++ lowering](docs/CXX.md) covers virtual dispatch, class hierarchies and
+  overload resolution. [Models](docs/MODELS.md) describes callbacks and IPC.
+- [Configuration](docs/USAGE.md) covers dependency roots, compile commands
+  and bounded conditional exploration. Inspect stored diagnostics for missing
+  includes, parse issues and solver limits.
+- [Call source locations](docs/ANALYSIS.md#call-source-locations) explains
+  original positions for macro bodies and invocations.
+- [ECMA](docs/ECMA.md) documents module resolution, registration forms and
+  the scope of cross-language call edges. A bridge alone provides no argument
+  or return binding.
 
 ## Quick checklist for a typical task
 

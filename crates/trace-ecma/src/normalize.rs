@@ -1,5 +1,37 @@
 use std::ops::Range;
 
+/// Recognize the package header before parsing TypeScript-shaped declarations.
+/// Keep its byte range so callers can mask it without moving source positions.
+pub(crate) fn package_header(source: &str) -> Option<(String, Range<usize>)> {
+    let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.split_once('\n')?.1;
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/")?.1;
+        } else {
+            break;
+        }
+    }
+    let start = source.len() - rest.len();
+    let name = rest.strip_prefix("package")?;
+    if !name.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (name, _) = name.split_once(';')?;
+    let components: Vec<_> = name.split('.').map(str::trim).collect();
+    if !components.iter().all(|component| {
+        let mut chars = component.chars();
+        chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+            && chars.all(|c| c == '_' || c.is_alphanumeric())
+    }) {
+        return None;
+    }
+    let end = start + "package".len() + name.len() + 1;
+    Some((components.join("."), start..end))
+}
+
 /// Source rewritten for the grammar while preserving every byte offset.
 #[derive(Debug, Clone, Default)]
 pub struct NormalizedSource {

@@ -187,20 +187,21 @@ fn operation(kind: &str) -> &str {
     }
 }
 
-/// Whether `conn` is a `trace-merge` output (`analysis_run.options_json.stage
+/// Whether `conn` is a merged C/C++ database (`analysis_run.options_json.stage
 /// = "merge"`): its flow tables exist but hold no PAG flow graph or
 /// provenance (`docs/SQLITE_SCHEMA.md`, "Version and capability contract").
-pub(crate) fn is_merge_output(conn: &Connection) -> Result<bool> {
+pub(crate) fn is_native_link_output(conn: &Connection) -> Result<bool> {
     // Legacy/scratch databases may have no run metadata; retain their
     // actionable structural diagnostics instead of failing on this query.
-    Ok(crate::inspect::run_options(conn)?.is_some_and(|options| options["stage"] == "merge"))
+    Ok(crate::inspect::run_options(conn)?
+        .is_some_and(|options| crate::is_native_link_run(&options)))
 }
 
 /// Require an analysis export with the structures used by the source-level view.
 pub fn require_source_dataflow_metadata(conn: &Connection) -> Result<()> {
-    if is_merge_output(conn)? {
+    if is_native_link_output(conn)? {
         bail!(
-            "source-level dataflow is unavailable in trace-merge output: the merger \
+            "source-level dataflow is unavailable in a merged C/C++ database: the native linker \
              preserves call graphs but does not merge PAG flow graphs or provenance; \
              inspect an original trace analyze database, or run trace analyze on \
              the combined source tree to obtain a database supporting dataflow"
@@ -1832,7 +1833,7 @@ mod tests {
         let error = require_source_dataflow_metadata(&conn)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("trace-merge output"), "{error}");
+        assert!(error.contains("a merged C/C++ database"), "{error}");
     }
 
     #[test]

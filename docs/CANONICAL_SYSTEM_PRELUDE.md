@@ -135,7 +135,7 @@ enters the shared state. It produces three things:
 1. **Declarations.** The output is lowered as one header `UnitIndex` and
    compacted (merge descriptors, header-merge type compaction, no flow or
    initializer ranges). Lowering runs on its own thread with the indexing
-   stack size while the sequential warm pass proceeds; it needs only the
+   stack size while the warm pass proceeds; it needs only the
    dependency roots and path interning, so it uses a private graph instead of
    the growing project graph. The lowerer publishes the small index of modeled
    C++ container declarations before compacting the prelude. Project headers
@@ -295,13 +295,12 @@ project headers are shared.
   to 8.3-9.2 s; the remainder is mostly the standard macros now expanding in
   project headers.
 - **Lowering the prelude before the warm pass** added its 2.9 s to the
-  critical path; it now overlaps the sequential warm pass. Lowering it with a
+  critical path; it now overlaps the warm pass. Lowering it with a
   private graph produced all 567,165 subset and 9,286,412 complete-tree
   analysis rows unchanged.
-- **Reusable project-only preambles** (planned when canonical mode removed
-  system units from preamble keys) are not used: with default sharing the
-  default admission rule applies and preamble building costs what it does in
-  default indexing.
+- **Reusable project-only preambles** share ordered prefixes in canonical and
+  default indexing. Both use the same [preamble planning and import
+  order](ANALYSIS.md#shared-header-functions).
 
 ## Compile-commands companion change
 

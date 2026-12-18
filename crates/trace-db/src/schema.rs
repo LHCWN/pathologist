@@ -199,7 +199,7 @@ CREATE TABLE IF NOT EXISTS flow_calls (
 -- The memory cell each `load` reads and each `store` writes, by the
 -- `flow_edges` row of the load or store (whose `flow_origins` rows are its
 -- sites); `cell_node` NULL: the access's cells are not recorded. Additive to
--- v7: earlier v7 exports lack the table, and trace-merge output leaves it
+-- v7: earlier v7 exports lack the table, and a merged C/C++ database leaves it
 -- empty. See docs/SQLITE_SCHEMA.md, "flow_memory_access".
 CREATE TABLE IF NOT EXISTS flow_memory_access (
     edge_id INTEGER NOT NULL "#,

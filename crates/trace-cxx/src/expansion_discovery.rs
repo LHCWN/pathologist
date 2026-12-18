@@ -9,7 +9,9 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use trace_preproc::{ExpansionCache, ExpansionJournal, Language, PreprocessOptions};
+use trace_preproc::{
+    ExpansionCache, ExpansionJournal, Language, PreprocessOptions, SharedDiagnostic,
+};
 
 /// How far past the commit point, per worker, units are run.
 const WINDOW_PER_WORKER: usize = 4;
@@ -21,9 +23,24 @@ pub(crate) struct DiscoveryStats {
     pub(crate) discarded: usize,
     /// Units the committing thread ran itself.
     pub(crate) in_order: usize,
+    /// Header-warm preprocessing failures, in commit order. Translation-unit
+    /// failures are reported when indexing retries the source.
+    pub(crate) errors: Vec<(usize, String)>,
 }
 
 /// The inputs of one discovery pass.
+pub(crate) enum DiscoveryMode<'a> {
+    /// Normal translation-unit discovery: store every committed unit's metadata.
+    Units,
+    /// Header warming: first-language units store their source, second
+    /// language units only record their diagnostics; expansion cache commits
+    /// stay in the same deterministic order as the serial warm pass.
+    Warm {
+        first_language: &'a [bool],
+        second_diagnostics: &'a Mutex<BTreeMap<PathBuf, Vec<SharedDiagnostic>>>,
+    },
+}
+
 pub(crate) struct Discovery<'a> {
     /// The units, in the order they commit.
     pub(crate) units: &'a [PathBuf],
@@ -33,6 +50,10 @@ pub(crate) struct Discovery<'a> {
     /// Writable options per language.
     pub(crate) opts: &'a HashMap<Language, PreprocessOptions>,
     pub(crate) language: &'a (dyn Fn(&Path) -> Language + Sync),
+    /// Per-unit language overrides for passes whose unit list repeats paths
+    /// under more than one language, as header warming does.
+    pub(crate) unit_languages: Option<&'a [Language]>,
+    pub(crate) mode: DiscoveryMode<'a>,
 }
 
 type Journal = Arc<ExpansionJournal>;
@@ -116,10 +137,11 @@ impl<'a> Pass<'a> {
         result
     }
 
-    /// `unit`'s path and the deferred options for its language.
-    fn unit(&self, unit: usize) -> (&PathBuf, &PreprocessOptions) {
+    /// `unit`'s path, language, and deferred options.
+    fn unit(&self, unit: usize) -> (&PathBuf, Language, &PreprocessOptions) {
         let path = &self.discovery.units[unit];
-        (path, &self.deferred[&(self.discovery.language)(path)])
+        let language = self.discovery.unit_language(unit);
+        (path, language, &self.deferred[&language])
     }
 }
 
@@ -301,13 +323,37 @@ impl Board<'_> {
 }
 
 impl Discovery<'_> {
-    /// A unit that expanded a header must be settled against the frozen
-    /// expansion cache. Its discovery text is never parsed, so retain only
-    /// the provenance needed to identify and settle it.
-    fn store_committed(&self, path: &Path, src: PreprocessedSource) {
-        let needs_settle = !src.inlined_headers.is_empty();
-        self.sources.insert(path, self.graph, src);
-        if needs_settle {
+    fn unit_language(&self, unit: usize) -> Language {
+        self.unit_languages
+            .map_or_else(|| (self.language)(&self.units[unit]), |langs| langs[unit])
+    }
+
+    /// Store one committed unit according to the pass mode.
+    fn store_committed(&self, unit: usize, src: PreprocessedSource) {
+        let path = &self.units[unit];
+        match self.mode {
+            DiscoveryMode::Warm {
+                first_language,
+                second_diagnostics,
+            } if !first_language[unit] => {
+                second_diagnostics
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(path.clone(), src.diagnostics);
+            }
+            _ => {
+                let inlined = !src.inlined_headers.is_empty();
+                self.sources.insert(path, self.graph, src);
+                self.retain_source_text(path, inlined);
+            }
+        }
+    }
+
+    fn retain_source_text(&self, path: &Path, inlined: bool) {
+        // Keep the provenance from runs that expanded a header. TU settling
+        // preprocesses again against the frozen cache, and header lowering
+        // uses the committed expansion variants.
+        if inlined {
             self.sources.release_text(path, self.graph);
         } else {
             self.sources.retain_committed(path, self.graph);
@@ -318,19 +364,38 @@ impl Discovery<'_> {
         let n = self.units.len();
         if jobs == 1 || n <= 1 {
             // The serial pass itself: there is nothing to schedule.
-            for path in self.units {
-                let opts = &self.opts[&(self.language)(path)];
-                if let Ok(src) = self.sources.get_or_preprocess(path, self.graph, opts) {
-                    if !src.inlined_headers.is_empty() {
-                        self.sources.release_text(path, self.graph);
-                    } else {
-                        self.sources.retain_committed(path, self.graph);
+            let mut errors = Vec::new();
+            for unit in 0..n {
+                let path = &self.units[unit];
+                let language = self.unit_language(unit);
+                let opts = &self.opts[&language];
+                let result = match self.mode {
+                    DiscoveryMode::Warm { first_language, .. } if !first_language[unit] => self
+                        .sources
+                        .preprocess_uncached(path, self.graph, opts)
+                        .map(|(src, journal)| {
+                            // Serial options publish directly. A second-language
+                            // run contributes expansions without replacing the text.
+                            debug_assert!(journal.is_none());
+                            self.store_committed(unit, src);
+                        }),
+                    _ => self
+                        .sources
+                        .get_or_preprocess(path, self.graph, opts)
+                        .map(|src| {
+                            self.retain_source_text(path, !src.inlined_headers.is_empty());
+                        }),
+                };
+                if let Err(error) = result {
+                    if matches!(self.mode, DiscoveryMode::Warm { .. }) {
+                        errors.push((unit, error));
                     }
                 }
             }
             return DiscoveryStats {
                 discarded: 0,
                 in_order: n,
+                errors,
             };
         }
         let pass = Pass {
@@ -366,10 +431,13 @@ impl Discovery<'_> {
                 pass.commit_unit(unit);
             }
         });
-        pass.board
+        let mut stats = pass
+            .board
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
-            .stats
+            .stats;
+        stats.errors.sort_by_key(|(unit, _)| *unit);
+        stats
     }
 }
 
@@ -391,7 +459,7 @@ impl Pass<'_> {
                     board = self.wait(board);
                 }
             };
-            let (path, opts) = self.unit(unit);
+            let (path, _, opts) = self.unit(unit);
             let opts = opts.clone().with_expansion_journals_ahead(
                 shown.iter().map(|s| Arc::clone(&s.journal)).collect(),
             );
@@ -466,7 +534,7 @@ impl Pass<'_> {
                     .as_ref()
                     .is_none_or(|j| src.commit(j, discovery.expansions))
                 {
-                    discovery.store_committed(&discovery.units[unit], src);
+                    discovery.store_committed(unit, src);
                     (Some(run), None)
                 } else {
                     self.update(|board| {
@@ -487,22 +555,171 @@ impl Pass<'_> {
     fn run_here(&self, unit: usize) -> Option<ExpansionJournal> {
         let discovery = self.discovery;
         self.lock().stats.in_order += 1;
-        let (path, opts) = self.unit(unit);
+        let (path, _, opts) = self.unit(unit);
         // An error publishes nothing and stores nothing, as in the serial pass.
-        let Ok((mut src, journal)) =
-            discovery
+        let (mut src, journal) =
+            match discovery
                 .sources
                 .preprocess_uncached(path, discovery.graph, opts)
-        else {
-            return None;
-        };
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    if matches!(discovery.mode, DiscoveryMode::Warm { .. }) {
+                        self.lock().stats.errors.push((unit, error));
+                    }
+                    return None;
+                }
+            };
         if let Some(journal) = &journal {
             assert!(
                 src.commit(journal, discovery.expansions),
                 "a run shown nothing ahead commits against a cache only this thread writes"
             );
         }
-        discovery.store_committed(path, src);
+        discovery.store_committed(unit, src);
         journal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_reports_warm_failures_consistently_across_worker_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.h");
+        let present = dir.path().join("present.h");
+        std::fs::write(&present, "int present;\n").unwrap();
+        let graph = IncludeGraph::build(dir.path(), &[], std::slice::from_ref(&present));
+        let units = [missing, present];
+
+        let errors = |jobs, warm| {
+            let expansions = ExpansionCache::default();
+            let opts = [(
+                Language::Cpp,
+                PreprocessOptions::new()
+                    .with_language(Language::Cpp)
+                    .with_include(graph.root.clone())
+                    .with_include_expansion_cache(Arc::clone(&expansions)),
+            )]
+            .into_iter()
+            .collect();
+            let sources = IndexSourceCache::new();
+            let second_diagnostics = Mutex::default();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(jobs)
+                .build()
+                .unwrap();
+            let stats = Discovery {
+                units: &units,
+                graph: &graph,
+                sources: &sources,
+                expansions: &expansions,
+                opts: &opts,
+                language: &|_| Language::Cpp,
+                unit_languages: None,
+                mode: if warm {
+                    DiscoveryMode::Warm {
+                        first_language: &[true, true],
+                        second_diagnostics: &second_diagnostics,
+                    }
+                } else {
+                    DiscoveryMode::Units
+                },
+            }
+            .run(&pool, jobs);
+            assert!(sources.source_bytes(&units[1], &graph).is_some());
+            stats.errors
+        };
+        let ordinary = errors(1, false);
+        assert!(ordinary.is_empty());
+        assert_eq!(ordinary, errors(2, false));
+        let warm = errors(1, true);
+        assert!(matches!(warm.as_slice(), [(0, _)]));
+        assert_eq!(warm, errors(2, true));
+    }
+
+    #[test]
+    fn warming_releases_inlined_text_and_publishes_variants_with_one_or_two_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("both.h");
+        let nested = dir.path().join("nested.h");
+        std::fs::write(&header, "#include \"nested.h\"\nvoid shared();\n").unwrap();
+        std::fs::write(
+            &nested,
+            "#pragma once\n#ifdef __cplusplus\nvoid cpp_only();\n#else\nvoid c_only();\n#endif\n",
+        )
+        .unwrap();
+        let graph = IncludeGraph::build(dir.path(), &[], &[header.clone(), nested.clone()]);
+        let header = graph.intern_path(&header);
+        let nested = graph.intern_path(&nested);
+        let units = [header.clone(), header, nested.clone()];
+        let languages = [Language::Cpp, Language::C];
+        let unit_languages = [Language::Cpp, Language::C, Language::Cpp];
+
+        let variants = |jobs| {
+            let expansions = ExpansionCache::default();
+            let opts = languages
+                .into_iter()
+                .map(|language| {
+                    (
+                        language,
+                        PreprocessOptions::new()
+                            // Exercise warming even if include discovery found no edge.
+                            .with_include(graph.root.clone())
+                            .with_language(language)
+                            .with_inline_include_bodies(false)
+                            .with_include_expansion_cache(Arc::clone(&expansions)),
+                    )
+                })
+                .collect();
+            let sources = IndexSourceCache::new();
+            let second_diagnostics = Mutex::default();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(jobs)
+                .build()
+                .unwrap();
+            let stats = Discovery {
+                units: &units,
+                graph: &graph,
+                sources: &sources,
+                expansions: &expansions,
+                opts: &opts,
+                language: &|_| Language::Cpp,
+                unit_languages: Some(&unit_languages),
+                mode: DiscoveryMode::Warm {
+                    first_language: &[true, false, true],
+                    second_diagnostics: &second_diagnostics,
+                },
+            }
+            .run(&pool, jobs);
+            assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+            assert_eq!(
+                sources.units_that_inlined(&units.iter().cloned().collect()),
+                [units[0].clone()].into_iter().collect(),
+                "warmed header provenance with {jobs} jobs",
+            );
+            assert_eq!(sources.source_bytes(&units[0], &graph), None, "{jobs} jobs");
+            assert!(sources.source_bytes(&nested, &graph).is_some());
+            let cache = expansions.read().unwrap();
+            languages.map(|language| {
+                cache
+                    .get(&(nested.clone(), language))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "no {language:?} expansion for {} with {jobs} jobs",
+                            nested.display()
+                        )
+                    })
+                    .iter()
+                    .map(|expansion| expansion.text.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let serial = variants(1);
+        assert_eq!(serial, variants(2));
+        assert!(serial[0][0].contains("cpp_only"));
+        assert!(serial[1][0].contains("c_only"));
     }
 }

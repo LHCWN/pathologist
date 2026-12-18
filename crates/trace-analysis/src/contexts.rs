@@ -161,14 +161,14 @@ fn overrides_declared(program: &Program, f: &trace_ir::Function, member: &str) -
 /// One context per resolved callback invocation that starts one (`invocations`
 /// holds none for a model that only wraps its callback), in start-site order,
 /// then one per entry no call site starts, by function. Within each, rows are
-/// ordered by kind spelling and model as `trace-merge` orders them.
+/// ordered by kind spelling and model as the native linker orders them.
 pub(crate) fn execution_contexts(
     program: &Program,
     mut invocations: Vec<Invocation>,
     mut entries: Vec<Entry>,
     call_edges: &[CallGraphEdge],
 ) -> Vec<ExecutionContext> {
-    // `ContextKind` orders by spelling, as `trace-merge` orders its rows.
+    // `ContextKind` orders by spelling, as the native linker orders its rows.
     invocations.sort_unstable();
     invocations.dedup();
     entries.sort_unstable();

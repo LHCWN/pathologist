@@ -581,9 +581,15 @@ pub struct ClassMemberImport {
 
 #[derive(Debug, Clone)]
 pub struct LinkTarget {
+    /// Source-time build evidence only. Never used to scope symbol resolution.
+    pub shared_library_hint: Option<String>,
+    /// Shared library that directly consumes this GN source set, when unique.
+    pub shared_library_owner: Option<crate::TargetId>,
     pub id: crate::TargetId,
     pub name: String,
     pub output: PathBuf,
+    /// The path represents inferred GN membership, with no observed linker output.
+    pub output_is_synthetic: bool,
     pub sources: Vec<FileId>,
     pub dependencies: Vec<crate::TargetId>,
 }

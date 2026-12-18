@@ -21,8 +21,11 @@ pub(crate) struct LinkDatabase {
 }
 #[derive(Debug)]
 pub(crate) struct LinkTargetSpec {
+    pub shared_library_hint: Option<String>,
+    pub shared_library_owner: Option<usize>,
     pub name: String,
     pub output: PathBuf,
+    pub output_is_synthetic: bool,
     pub sources: Vec<PathBuf>,
     pub dependencies: Vec<usize>,
     pub configurations: BTreeMap<PathBuf, BTreeSet<usize>>,
@@ -161,6 +164,9 @@ impl LinkDatabase {
                 let index = db.targets.len();
                 by_output.insert(link.output.clone(), index);
                 db.targets.push(LinkTargetSpec {
+                    shared_library_hint: None,
+                    shared_library_owner: None,
+                    output_is_synthetic: false,
                     // A path with no final component still needs a name.
                     name: link
                         .output
@@ -347,6 +353,9 @@ impl LinkDatabase {
                     })
                     .collect();
                 self.targets.push(LinkTargetSpec {
+                    shared_library_hint: None,
+                    shared_library_owner: None,
+                    output_is_synthetic: false,
                     name,
                     output,
                     sources,
@@ -956,6 +965,9 @@ mod tests {
     #[test]
     fn review_wrapped_cmake_dependencies_follow_backtrace() {
         let candidate = LinkTargetSpec {
+            shared_library_hint: None,
+            shared_library_owner: None,
+            output_is_synthetic: false,
             name: "lib".into(),
             output: PathBuf::from("/build/lib.a"),
             sources: Vec::new(),

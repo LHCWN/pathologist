@@ -47,8 +47,20 @@ pub struct EcmaModule {
     pub module_key: String,
     pub path: PathBuf,
     pub language: Language,
+    /// Declared ArkTS package. Source paths still identify individual modules.
+    pub package: Option<String>,
     /// The module was found in an additional API root outside project discovery.
     pub is_external: bool,
+}
+
+impl EcmaModule {
+    /// The slash-separated module path without an ArkTS source or declaration suffix.
+    pub fn arkts_module_path(&self) -> &str {
+        [".d.ets", ".d.ats", ".ets", ".ats"]
+            .into_iter()
+            .find_map(|suffix| self.module_key.strip_suffix(suffix))
+            .unwrap_or(&self.module_key)
+    }
 }
 
 /// How an imported binding is used.
