@@ -49,7 +49,8 @@ to each analysis and pass the resulting snapshots to the mixed merge command.
 ### Which database do I open after a mixed run?
 
 Open `trace.cxx.db` for native queries and `trace.ecma.db` to list managed
-calls. Open `trace.meta.db` in SQLite to look up cross-language endpoints
+calls. Pass `trace.meta.db` to `trace inspect callgraph` to follow calls across
+ANI/NAPI bridges. Open the catalog in SQLite to query individual endpoints
 and registrations. The catalog uses database IDs to scope function IDs.
 Keep the catalog and both graphs together when copying the bundle.
 [SQLite queries for the mixed catalog](docs/ECMA.md#ani-linking-demo)

@@ -1116,8 +1116,9 @@ fn finish_bundle(
     ecma_path: Option<PathBuf>,
     meta: PathBuf,
 ) -> Result<BundlePaths> {
-    // Serialise writers and publish the catalog last. Readers can match each
-    // database's persisted identity to the catalog while an update is in flight.
+    // Serialise writers and publish the catalog last. Readers compare each
+    // member's persisted identity to the catalog and fail on a mismatch; do not
+    // replace a bundle while it is being inspected.
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)

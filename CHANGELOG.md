@@ -16,6 +16,11 @@ All notable changes to `trace` are documented in this file.
   supported ETS runtime calls and can model `NAPI_MODULE` when
   `node_api.h` is missing and the native module has supported ownership evidence.
   [Runtime bridges](docs/ECMA.md#ani-linking-demo)
+- Cross-language call graph inspection with `trace inspect trace.meta.db
+  callgraph`. Follow ANI and NAPI edges between ArkTS or other ECMA sources
+  and C/C++ in either traversal direction, with the native registration
+  locations shown on bridge edges. This works for source bundles and bundles
+  published by `trace merge`. [Mixed call graph example](docs/ECMA.md#ani-linking-demo)
 - Offline mixed linking via `trace merge --cxx native.db --ecma managed.db
   --bundle DIR`. Each input carries versioned evidence from
   `trace analyze --emit-bridge-facts`. The same matcher handles source runs

@@ -1444,5 +1444,7 @@ native endpoint keys.
 
 Mixed `trace merge` stages a copy of each snapshot, verifies the identities and
 bridge references, and publishes the usual catalog with `language_bridges`,
-`bridge_sites`, and `bridge_diagnostics`. See
-[independent snapshots](ECMA.md#link-independent-snapshots).
+`bridge_sites`, and `bridge_diagnostics`. `trace inspect callgraph` accepts this
+catalog as input and queries each member using the catalog's database-scoped
+IDs. Registration spans label ANI/NAPI edges in the traversal.
+[Independent snapshots](ECMA.md#link-independent-snapshots) · [Mixed call graph example](ECMA.md#ani-linking-demo)

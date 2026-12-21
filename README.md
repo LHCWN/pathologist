@@ -7,10 +7,12 @@ JavaScript, TypeScript, and ArkTS. It writes call graphs and C/C++ value flow
 to SQLite. It can reconstruct calls across native repositories and connect
 managed calls to native implementations registered through ANI or NAPI.
 
-Use it to follow C++ virtual calls and C function pointers, trace arguments
-between functions, or find the native implementation behind an ArkTS or
-JavaScript call. The CLI works directly on the saved graphs. The same C/C++
-snapshots can also be queried with SQL, the C API, or the editor language server.
+Use it to follow C++ virtual calls and C function pointers or trace arguments
+between functions. In 0.3.0, `trace inspect callgraph` can follow a call from
+ArkTS into C++ and onward through the native call graph. The CLI works directly
+on the saved graphs. The same C/C++ snapshots can also be queried with SQL,
+the C API, or the editor language server.
+[Runnable mixed-graph example](#follow-an-arkts-call-into-c)
 
 ## Quick start
 
@@ -113,10 +115,11 @@ and checks both mixed source analysis and offline linking.
 python3 scripts/check_runtime_bridges.py ~/arkcompiler_runtime_core --bin target/release/trace
 ```
 
-### Link saved native and ArkTS snapshots
+### Follow an ArkTS call into C++
 
 The `ani_bridge` fixture shows how to capture evidence in separate analyses
-and publish the cross-language links later. Use `sqlite3` to query the catalog.
+and publish the cross-language links later. Point `trace inspect callgraph`
+at the catalog to traverse both graphs in one query.
 
 ```sh
 trace analyze tests/fixtures/ani_bridge --canonical-system-headers --emit-bridge-facts \
@@ -125,11 +128,11 @@ trace analyze tests/fixtures/ani_bridge --languages ecma --emit-bridge-facts \
   -o ~/trace-results/ani-ecma.db
 trace merge --cxx ~/trace-results/ani-native.db --ecma ~/trace-results/ani-ecma.db \
   --bundle ~/trace-results/ani-linked
-sqlite3 ~/trace-results/ani-linked/trace.meta.db \
-  'SELECT kind, count(*) FROM language_bridges GROUP BY kind'
+trace inspect ~/trace-results/ani-linked/trace.meta.db callgraph --file demo.ets --line 5
 ```
 
-The fixture produces one ANI link. For a single source run, use
+The query follows `run → nativeEcho → Echo → adjust`. Use `--direction up`
+from the native implementation to find its ArkTS callers. For a single source run, use
 `trace analyze tests/fixtures/ani_bridge --canonical-system-headers --ecma-all --bundle ~/trace-results/ani-source`.
 [Independent snapshots](docs/ECMA.md#link-independent-snapshots) · [ANI queries](docs/ECMA.md#ani-linking-demo)
 
