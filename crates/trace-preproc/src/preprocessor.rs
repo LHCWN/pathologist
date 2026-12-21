@@ -539,7 +539,7 @@ impl PreprocessorState {
             opts,
             language,
             cpp_standard: 201703,
-            macros: MacroTable::new(),
+            macros: MacroTable::default(),
             fallback_macros: FxHashSet::default(),
             include_stack: vec![file.clone()],
             included_files: FxHashSet::default(),
@@ -8022,7 +8022,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
 
     #[test]
     fn unused_macro_applies_with_shared_table() {
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         let opts = PreprocessOptions::new().with_shared_macros(Arc::clone(&shared));
         let src = "void f(int &x __UNUSED) {}\n";
         let result = preprocess_string(src, Path::new("t.cpp"), &opts);
@@ -8621,7 +8621,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
 
     #[test]
     fn cli_define_overrides_builtin_with_shared_table() {
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         let opts = PreprocessOptions::new()
             .with_shared_macros(shared)
             .with_define("__init", "KEEP_ME");
@@ -8841,7 +8841,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         fs::write(dir.join("m.h"), "int m_decl;\n#define FROM_HDR 5\n").unwrap();
         let cache: ExpansionCache = Arc::new(RwLock::new(FxHashMap::default()));
         let src = "#include \"m.h\"\n";
-        let shared1 = Arc::new(RwLock::new(MacroTable::new()));
+        let shared1 = Arc::new(RwLock::new(MacroTable::default()));
         let opts1 = PreprocessOptions::new()
             .with_include(dir.to_path_buf())
             .with_include_expansion_cache(Arc::clone(&cache))
@@ -8850,7 +8850,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         let _ = preprocess_string(src, &dir.join("a.c"), &opts1);
         // The second run hits the cache; the replayed #define must reach the
         // shared table exactly as a live #define would.
-        let shared2 = Arc::new(RwLock::new(MacroTable::new()));
+        let shared2 = Arc::new(RwLock::new(MacroTable::default()));
         let opts2 = PreprocessOptions::new()
             .with_include(dir.to_path_buf())
             .with_include_expansion_cache(cache)
@@ -9532,7 +9532,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         )
         .unwrap();
 
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         let cache: ExpansionCache = Arc::new(RwLock::new(FxHashMap::default()));
 
         // Warm-style pass over the first twin: defines LIST_H, caches text.
@@ -9592,7 +9592,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         )
         .unwrap();
 
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         {
             let mut t = shared.write().unwrap();
             use crate::macros::MacroDef;

@@ -2,7 +2,7 @@ use crate::{
     CallName, CallSiteId, FileId, FnId, Language, Span, TypeId, VarId, SYNTHETIC_CALL_SITE,
 };
 use indexmap::IndexMap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -193,8 +193,8 @@ pub enum IntegralLiteralType {
 /// Names whose selected call occurrences control allocator return flow.
 pub fn is_allocator_name(name: &str) -> bool {
     matches!(
-        name.rsplit("::").next(),
-        Some("malloc" | "calloc" | "realloc")
+        crate::types::last_scope_split(name).map_or(name, |(_, tail)| tail),
+        "malloc" | "calloc" | "realloc"
     )
 }
 
@@ -1101,6 +1101,20 @@ impl CallSiteDetails {
     }
 }
 
+/// Memoized per-`Program` callee resolution for analysis walks.
+///
+/// A solver resolves the same direct callee from many call sites in one
+/// translation-unit context; the candidate walk compares function types and
+/// spellings, so repeating it per site dominates analysis on large trees. The
+/// cache is owned by the caller and must not be shared between different
+/// `Program` values. Keys include the supplied type table's identity.
+#[derive(Default)]
+pub struct CalleeCache {
+    equal_defs: FxHashMap<(usize, FnId, FileId, Option<crate::TargetId>), Vec<FnId>>,
+    direct_names: FxHashMap<(CallName, FileId, Option<crate::TargetId>), Option<FnId>>,
+    name_candidates: FxHashMap<(CallName, FileId, Option<crate::TargetId>), Vec<FnId>>,
+}
+
 impl CallSite {
     pub fn address_return_dst(&self) -> Option<VarId> {
         self.details
@@ -1175,9 +1189,14 @@ impl CallSite {
     /// expression. Cross-TU calls satisfy this: lowering marks them indirect
     /// only because the definition was not visible in the translation unit.
     pub fn resolves_by_name(&self) -> bool {
-        self.callee_var.is_none()
-            && !self.callee_name.contains("->")
-            && !self.callee_name.contains('.')
+        if self.callee_var.is_some() {
+            return false;
+        }
+        let bytes = self.callee_name.as_bytes();
+        !bytes.contains(&b'.')
+            && !bytes
+                .windows(2)
+                .any(|pair| pair[0] == b'-' && pair[1] == b'>')
     }
 
     /// What this record states about the call, borrowed from it.
@@ -1708,7 +1727,9 @@ fn class_names_alike_with(
         crate::types::split_instance(name).unwrap_or((name, Vec::new()))
     }
     fn final_segment(head: &str) -> &str {
-        head.rsplit("::").next().unwrap_or(head).trim()
+        crate::types::last_scope_split(head)
+            .map_or(head, |(_, tail)| tail)
+            .trim()
     }
     let ((xh, xa), (yh, ya)) = (split(x), split(y));
     let undeclared = !types.declares_class(xh) || !types.declares_class(yh);
@@ -1939,7 +1960,7 @@ pub struct SymbolTable {
     /// a defined entry over any declaration, and a later definition of the
     /// name takes it from an earlier one. Only declarations are first-wins,
     /// and only while no definition holds the slot.
-    pub fn_by_name: IndexMap<String, FnId>,
+    pub fn_by_name: IndexMap<String, FnId, FxBuildHasher>,
     /// Every external entry per name, overloads included (C++). Unlike
     /// `fn_by_name` this never collapses to a single id.
     pub externals_by_name: FxHashMap<String, Vec<FnId>>,
@@ -1951,7 +1972,7 @@ pub struct SymbolTable {
     base_by_name: FxHashMap<String, Vec<FnId>>,
     /// Narrow missing-receiver lookup before touching same-named methods.
     members_by_class_leaf: FxHashMap<String, FxHashMap<String, Vec<FnId>>>,
-    pub global_by_name: IndexMap<String, VarId>,
+    pub global_by_name: IndexMap<String, VarId, FxBuildHasher>,
     target_globals: FxHashMap<crate::TargetId, FxHashMap<String, VarId>>,
     /// Unscoped externally linked static data members by linker symbol; the
     /// value is the first registration, which merge keeps as the canonical ID
@@ -2778,14 +2799,9 @@ impl SymbolTable {
         }
         self.base_by_name.entry(base).or_default().push(id);
         if func.is_cpp {
-            if let Some((class, member)) = func.name.rsplit_once("::") {
-                let leaf = class
-                    .split('<')
-                    .next()
-                    .unwrap_or(class)
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(class);
+            if let Some((class, member)) = crate::types::last_scope_split(&func.name) {
+                let head = class.find('<').map_or(class, |at| &class[..at]);
+                let leaf = crate::types::last_scope_split(head).map_or(head, |(_, tail)| tail);
                 self.members_by_class_leaf
                     .entry(leaf.to_owned())
                     .or_default()
@@ -3442,7 +3458,8 @@ impl SymbolTable {
         self.has_target_scopes |= var.target.is_some();
         self.has_weak_symbols |= var.is_weak;
         if let Some(qualified) = &var.qualified_name {
-            let leaf = qualified.rsplit("::").next().unwrap_or(qualified);
+            let leaf = crate::types::last_scope_split(qualified)
+                .map_or(qualified.as_str(), |(_, tail)| tail);
             if !self.scoped_variable_leaves.contains(leaf) {
                 self.scoped_variable_leaves.insert(leaf.to_string());
             }
@@ -3548,7 +3565,8 @@ impl SymbolTable {
             return self.global_by_name.get(lookup_name).copied();
         };
         let symbols = self.target_globals.get(&target)?;
-        let leaf = lookup_name.rsplit("::").next().unwrap_or(lookup_name);
+        let leaf =
+            crate::types::last_scope_split(lookup_name).map_or(lookup_name, |(_, tail)| tail);
         symbols
             .get(lookup_name)
             .or_else(|| symbols.get(leaf).filter(|&&id| self.variable(id).c_linkage))
@@ -4094,13 +4112,38 @@ impl SymbolTable {
         cs: &CallSite,
         types: Option<&crate::TypeTable>,
     ) -> Vec<FnId> {
+        self.callees_of_with_types_inner(cs, types, None)
+    }
+
+    /// [`callees_of_with_types`](Self::callees_of_with_types) with a caller-owned
+    /// memo. Passing the same cache for a run over one immutable program avoids
+    /// repeating the candidate and type-shape walk for call sites that resolve
+    /// the same callee in the same TU and target context.
+    pub fn callees_of_with_types_cached(
+        &self,
+        cs: &CallSite,
+        types: Option<&crate::TypeTable>,
+        cache: &mut CalleeCache,
+    ) -> Vec<FnId> {
+        self.callees_of_with_types_inner(cs, types, Some(cache))
+    }
+
+    fn callees_of_with_types_inner(
+        &self,
+        cs: &CallSite,
+        types: Option<&crate::TypeTable>,
+        mut cache: Option<&mut CalleeCache>,
+    ) -> Vec<FnId> {
         let mut contexts = self.call_translation_units(cs);
         let Some(first) = contexts.next() else {
             return Vec::new();
         };
-        let mut result = self.callees_in_tu(cs, types, first);
+        let mut result = self.callees_in_tu_inner(cs, types, first, cache.as_deref_mut());
         for tu in contexts {
-            push_unique(&mut result, self.callees_in_tu(cs, types, tu));
+            push_unique(
+                &mut result,
+                self.callees_in_tu_inner(cs, types, tu, cache.as_deref_mut()),
+            );
         }
         result
     }
@@ -4113,7 +4156,17 @@ impl SymbolTable {
         types: Option<&crate::TypeTable>,
         caller_tu: FileId,
     ) -> Vec<FnId> {
-        let mut candidates = self.callees_in_tu_unfiltered(cs, types, caller_tu);
+        self.callees_in_tu_inner(cs, types, caller_tu, None)
+    }
+
+    fn callees_in_tu_inner(
+        &self,
+        cs: &CallSite,
+        types: Option<&crate::TypeTable>,
+        caller_tu: FileId,
+        cache: Option<&mut CalleeCache>,
+    ) -> Vec<FnId> {
+        let mut candidates = self.callees_in_tu_unfiltered(cs, types, caller_tu, cache);
         self.retain_admitted(&mut candidates, caller_tu);
         candidates
     }
@@ -4141,11 +4194,136 @@ impl SymbolTable {
             || self.context_sees(file, body)
     }
 
+    /// The definitions an equal-definition lookup may stand for, for a direct
+    /// callee `fid` resolved in `caller_tu`/`target`. Extracted from the walk
+    /// so the cached and uncached paths share one implementation.
+    fn resolve_equal_defs(
+        &self,
+        cs: &CallSite,
+        fid: FnId,
+        types: Option<&crate::TypeTable>,
+        caller_tu: FileId,
+        target: Option<crate::TargetId>,
+        siblings: &[FnId],
+    ) -> Vec<FnId> {
+        let f = self.function(fid);
+        if self.synthetic_functions.contains(&fid) && !f.is_defined {
+            if let Some(types) = types {
+                let recovered = self.undeclared_receiver_definitions(cs, f, types, caller_tu);
+                if !recovered.is_empty() {
+                    let mut candidates = vec![fid];
+                    candidates.extend(recovered);
+                    return candidates;
+                }
+            }
+        }
+        // Synthesized externals already represent a failed lookup in this
+        // call's context. A same-name production overload is not evidence
+        // for replacing their deliberately unknown signature.
+        if self.resolved_external_functions.contains(&fid)
+            || f.linkage != Linkage::External
+            || self.defined_in_tu(fid, caller_tu)
+        {
+            return vec![fid];
+        }
+        // Nothing else can be named, so nothing else can be an equal
+        // definition: skip the candidate walk entirely.
+        if self.is_sole_binding_of_name(fid, &f.name) {
+            return vec![fid];
+        }
+        let f_skip = usize::from(self.has_this_param(fid));
+        let f_explicit_len = f.params.len().saturating_sub(f_skip);
+        let defs: Vec<FnId> = self
+            .resolve_function_candidates_in_target(&f.name, Some(caller_tu), target)
+            .into_iter()
+            .filter(|&id| {
+                let cand = self.function(id);
+                if !cand.is_defined || cand.variadic != f.variadic {
+                    return false;
+                }
+                // An overload the call's own unit ranked beside this one
+                // is bound by a sibling site already, and is another
+                // function: its types merely read alike (constructors
+                // taking two enum classes). Definitions other units
+                // chose by `#if` never share a call's sites.
+                if siblings.contains(&id) {
+                    return false;
+                }
+                let cand_skip = usize::from(self.has_this_param(id));
+                let cand_explicit_len = cand.params.len().saturating_sub(cand_skip);
+                let both_cpp = f.is_cpp && cand.is_cpp;
+                if both_cpp
+                    && (!f.parameter_reference_kinds_agree(cand)
+                        || f.is_const_member != cand.is_const_member
+                        || f.ref_qualifier != cand.ref_qualifier
+                        || !Self::reference_forms_alike(f, cand)
+                        || f.is_member_template != cand.is_member_template
+                        || !f.same_allocator_specialization(cand))
+                {
+                    return false;
+                }
+                if f.params.is_empty() || cand.params.is_empty() {
+                    if !both_cpp {
+                        return true;
+                    }
+                    // A prototype names the definition its types agree
+                    // with (read in another scope, so plausibly), not
+                    // every same-arity overload (`Get(int)` is not
+                    // `Get(long)`). Registration already joined any pair
+                    // an `int` stand-in could explain, so none is read here.
+                    if let Some(same) = types.and_then(|types| {
+                        self.explicit_params_alike(f, cand, types, SpellingTolerance::Redeclaration)
+                    }) {
+                        return same;
+                    }
+                    let f_arity = f.explicit_arity.or(Some(f_explicit_len as u32));
+                    let cand_arity = cand.explicit_arity.or(Some(cand_explicit_len as u32));
+                    return f_arity.zip(cand_arity).is_none_or(|(a, b)| a == b);
+                }
+                let (Some(ours), Some(theirs)) =
+                    (self.explicit_params(f), self.explicit_params(cand))
+                else {
+                    return cand_explicit_len == f_explicit_len;
+                };
+                if ours.len() != theirs.len() {
+                    return false;
+                }
+                // A declaration and a definition its unit read in another
+                // scope (`std::string` against `string` under `using
+                // namespace std`, which lowering reads as `int`) are one
+                // function (see `SpellingTolerance::Redirect`).
+                ours.matches(&theirs, |a, b| match types {
+                    Some(ty) => {
+                        crate::same_param_type(ty, a, b)
+                            || spelled_alike(
+                                ty,
+                                ty.get(a).desc.as_ref(),
+                                ty.get(b).desc.as_ref(),
+                                SpellingTolerance::Redirect,
+                            )
+                    }
+                    None => a == b,
+                })
+            })
+            .collect();
+        if defs.len() > 1 {
+            if let Some(&local_def) = defs.iter().find(|&&id| self.defined_in_tu(id, caller_tu)) {
+                return vec![local_def];
+            }
+            return defs;
+        }
+        if !defs.is_empty() {
+            return defs;
+        }
+        vec![fid]
+    }
+
     fn callees_in_tu_unfiltered(
         &self,
         cs: &CallSite,
         types: Option<&crate::TypeTable>,
         caller_tu: FileId,
+        mut cache: Option<&mut CalleeCache>,
     ) -> Vec<FnId> {
         // Both resolvers fall back to whole-program interpretation when
         // nothing is scoped, so one tail serves either mode.
@@ -4154,141 +4332,82 @@ impl SymbolTable {
             .overload_sites
             .get(&cs.id)
             .map_or(&[][..], Vec::as_slice);
-        let resolve_equal_defs = |fid: FnId| -> Vec<FnId> {
-            let f = self.function(fid);
-            if self.synthetic_functions.contains(&fid) && !f.is_defined {
-                if let Some(types) = types {
-                    let recovered = self.undeclared_receiver_definitions(cs, f, types, caller_tu);
-                    if !recovered.is_empty() {
-                        let mut candidates = vec![fid];
-                        candidates.extend(recovered);
-                        return candidates;
+        let typed = types.map_or(0, |types| types as *const _ as usize);
+        let cacheable = siblings.is_empty();
+        let resolve_equal_defs = |fid: FnId, cache: &mut Option<&mut CalleeCache>| -> Vec<FnId> {
+            let key = (typed, fid, caller_tu, target);
+            let cacheable = cacheable
+                && (!self.synthetic_functions.contains(&fid) || self.function(fid).is_defined);
+            if cacheable {
+                if let Some(cache) = cache.as_deref() {
+                    if let Some(hit) = cache.equal_defs.get(&key) {
+                        return hit.clone();
                     }
                 }
             }
-            // Synthesized externals already represent a failed lookup in this
-            // call's context. A same-name production overload is not evidence
-            // for replacing their deliberately unknown signature.
-            if self.resolved_external_functions.contains(&fid)
-                || f.linkage != Linkage::External
-                || self.defined_in_tu(fid, caller_tu)
-            {
-                return vec![fid];
-            }
-            // Nothing else can be named, so nothing else can be an equal
-            // definition: skip the candidate walk entirely.
-            if self.is_sole_binding_of_name(fid, &f.name) {
-                return vec![fid];
-            }
-            let f_skip = usize::from(self.has_this_param(fid));
-            let f_explicit_len = f.params.len().saturating_sub(f_skip);
-            let defs: Vec<FnId> = self
-                .resolve_function_candidates_in_target(&f.name, Some(caller_tu), target)
-                .into_iter()
-                .filter(|&id| {
-                    let cand = self.function(id);
-                    if !cand.is_defined || cand.variadic != f.variadic {
-                        return false;
-                    }
-                    // An overload the call's own unit ranked beside this one
-                    // is bound by a sibling site already, and is another
-                    // function: its types merely read alike (constructors
-                    // taking two enum classes). Definitions other units
-                    // chose by `#if` never share a call's sites.
-                    if siblings.contains(&id) {
-                        return false;
-                    }
-                    let cand_skip = usize::from(self.has_this_param(id));
-                    let cand_explicit_len = cand.params.len().saturating_sub(cand_skip);
-                    let both_cpp = f.is_cpp && cand.is_cpp;
-                    if both_cpp
-                        && (!f.parameter_reference_kinds_agree(cand)
-                            || f.is_const_member != cand.is_const_member
-                            || f.ref_qualifier != cand.ref_qualifier
-                            || !Self::reference_forms_alike(f, cand)
-                            || f.is_member_template != cand.is_member_template
-                            || !f.same_allocator_specialization(cand))
-                    {
-                        return false;
-                    }
-                    if f.params.is_empty() || cand.params.is_empty() {
-                        if !both_cpp {
-                            return true;
-                        }
-                        // A prototype names the definition its types agree
-                        // with (read in another scope, so plausibly), not
-                        // every same-arity overload (`Get(int)` is not
-                        // `Get(long)`). Registration already joined any pair
-                        // an `int` stand-in could explain, so none is read here.
-                        if let Some(same) = types.and_then(|types| {
-                            self.explicit_params_alike(
-                                f,
-                                cand,
-                                types,
-                                SpellingTolerance::Redeclaration,
-                            )
-                        }) {
-                            return same;
-                        }
-                        let f_arity = f.explicit_arity.or(Some(f_explicit_len as u32));
-                        let cand_arity = cand.explicit_arity.or(Some(cand_explicit_len as u32));
-                        return f_arity.zip(cand_arity).is_none_or(|(a, b)| a == b);
-                    }
-                    let (Some(ours), Some(theirs)) =
-                        (self.explicit_params(f), self.explicit_params(cand))
-                    else {
-                        return cand_explicit_len == f_explicit_len;
-                    };
-                    if ours.len() != theirs.len() {
-                        return false;
-                    }
-                    // A declaration and a definition its unit read in another
-                    // scope (`std::string` against `string` under `using
-                    // namespace std`, which lowering reads as `int`) are one
-                    // function (see `SpellingTolerance::Redirect`).
-                    ours.matches(&theirs, |a, b| match types {
-                        Some(ty) => {
-                            crate::same_param_type(ty, a, b)
-                                || spelled_alike(
-                                    ty,
-                                    ty.get(a).desc.as_ref(),
-                                    ty.get(b).desc.as_ref(),
-                                    SpellingTolerance::Redirect,
-                                )
-                        }
-                        None => a == b,
-                    })
-                })
-                .collect();
-            if defs.len() > 1 {
-                if let Some(&local_def) = defs.iter().find(|&&id| self.defined_in_tu(id, caller_tu))
-                {
-                    return vec![local_def];
+            let result = self.resolve_equal_defs(cs, fid, types, caller_tu, target, siblings);
+            if cacheable {
+                if let Some(cache) = cache.as_deref_mut() {
+                    cache.equal_defs.insert(key, result.clone());
                 }
-                return defs;
             }
-            if !defs.is_empty() {
-                return defs;
-            }
-            vec![fid]
+            result
         };
         if let Some(fid) = cs.callee_fn_id {
             if !self.has_target_scopes || self.function(fid).target == target {
                 if !cs.is_direct {
                     return vec![fid];
                 }
-                return resolve_equal_defs(fid);
+                return resolve_equal_defs(fid, &mut cache);
             }
         }
         if cs.is_direct {
-            let direct =
-                self.resolve_function_in_scope_in_target(&cs.callee_name, Some(caller_tu), target);
+            let name_key = (cs.callee_name.clone(), caller_tu, target);
+            let mut direct = None;
+            let mut found = false;
+            if let Some(cache) = cache.as_deref() {
+                if let Some(&hit) = cache.direct_names.get(&name_key) {
+                    direct = hit;
+                    found = true;
+                }
+            }
+            if !found {
+                let resolved = self.resolve_function_in_scope_in_target(
+                    &cs.callee_name,
+                    Some(caller_tu),
+                    target,
+                );
+                if cacheable {
+                    if let Some(cache) = cache.as_mut() {
+                        cache.direct_names.insert(name_key, resolved);
+                    }
+                }
+                direct = resolved;
+            }
             if let Some(fid) = direct {
-                return resolve_equal_defs(fid);
+                return resolve_equal_defs(fid, &mut cache);
             }
             Vec::new()
         } else if cs.resolves_by_name() {
-            self.resolve_function_candidates_in_target(&cs.callee_name, Some(caller_tu), target)
+            let name_key = (cs.callee_name.clone(), caller_tu, target);
+            if cacheable {
+                if let Some(cache) = cache.as_deref() {
+                    if let Some(hit) = cache.name_candidates.get(&name_key) {
+                        return hit.clone();
+                    }
+                }
+            }
+            let candidates = self.resolve_function_candidates_in_target(
+                &cs.callee_name,
+                Some(caller_tu),
+                target,
+            );
+            if cacheable {
+                if let Some(cache) = cache.as_mut() {
+                    cache.name_candidates.insert(name_key, candidates.clone());
+                }
+            }
+            candidates
         } else {
             Vec::new()
         }
@@ -4938,8 +5057,8 @@ impl CandidateSet {
 
 /// Last `::` segment of a function name, for base-name indexing.
 fn base_name_of(name: &str) -> String {
-    match name.rsplit("::").next() {
-        Some(seg) if !seg.is_empty() => seg.to_string(),
+    match crate::types::last_scope_split(name) {
+        Some((_, seg)) if !seg.is_empty() => seg.to_string(),
         _ => name.to_string(),
     }
 }

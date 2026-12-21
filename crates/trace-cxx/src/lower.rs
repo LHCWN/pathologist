@@ -1195,7 +1195,6 @@ fn build_program_inner(
                         }
                     }
                     unit.path = identity;
-                    unit.merge_descs = crate::merge::merge_descs_of(&unit.types);
                     unit.types.compact_for_header_merge();
                     unit.function_flow_ranges = HashMap::default();
                     unit.global_initializer_ranges = HashMap::default();
@@ -4439,9 +4438,6 @@ fn index_header_variant(
             }
             let mut unit = program_into_unit(path.to_path_buf(), program, origin_indices);
             unit.held_headers = Arc::clone(&expansion.inlined);
-            // A header's unit is merged into every unit below it; a TU's
-            // once, which the precomputation would not pay for.
-            unit.merge_descs = crate::merge::merge_descs_of(&unit.types);
             // Subsequent PCH waves and TUs only read these merge descriptors,
             // type IDs, aliases and declaration sets from a cached header.
             unit.types.compact_for_header_merge();
@@ -4631,7 +4627,7 @@ fn index_source_file_with_variants(
                     pch_order,
                 ) {
                     Ok(origin_indices) => {
-                        variant_units.push(program_into_unit(
+                        variant_units.push(program_into_variant_unit(
                             path.to_path_buf(),
                             var_program,
                             origin_indices,
@@ -5165,12 +5161,37 @@ fn unit_program(root: &Path, opts: &PreprocessOptions) -> Program {
 
 fn program_into_unit(
     path: PathBuf,
+    program: Program,
+    origin_indices: Option<FlowOriginBindings>,
+) -> UnitIndex {
+    program_into_unit_impl(path, program, origin_indices, true)
+}
+
+/// Alternate configurations merge through `VariantMerge` with
+/// `union_aggregates`, where `merge_types` never reads `merge_descs`; skip
+/// rebuilding and pooling descriptors for them.
+fn program_into_variant_unit(
+    path: PathBuf,
+    program: Program,
+    origin_indices: Option<FlowOriginBindings>,
+) -> UnitIndex {
+    program_into_unit_impl(path, program, origin_indices, false)
+}
+
+fn program_into_unit_impl(
+    path: PathBuf,
     mut program: Program,
     origin_indices: Option<FlowOriginBindings>,
+    prepare_merge_descs: bool,
 ) -> UnitIndex {
     let _profile = crate::index_profile::Metric::UnitFinish.enter();
     let inheritance = program.take_inheritance();
     let template_bases = program.take_template_bases();
+    let merge_descs = if prepare_merge_descs {
+        crate::merge::merge_descs_of(&program.types)
+    } else {
+        Vec::new()
+    };
     UnitIndex {
         compilation_index: None,
         held_headers: Arc::default(),
@@ -5219,7 +5240,7 @@ fn program_into_unit(
         anonymous_bases: std::mem::take(&mut program.anonymous_bases),
         namespaces: std::mem::take(&mut program.namespaces),
         cfgs: program.cfgs.into_values().flatten().collect(),
-        merge_descs: Vec::new(),
+        merge_descs,
     }
 }
 

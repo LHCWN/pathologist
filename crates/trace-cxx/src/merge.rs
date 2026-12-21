@@ -1799,7 +1799,7 @@ fn merge_types(
         // The precomputed descriptor is what the arms below would build;
         // interning it by address skips both the rebuild and the hashing.
         if let Some(desc) = merge_descs.filter(|_| !union_aggregates).map(|d| &d[i]) {
-            let new_id = dst.intern_arc(desc);
+            let new_id = dst.intern_canonical_arc(desc);
             debug_assert_eq!(info.id.0 as usize, map.len());
             map.push(new_id);
             continue;
@@ -1812,7 +1812,7 @@ fn merge_types(
             TypeDesc::Struct { fields, .. } | TypeDesc::Union { fields, .. }
                 if !fields.is_empty() && !union_aggregates && layout_spells_desc(src, info) =>
             {
-                dst.intern_arc(&info.desc)
+                dst.intern_canonical_arc(&info.desc)
             }
             TypeDesc::Struct { name, fields } if !fields.is_empty() => {
                 if union_aggregates {
@@ -1828,7 +1828,7 @@ fn merge_types(
                     dst.compute_union_layout(name.clone(), fields_from_layout(src, info))
                 }
             }
-            _ => dst.intern_arc(&info.desc),
+            _ => dst.intern_canonical_arc(&info.desc),
         };
         debug_assert_eq!(info.id.0 as usize, map.len());
         map.push(new_id);

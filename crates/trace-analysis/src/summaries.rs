@@ -485,7 +485,7 @@ impl FnModelSet {
     fn named(&self, name: &str, group: EffectGroup) -> Option<&FnModel> {
         match group {
             EffectGroup::Args | EffectGroup::Return => {
-                let global = name.trim_start_matches("::");
+                let global = trace_ir::strip_leading_scope(name);
                 let unstd = global.strip_prefix("std::").unwrap_or(global);
                 [name, global, unstd]
                     .into_iter()
@@ -504,6 +504,7 @@ impl FnModelSet {
             models: self,
             program,
             member_models: RefCell::default(),
+            argument_models: RefCell::default(),
             allocation_targets: OnceCell::new(),
         }
     }
@@ -706,6 +707,9 @@ pub struct ModelLookup<'m> {
     /// Function name → the member models the class rule admits for it,
     /// nearest class first, then by model name.
     member_models: RefCell<FxHashMap<String, Vec<&'m FnModel>>>,
+    /// Per-callee argument-model lookup; every call edge consults this, and
+    /// most functions have no model.
+    argument_models: RefCell<FxHashMap<FnId, Option<&'m FnModel>>>,
     /// Lowering's selected targets for allocations with a recorded call site.
     allocation_targets: OnceCell<Arc<AllocationTargets>>,
 }
@@ -728,9 +732,14 @@ impl<'m> ModelLookup<'m> {
     }
 
     pub(crate) fn argument_model(&self, callee: &Function) -> Option<&'m FnModel> {
-        let model = self.model(&callee.name, EffectGroup::Args)?;
-        (!self.models.c_api_models.contains(&model.name) || Self::can_name_c_api(callee))
-            .then_some(model)
+        if let Some(&hit) = self.argument_models.borrow().get(&callee.id) {
+            return hit;
+        }
+        let model = self.model(&callee.name, EffectGroup::Args).filter(|model| {
+            !self.models.c_api_models.contains(&model.name) || Self::can_name_c_api(callee)
+        });
+        self.argument_models.borrow_mut().insert(callee.id, model);
+        model
     }
 
     pub(crate) fn allocation_targets(&self) -> &Arc<AllocationTargets> {
@@ -843,7 +852,7 @@ impl<'m> ModelLookup<'m> {
         if let Some(model) = self.models.named(name, group) {
             return accept(model);
         }
-        let (class, member) = name.rsplit_once("::")?;
+        let (class, member) = trace_ir::last_scope_split(name)?;
         let candidates = self.models.members.get(member)?;
         if let Some(matched) = self.member_models.borrow().get(name) {
             return matched.iter().copied().find_map(accept);

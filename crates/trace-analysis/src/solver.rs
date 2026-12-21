@@ -247,10 +247,12 @@ struct SolverState {
     memory_pts: FxHashMap<LocId, IndexSet<LocId, FxBuildHasher>>,
     loc_nodes: FxHashMap<LocId, LocationHolders>,
     worklist: Vec<PagNodeId>,
-    queued: FxHashSet<PagNodeId>,
+    /// Node-id flags: every node push/pop and first-touch check is on the
+    /// propagation hot path, so dense flags avoid hashing a `PagNodeId`.
+    queued: Vec<u8>,
     /// Nodes whose one-time, points-to-independent constraint effects
     /// (addr-of seeding, GEP summary fallback) have already been applied.
-    seen_once: FxHashSet<PagNodeId>,
+    seen_once: Vec<u8>,
     /// The cells each `Gep` destination designates: the field cells, their
     /// summaries and the fallback summaries the `Gep` step pointed it at
     /// ([`Self::point_gep_at`]). Its points-to also holds those cells'
@@ -685,11 +687,28 @@ enum SlotGuard {
     NotFnPtr,
 }
 
+fn mark_flag(flags: &mut Vec<u8>, id: u32) -> bool {
+    let at = id as usize;
+    if at >= flags.len() {
+        flags.resize(at + 1, 0);
+    }
+    if flags[at] == 0 {
+        flags[at] = 1;
+        true
+    } else {
+        false
+    }
+}
+
 impl SolverState {
     fn push(&mut self, node: PagNodeId) {
-        if self.queued.insert(node) {
+        if mark_flag(&mut self.queued, node.0) {
             self.worklist.push(node);
         }
+    }
+
+    fn mark_seen_once(&mut self, node: PagNodeId) -> bool {
+        mark_flag(&mut self.seen_once, node.0)
     }
 
     /// A memory write changed `memory_pts[loc]`: only nodes that LOAD from
@@ -998,7 +1017,7 @@ fn solve(
     // doesn't duplicate the seeding.
     for c in &pag.constraints {
         if matches!(c.kind, ConstraintKind::AddrOf) {
-            st.seen_once.insert(c.dst);
+            st.mark_seen_once(c.dst);
         }
     }
 
@@ -1028,6 +1047,7 @@ fn solve(
     let stats_enabled = std::env::var("TRACE_SOLVER_STATS").is_ok();
     let resolve_started = std::time::Instant::now();
     let mut resolved_callees = 0usize;
+    let mut callee_cache = trace_ir::CalleeCache::default();
     for cs in &program.symbols.call_sites {
         // A call in an operand never evaluated never runs: no edge, no
         // argument flow (docs/USAGE.md, "Unevaluated operands").
@@ -1046,7 +1066,7 @@ fn solve(
         // sites resolve by name as before. Any callee without a definition
         // under the analyzed root (prototype-only or synthesized) yields an
         // External edge and no param wiring — there is no body to wire into.
-        for callee in program.callees_of(cs) {
+        for callee in program.callees_of_cached(cs, &mut callee_cache) {
             resolved_callees += 1;
             let f = program.symbols.function(callee);
             let external = !f.is_defined;
@@ -1096,6 +1116,9 @@ fn solve(
             );
         }
     }
+    // Only this resolution loop reads the cache. Release its per-context
+    // entries before propagation grows the points-to sets.
+    drop(callee_cache);
     if stats_enabled {
         eprintln!(
             "[solver] RESOLVE sites={} callees={} elapsed={:?}",
@@ -1150,7 +1173,9 @@ fn solve(
             let Some(node) = st.worklist.pop() else { break };
             node
         };
-        st.queued.remove(&node);
+        if let Some(flag) = st.queued.get_mut(node.0 as usize) {
+            *flag = 0;
+        }
         // A budget of N allows exactly N pops of work: the (N+1)-th node is
         // popped off the worklist and dropped unprocessed, and `pops` keeps
         // counting only processed work, so "after N pops" matches reality.
@@ -1235,7 +1260,7 @@ fn solve(
             // First touch with no pointees: apply constraints whose effect
             // does not depend on points-to content (addr-of seeding and the
             // instance-insensitive GEP field-summary fallback). Once.
-            if st.seen_once.insert(node) {
+            if st.mark_seen_once(node) {
                 if let Some(idxs) = pag.indices.addr_of_dst.get(&node) {
                     for &idx in idxs {
                         let c = &pag.constraints[idx];
