@@ -45,12 +45,14 @@ with the debug CLI to check both link paths on a small source subset.
 trace analyze ./native --canonical-system-headers --emit-bridge-facts -o native.db
 trace analyze ./managed --languages ecma --emit-bridge-facts -o managed.db
 trace merge --cxx native.db --ecma managed.db --bundle mixed
-sqlite3 mixed/trace.meta.db 'SELECT kind, count(*) FROM language_bridges GROUP BY kind'
+trace inspect mixed/trace.meta.db callgraph --file main.ets --line 12
 ```
 
 Keep the catalog with `trace.cxx.db` and `trace.ecma.db`. Join each bridge
 endpoint by database and function ID. Inspect `bridge_sites` for the original
-registration and `bridge_diagnostics` for ambiguity. For source-level value
+registration and `bridge_diagnostics` for ambiguity. `callgraph` follows the
+catalog edges between snapshots and accepts `--direction up` to find callers.
+For source-level value
 flow, open the original C/C++ analysis snapshot. Native linked graphs support
 call queries. For staged linking, rebuild older linked graphs from the original
 analysis snapshots. Current stages use `merge`, version-2 edge identities

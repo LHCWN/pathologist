@@ -362,6 +362,122 @@ fn ani_bundle_connects_an_arkts_call_to_cpp_and_records_provenance() {
         (&*provenance.1, &*provenance.2, provenance.3),
         ("demo", "i:i", 34)
     );
+
+    let inspect = |args: &[&str]| {
+        trace()
+            .arg("inspect")
+            .arg(dir.path().join("trace.meta.db"))
+            .arg("callgraph")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (file, line, direction, nodes, raw) in [
+        (
+            "demo.ets",
+            "5",
+            "down",
+            ["run", "nativeEcho", "Echo", "adjust"],
+            &[][..],
+        ),
+        (
+            "native.cpp",
+            "22",
+            "up",
+            ["adjust", "Echo", "nativeEcho", "run"],
+            &["--show-lambdas"][..],
+        ),
+    ] {
+        let mut args = vec![
+            "--file",
+            file,
+            "--line",
+            line,
+            "--direction",
+            direction,
+            "--format",
+            "json",
+        ];
+        args.extend(raw);
+        let out = inspect(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let graph: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let graph_nodes = graph["nodes"].as_array().unwrap();
+        assert_eq!(graph_nodes.len(), nodes.len());
+        for (node, name) in graph_nodes.iter().zip(nodes) {
+            assert!(
+                node["label"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{name} (")),
+                "{graph}"
+            );
+        }
+        let edges = graph["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 3);
+        for (edge, pair) in edges.iter().zip(graph_nodes.windows(2)) {
+            assert_eq!(edge["from"], pair[0]["id"]);
+            assert_eq!(edge["to"], pair[1]["id"]);
+        }
+        assert_eq!(edges[1]["label"], "ani");
+        assert_eq!(edges[1]["site"], "native.cpp:34");
+    }
+    let limited = inspect(&[
+        "--file", "demo.ets", "--line", "5", "--depth", "1", "--format", "json",
+    ]);
+    assert!(
+        limited.status.success(),
+        "{}",
+        String::from_utf8_lossy(&limited.stderr)
+    );
+    let graph: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(graph["truncated"], true);
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
+
+    let meta_path = dir.path().join("trace.meta.db");
+    let catalog = Connection::open(&meta_path).unwrap();
+    let bundled = trace_db::bundle_call_graph(
+        &catalog,
+        &meta_path,
+        "demo.ets",
+        5,
+        trace_db::Direction::Down,
+        3,
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bundled.start.id, 0);
+    assert!(bundled.graph.nodes.contains_key(&bundled.start.id));
+    assert_eq!(bundled.graph.order.first(), Some(&(bundled.start.id, 0)));
+    drop(catalog);
+
+    conn.execute(
+        "UPDATE arkts.analysis_run SET options_json = 'not json'",
+        [],
+    )
+    .unwrap();
+    let tolerant = inspect(&["--file", "demo.ets", "--line", "5", "--format", "json"]);
+    assert!(
+        tolerant.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tolerant.stderr)
+    );
+
+    conn.execute(
+        "UPDATE databases SET content_digest = zeroblob(32) WHERE language = 'cxx'",
+        [],
+    )
+    .unwrap();
+    let mismatch = inspect(&["--file", "demo.ets", "--line", "5"]);
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("does not match its catalog identity")
+    );
 }
 
 #[test]
@@ -843,6 +959,35 @@ fn check_runtime_snapshots(model: bool) {
     };
     let actual = bridges(&offline);
     assert_eq!(actual, bridges(&mixed));
+    let inspect = |bundle: &std::path::Path| {
+        let output = trace()
+            .arg("inspect")
+            .arg(bundle.join("trace.meta.db"))
+            .args([
+                "callgraph",
+                "--file",
+                "load.ts",
+                "--line",
+                "3",
+                "--format",
+                "mermaid",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let graph = inspect(&offline);
+    assert_eq!(graph, inspect(&mixed));
+    assert!(graph.contains("napi (runtime.cpp:"), "{graph}");
+    assert!(
+        graph.contains("CreateRuntimeViaAni (cxx runtime.cpp:"),
+        "{graph}"
+    );
     assert_eq!(
         actual,
         [
@@ -909,4 +1054,272 @@ fn ecma_registered_bodies_see_later_module_initializers() {
         )
         .unwrap();
     assert_eq!(callee, "Worker.test");
+}
+
+fn inspect_callgraph_json(db: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let output = trace()
+        .arg("inspect")
+        .arg(db)
+        .arg("callgraph")
+        .args(args)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CallgraphEdge {
+    from: String,
+    to: String,
+    label: String,
+    site: String,
+}
+
+fn callgraph_shape(graph: &serde_json::Value) -> (Vec<String>, Vec<CallgraphEdge>) {
+    let label = |node: &serde_json::Value| -> String {
+        node["label"]
+            .as_str()
+            .unwrap()
+            .split(" (")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let nodes: Vec<String> = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(label)
+        .collect();
+    let name = |id: &serde_json::Value| -> String {
+        let node = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| &node["id"] == id)
+            .unwrap();
+        label(node)
+    };
+    let edges = graph["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| CallgraphEdge {
+            from: name(&edge["from"]),
+            to: name(&edge["to"]),
+            label: edge["label"].as_str().unwrap().to_owned(),
+            site: edge["site"].as_str().unwrap().to_owned(),
+        })
+        .collect();
+    (nodes, edges)
+}
+
+#[test]
+fn bundle_callgraph_matches_member_projection_order_and_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.cpp"),
+        include_str!("../../../../tests/fixtures/lambda_call_view/main.cpp"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.ts"),
+        "export function main(): void {}\n",
+    )
+    .unwrap();
+    let bundle = dir.path().join("bundle");
+    let output = trace()
+        .arg("analyze")
+        .arg(dir.path())
+        .args(["--languages", "cxx,ecma", "--bundle"])
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = {
+        let conn = Connection::open(bundle.join("trace.cxx.db")).unwrap();
+        conn.query_row("SELECT line_start FROM functions WHERE name='A'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let line = line.to_string();
+    let args = [
+        "--file",
+        "main.cpp",
+        "--line",
+        line.as_str(),
+        "--depth",
+        "1",
+        "--direction",
+        "down",
+    ];
+    let member = inspect_callgraph_json(&bundle.join("trace.cxx.db"), &args);
+    let bundled = inspect_callgraph_json(&bundle.join("trace.meta.db"), &args);
+    assert_eq!(callgraph_shape(&bundled), callgraph_shape(&member));
+    assert_eq!(callgraph_shape(&bundled).0, ["A", "B", "C"]);
+}
+
+#[test]
+fn bundle_callgraph_shares_projected_unresolved_leaves_across_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.cpp"),
+        "void (*unknown_ptr)();\n\
+         void (*g_cb)();\n\
+         void A() { g_cb(); }\n\
+         void B() { g_cb(); }\n\
+         void Install() {\n\
+             g_cb = [] { unknown_ptr(); };\n\
+         }\n\
+         void main_entry() { A(); B(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.ts"),
+        "export function main(): void {}\n",
+    )
+    .unwrap();
+    let bundle = dir.path().join("bundle");
+    let output = trace()
+        .arg("analyze")
+        .arg(dir.path())
+        .args(["--languages", "cxx,ecma", "--bundle"])
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = {
+        let conn = Connection::open(bundle.join("trace.cxx.db")).unwrap();
+        conn.query_row(
+            "SELECT line_start FROM functions WHERE name='main_entry'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let line = line.to_string();
+    let args = [
+        "--file",
+        "main.cpp",
+        "--line",
+        line.as_str(),
+        "--depth",
+        "2",
+        "--direction",
+        "down",
+    ];
+    let member = inspect_callgraph_json(&bundle.join("trace.cxx.db"), &args);
+    let bundled = inspect_callgraph_json(&bundle.join("trace.meta.db"), &args);
+    assert_eq!(callgraph_shape(&bundled), callgraph_shape(&member));
+    assert_eq!(
+        callgraph_shape(&bundled).0,
+        ["main_entry", "A", "B", "unknown_ptr"]
+    );
+}
+
+#[test]
+fn bundle_callgraph_labels_unresolved_leaves_with_member_language() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.cpp"),
+        "void (*unknown_ptr)();\nvoid start_native() { unknown_ptr(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.ts"),
+        "export function start_managed(): void {\n  let f: number = 1;\n  f();\n}\n",
+    )
+    .unwrap();
+    let bundle = dir.path().join("bundle");
+    let output = trace()
+        .arg("analyze")
+        .arg(dir.path())
+        .args(["--languages", "cxx,ecma", "--bundle"])
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let native_line = {
+        let conn = Connection::open(bundle.join("trace.cxx.db")).unwrap();
+        conn.query_row(
+            "SELECT line_start FROM functions WHERE name='start_native'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        .to_string()
+    };
+    let managed_line = {
+        let conn = Connection::open(bundle.join("trace.ecma.db")).unwrap();
+        conn.query_row(
+            "SELECT line_start + 1 FROM functions WHERE name='start_managed'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        .to_string()
+    };
+    let native = inspect_callgraph_json(
+        &bundle.join("trace.meta.db"),
+        &[
+            "--file",
+            "main.cpp",
+            "--line",
+            &native_line,
+            "--depth",
+            "1",
+            "--direction",
+            "down",
+        ],
+    );
+    let managed = inspect_callgraph_json(
+        &bundle.join("trace.meta.db"),
+        &[
+            "--file",
+            "main.ts",
+            "--line",
+            &managed_line,
+            "--depth",
+            "1",
+            "--direction",
+            "down",
+        ],
+    );
+    let detail = |graph: &serde_json::Value, label: &str| -> String {
+        graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| {
+                node["label"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{label} ("))
+            })
+            .unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(detail(&native, "unknown_ptr"), "cxx [unresolved]");
+    assert_eq!(detail(&managed, "f"), "ecma [unresolved]");
 }

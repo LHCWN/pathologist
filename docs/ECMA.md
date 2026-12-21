@@ -23,7 +23,7 @@ trace analyze ./project --languages cxx,ecma --bundle ./analysis
 - `--ecma-api-root DIR` adds an indexed source directory and a lookup root for bare imports. Repeat the flag for multiple roots. The project root is searched first, followed by explicit roots in argument order and known OpenHarmony API directories inside the project.
 - `--require-local-inputs` checks canonical ECMA sources and API roots against the target directory in both standalone and mixed runs. For a single source file, its parent directory sets the boundary.
 - `--solve-budget-pops` and `--solve-budget-secs` apply to each selected solver. A budget-limited result is partial. The CLI reports this and the database records it in `analysis_run.options_json` and `diagnostics`.
-- `--full-export` and `--debug-points-to` apply to the C/C++ database in a mixed run. The LSP server reads C/C++ snapshots. Basic inspect call queries accept both graph schemas. Use SQLite to traverse catalog bridges.
+- `--full-export` and `--debug-points-to` apply to the C/C++ database in a mixed run. The LSP server reads C/C++ snapshots. Pass the bundle catalog to `trace inspect callgraph` for a traversal across language graphs.
 
 List the graph with one row per call target and the original spelling of the call.
 
@@ -115,7 +115,7 @@ ECMA schema version 2 includes `files`, `modules`, `imports`, `exports`, `classe
 - `exports.symbol_key` identifies the resolved declaration. For a function overload path, it identifies the implementation when present. Export coordinates identify the declaration, alias or re-export in the exporting file.
 - `call_edges.resolution` distinguishes direct, indirect, ambiguous and external resolution.
 - A mixed bundle writes `trace.cxx.db`, `trace.ecma.db` and `trace.meta.db`. An ECMA-only bundle contains the ECMA database and the catalog. The catalog's `databases` table identifies members by relative path, schema version and logical database digest. `symbol_owners` covers ECMA exports, bridge endpoints and other functions marked exported.
-- Files are built in private temporary paths. When a bundle directory already contains a catalog, an update must keep the same language databases. Use a different directory to change the language selection. Bundle writers serialize publication, keep backups of the previous language databases, and publish the catalog last. If a replacement fails, the writer rolls back the language files it replaced. If rollback encounters another I/O error, the error gives the location of the retained backups. Readers should compare each opened database identity to the catalog and retry during publication. An interrupted process can require rerunning the export.
+- Files are built in private temporary paths. When a bundle directory already contains a catalog, an update must keep the same language databases. Use a different directory to change the language selection. Bundle writers serialize publication, keep backups of the previous language databases, and publish the catalog last. If a replacement fails, the writer rolls back the language files it replaced. If rollback encounters another I/O error, the error gives the location of the retained backups. Do not replace a bundle while a reader is inspecting it; readers compare each opened database identity to the catalog and fail on a mismatch. Rerun the query after publication finishes. An interrupted process can require rerunning the export.
 
 ## Link independent snapshots
 
@@ -146,6 +146,18 @@ Its C++ registrar binds that member of `demo` to `Echo`, which then calls
 
 ```sh
 cargo run -p trace-cli -- analyze tests/fixtures/ani_bridge --languages cxx,ecma --bundle target/ani-demo --link-ani
+cargo run -p trace-cli -- inspect target/ani-demo/trace.meta.db callgraph --file demo.ets --line 5
+```
+
+The graph follows `run → nativeEcho → Echo → adjust`. The `ani` edge shows
+the registration position. Inspect `native.cpp` at line 22 with
+`--direction up` to follow the same graph back to `run`. `callgraph` works
+with mixed source bundles and bundles produced by `trace merge`.
+Keep both member databases with the catalog.
+
+To query the same path in SQLite, open the catalog from its directory.
+
+```sh
 cd target/ani-demo
 sqlite3 trace.meta.db
 ```

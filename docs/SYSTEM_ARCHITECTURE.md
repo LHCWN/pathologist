@@ -148,9 +148,13 @@ value slices use the original analysis databases.
 
 Mixed publication stages copies of the member snapshots, checks their
 identities and bridge references, and publishes the catalog last under a
-writer lock. Bundle readers can compare member identities against the
-catalog and retry during publication. Use SQLite to traverse ANI/NAPI
-catalog edges. The C/C++ editor reader opens an individual native snapshot
+writer lock. Do not replace a bundle while a reader is inspecting it:
+`trace inspect callgraph` compares each member's identity and schema against
+the opened catalog and fails on a mismatch. Rerun the query after publication
+finishes. The command opens the member snapshots named by the catalog and
+traverses their local edges and ANI/NAPI links. The query scopes every
+function by its member database and reads ordinary neighbors on demand. The
+C/C++ editor reader opens an individual native snapshot
 or a native linked graph. [Native schema contract](SQLITE_SCHEMA.md#native-linker-inputs-and-output) · [Bundle publication](ECMA.md#sqlite-snapshots) · [LSP](LSP.md)
 
 ## Semantic IR boundary

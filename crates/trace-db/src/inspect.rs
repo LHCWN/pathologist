@@ -9,9 +9,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 pub use trace_analysis::LocKind;
 
+mod bundle;
 mod editor;
 mod sequence;
 mod slice;
+pub use bundle::*;
 pub use editor::*;
 pub use sequence::*;
 pub use slice::*;
@@ -365,99 +367,101 @@ pub fn find_functions_at(
     Ok(out)
 }
 
+const FUNCTION_LABEL_SQL: &str = "SELECT f.id, f.name, p.path, f.line_start, f.is_defined
+                                 FROM functions f JOIN files p ON p.id = f.file_id";
+
+fn read_function_label(row: &rusqlite::Row<'_>) -> rusqlite::Result<GraphNode> {
+    let id = row.get(0)?;
+    let label = row.get(1)?;
+    let path: String = row.get(2)?;
+    let line = row.get(3)?;
+    let defined: bool = row.get(4)?;
+    let file_name = basename(&path);
+    Ok(GraphNode {
+        id,
+        label,
+        // A synthesized external (never declared in the tree) exports
+        // line_start 0 and must not present an arbitrary call site as
+        // its own location.
+        detail: if !has_source_location(line) {
+            "[external]".to_string()
+        } else if defined {
+            format!("{file_name}:{line}")
+        } else {
+            format!("{file_name}:{line} [external]")
+        },
+        kind: None,
+        loc_kind: None,
+    })
+}
+
 pub fn load_function_labels(conn: &Connection) -> Result<FxHashMap<i64, GraphNode>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.name, p.path, f.line_start, f.is_defined \
-         FROM functions f JOIN files p ON p.id = f.file_id",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        let id: i64 = row.get(0)?;
-        let name: String = row.get(1)?;
-        let path: String = row.get(2)?;
-        let line: i64 = row.get(3)?;
-        let defined: i64 = row.get(4)?;
-        let file_name = basename(&path).to_string();
-        Ok((
-            id,
-            GraphNode {
-                id,
-                label: name,
-                // A synthesized external (never declared in the tree) exports
-                // line_start 0 and must not present an arbitrary call site as
-                // its own location.
-                detail: if !has_source_location(line) {
-                    "[external]".to_string()
-                } else if defined != 0 {
-                    format!("{file_name}:{line}")
-                } else {
-                    format!("{file_name}:{line} [external]")
-                },
-                kind: None,
-                loc_kind: None,
-            },
-        ))
-    })?;
+    let mut stmt = conn.prepare(FUNCTION_LABEL_SQL)?;
+    let rows = stmt.query_map([], read_function_label)?;
     let mut map = FxHashMap::default();
     for r in rows {
-        let (id, node) = r?;
-        map.insert(id, node);
+        let node = r?;
+        map.insert(node.id, node);
     }
     Ok(map)
 }
 
-type Adjacency = FxHashMap<i64, Vec<(i64, &'static str, EdgeSite)>>;
+type CallNeighbor = (i64, &'static str, EdgeSite);
+type Adjacency = FxHashMap<i64, Vec<CallNeighbor>>;
+
+fn call_neighbor_order(a: &CallNeighbor, b: &CallNeighbor) -> std::cmp::Ordering {
+    (a.0, a.1, &a.2.path, a.2.line, a.2.col).cmp(&(b.0, b.1, &b.2.path, b.2.line, b.2.col))
+}
+
+fn same_call_neighbor(a: &CallNeighbor, b: &CallNeighbor) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+}
 
 fn sort_call_adjacency(adj: &mut Adjacency) {
     for list in adj.values_mut() {
-        list.sort_by(|a, b| {
-            (a.0, a.1, &a.2.path, a.2.line, a.2.col).cmp(&(b.0, b.1, &b.2.path, b.2.line, b.2.col))
-        });
-        list.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+        list.sort_by(call_neighbor_order);
+        list.dedup_by(|a, b| same_call_neighbor(a, b));
     }
 }
 
-fn load_call_adjacency(conn: &Connection, dir: Direction) -> Result<Adjacency> {
-    let mut stmt = conn.prepare(
-        "SELECT ce.caller_fn_id, ce.callee_fn_id, ce.resolution, p.path, cs.line, cs.col \
+const CALL_ADJACENCY_SQL: &str =
+    "SELECT ce.caller_fn_id, ce.callee_fn_id, ce.resolution, p.path, cs.line, cs.col \
          FROM call_edges ce \
          LEFT JOIN call_sites cs ON cs.id = ce.call_site_id \
-         LEFT JOIN files p ON p.id = cs.file_id ORDER BY ce.id",
-    )?;
+         LEFT JOIN files p ON p.id = cs.file_id";
+
+fn read_call_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, &'static str, EdgeSite)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        leak_resolution(row.get_ref(2)?.as_str()?),
+        read_edge_site(row)?,
+    ))
+}
+
+fn read_edge_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeSite> {
+    // Synthetic edges may have no source site.
+    Ok(match (row.get(3)?, row.get(4)?, row.get(5)?) {
+        (Some(path), Some(line), Some(col)) => EdgeSite { path, line, col },
+        _ => EdgeSite::default(),
+    })
+}
+
+fn load_call_adjacency(conn: &Connection, dir: Direction) -> Result<Adjacency> {
+    let mut stmt = conn.prepare(&format!("{CALL_ADJACENCY_SQL} ORDER BY ce.id"))?;
     let mut adj: Adjacency = FxHashMap::default();
-    let rows = stmt.query_map([], |row| {
-        // Synthetic edges (IPC bridges) have no call site; render them with a
-        // placeholder location rather than mis-attributing a real call site.
-        let path: Option<String> = row.get(3)?;
-        let line: Option<i64> = row.get(4)?;
-        let col: Option<i64> = row.get(5)?;
-        let site = match (&path, line, col) {
-            (Some(p), Some(l), Some(c)) => EdgeSite {
-                path: p.clone(),
-                line: l,
-                col: c,
-            },
-            _ => EdgeSite::default(),
-        };
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            site,
-        ))
-    })?;
+    let rows = stmt.query_map([], read_call_edge)?;
     for r in rows {
         let (caller, callee, resolution, site) = r?;
         match dir {
-            Direction::Down => {
-                adj.entry(caller)
-                    .or_default()
-                    .push((callee, leak_resolution(&resolution), site))
-            }
-            Direction::Up => {
-                adj.entry(callee)
-                    .or_default()
-                    .push((caller, leak_resolution(&resolution), site))
-            }
+            Direction::Down => adj
+                .entry(caller)
+                .or_default()
+                .push((callee, resolution, site)),
+            Direction::Up => adj
+                .entry(callee)
+                .or_default()
+                .push((caller, resolution, site)),
         }
     }
     Ok(adj)
@@ -853,35 +857,8 @@ pub fn call_graph(
     let mut adj = load_call_adjacency(conn, dir)?;
     let projected = crate::projection::public_projection_active(conn)?;
     if dir == Direction::Down {
-        // Stored callers preserve invocation reachability before lexical
-        // ownership was lifted. Legacy and raw graphs read their own sites.
-        let sql = if projected {
-            "SELECT cs.call_site_id,cs.caller_fn_id,cs.callee_text,p.path,cs.line,cs.col
-             FROM lambda_unresolved_calls cs JOIN files p ON p.id=cs.file_id
-             ORDER BY cs.call_site_id,cs.caller_fn_id"
-        } else {
-            "SELECT cs.id,cs.caller_fn_id,cs.callee_text,p.path,cs.line,cs.col
-             FROM call_sites cs JOIN files p ON p.id=cs.file_id
-             WHERE cs.is_direct=0
-               AND cs.id NOT IN (SELECT call_site_id FROM call_edges WHERE call_site_id IS NOT NULL)
-             ORDER BY cs.id"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                EdgeSite {
-                    path: row.get(3)?,
-                    line: row.get(4)?,
-                    col: row.get(5)?,
-                },
-            ))
-        })?;
         let mut seen = FxHashSet::default();
-        for row in rows {
-            let (site_id, caller, name, site) = row?;
+        visit_unresolved_calls(conn, projected, |site_id, caller, name, site| {
             insert_unresolved(
                 &mut labels,
                 &mut adj,
@@ -891,61 +868,92 @@ pub fn call_graph(
                 name,
                 site,
             );
-        }
+        })?;
     }
     // Different entering edges can project to the same visible edge.
     if projected {
         sort_call_adjacency(&mut adj);
     }
 
+    walk_call_graph(root_fn_id, max_depth, |id| {
+        let node = labels
+            .remove(&id)
+            .ok_or_else(|| anyhow::anyhow!("missing function {id} in call graph"))?;
+        Ok((node, adj.remove(&id).unwrap_or_default()))
+    })
+}
+
+fn visit_unresolved_calls(
+    conn: &Connection,
+    projected: bool,
+    mut visit: impl FnMut(i64, i64, String, EdgeSite),
+) -> Result<()> {
+    // Stored callers preserve invocation reachability before lexical
+    // ownership was lifted. Legacy and raw graphs read their own sites.
+    let sql = if projected {
+        "SELECT cs.call_site_id,cs.caller_fn_id,cs.callee_text,p.path,cs.line,cs.col
+         FROM lambda_unresolved_calls cs JOIN files p ON p.id=cs.file_id
+         ORDER BY cs.call_site_id,cs.caller_fn_id"
+    } else {
+        "SELECT cs.id,cs.caller_fn_id,cs.callee_text,p.path,cs.line,cs.col
+         FROM call_sites cs JOIN files p ON p.id=cs.file_id
+         WHERE cs.is_direct=0
+           AND cs.id NOT IN (SELECT call_site_id FROM call_edges WHERE call_site_id IS NOT NULL)
+         ORDER BY cs.id"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            EdgeSite {
+                path: row.get(3)?,
+                line: row.get(4)?,
+                col: row.get(5)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (site_id, caller, name, site) = row?;
+        visit(site_id, caller, name, site);
+    }
+    Ok(())
+}
+
+fn walk_call_graph(
+    root_fn_id: i64,
+    max_depth: u32,
+    mut read: impl FnMut(i64) -> Result<(GraphNode, Vec<CallNeighbor>)>,
+) -> Result<QueryGraph> {
     let mut graph = QueryGraph::default();
     let mut visited: FxHashSet<i64> = FxHashSet::default();
-    struct Entry {
-        id: i64,
-        depth: u32,
-    }
-    let mut queue = std::collections::VecDeque::new();
-    queue.push_back(Entry {
-        id: root_fn_id,
-        depth: 0,
-    });
+    let mut queue = std::collections::VecDeque::from([(root_fn_id, 0)]);
     visited.insert(root_fn_id);
 
-    while let Some(Entry { id, depth }) = queue.pop_front() {
-        graph.nodes.insert(id, labels[&id].clone());
+    while let Some((id, depth)) = queue.pop_front() {
+        let (node, neighbors) = read(id)?;
+        graph.nodes.insert(id, node);
         graph.order.push((id, depth));
         if depth == max_depth {
-            // Truncated only if an actually-unvisited neighbor was cut off;
-            // neighbors already reached earlier in the BFS don't count.
-            if let Some(neighbors) = adj.get(&id) {
-                if neighbors.iter().any(|(to, _, _)| !visited.contains(to)) {
-                    graph.truncated = true;
-                }
-            }
+            // Neighbors already reached within the depth limit do not count.
+            graph.truncated |= neighbors.iter().any(|(to, _, _)| !visited.contains(to));
             continue;
         }
-        if let Some(neighbors) = adj.get(&id) {
-            for (to, label, site) in neighbors {
-                graph.edges.push(GraphEdge {
-                    from: id,
-                    to: *to,
-                    label: (*label).to_string(),
-                    site: site.clone(),
-                });
-                if visited.insert(*to) {
-                    queue.push_back(Entry {
-                        id: *to,
-                        depth: depth + 1,
-                    });
-                }
+        for (to, label, site) in neighbors {
+            graph.edges.push(GraphEdge {
+                from: id,
+                to,
+                label: label.to_owned(),
+                site,
+            });
+            if visited.insert(to) {
+                queue.push_back((to, depth + 1));
             }
         }
     }
-    // Collapse exact duplicates (same pair, same annotation, same exact
-    // source site). The site is compared on the full path/line/col — not the
-    // `basename:line` display form — or two calls on one line (different
-    // columns) or same-basename files in different directories would collapse
-    // into a single distinct edge.
+    // Compare exact sites, including their full path and column. Distinct
+    // calls can share the same display location.
     graph.edges.dedup_by(|a, b| {
         a.from == b.from && a.to == b.to && a.label == b.label && a.site == b.site
     });

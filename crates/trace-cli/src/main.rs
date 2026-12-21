@@ -244,6 +244,7 @@ enum InspectCommands {
     },
     /// Call graph around the function containing FILE:LINE.
     ///
+    /// A bundle catalog follows ANI and NAPI edges between its member databases.
     /// `--direction down` follows callees, `up` follows callers.
     Callgraph {
         /// Inspect the complete graph, including synthetic lambda functions.
@@ -1188,22 +1189,26 @@ fn run_analyze(
     Ok(())
 }
 
+fn warn_partial_solve(info: trace_db::SolverInfo, input: &str) {
+    if info.partial {
+        let budget = match (info.budget_pops, info.budget_secs) {
+            (Some(p), Some(s)) => format!("{p} pops / {s}s"),
+            (Some(p), None) => format!("{p} pops"),
+            (None, Some(s)) => format!("unlimited pops / {s}s"),
+            (None, None) => "unlimited".to_owned(),
+        };
+        eprintln!(
+            "warning: {input} holds a partial solve ({} pops under {}, converged=false); \
+             treat queries as answering a truncated fixpoint",
+            info.pops, budget
+        );
+    }
+}
+
 fn run_inspect(db: PathBuf, command: InspectCommands) -> Result<()> {
     let conn = open_db(&db)?;
     if let Ok(info) = trace_db::solver_outcome(&conn) {
-        if info.partial {
-            let budget = match (info.budget_pops, info.budget_secs) {
-                (Some(p), Some(s)) => format!("{p} pops / {s}s"),
-                (Some(p), None) => format!("{p} pops"),
-                (None, Some(s)) => format!("unlimited pops / {s}s"),
-                (None, None) => "unlimited".to_owned(),
-            };
-            eprintln!(
-                "warning: this database holds a partial solve ({} pops under {}, converged=false); \
-                 treat queries as answering a truncated fixpoint",
-                info.pops, budget
-            );
-        }
+        warn_partial_solve(info, "this database");
     }
     match command {
         InspectCommands::Diagnostics {
@@ -1295,15 +1300,25 @@ fn run_inspect(db: PathBuf, command: InspectCommands) -> Result<()> {
             format,
             callgraph_filter,
         } => {
-            if show_lambdas {
-                trace_db::use_raw_relations(&conn)?;
-            }
             let dir = trace_db::Direction::parse(&direction)?;
             if depth == 0 {
                 anyhow::bail!("depth must be >= 1");
             }
-            let start = trace_db::require_function_at(&conn, &file, line)?;
-            let mut graph = trace_db::call_graph(&conn, start.id, dir, depth)?;
+            let (start, mut graph) = if let Some(bundle) =
+                trace_db::bundle_call_graph(&conn, &db, &file, line, dir, depth, show_lambdas)?
+            {
+                for (language, outcome) in bundle.partial_members {
+                    warn_partial_solve(outcome, &format!("bundle member {language}"));
+                }
+                (bundle.start, bundle.graph)
+            } else {
+                if show_lambdas {
+                    trace_db::use_raw_relations(&conn)?;
+                }
+                let start = trace_db::require_function_at(&conn, &file, line)?;
+                let graph = trace_db::call_graph(&conn, start.id, dir, depth)?;
+                (start, graph)
+            };
             if let Some(p) = callgraph_filter {
                 let filter = trace_db::CallGraphFilter::from_file(&p)?;
                 trace_db::filter_query_graph(&mut graph, &filter);

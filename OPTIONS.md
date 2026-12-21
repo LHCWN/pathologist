@@ -351,8 +351,8 @@ Matching, body/override precedence and disabling rules are specified in
 ## `trace inspect`
 
 Query an existing language database. `calls` reads C/C++ and ECMA graphs.
-Use the [catalog SQL examples](docs/ECMA.md#ani-linking-demo) to follow mixed
-language bridges. Source-level dataflow and sequencing require their native
+Use `callgraph` with `trace.meta.db` to follow mixed language bridges.
+Source-level dataflow and sequencing require their native
 analysis capabilities. [SQLite inspection requirements](docs/SQLITE_SCHEMA.md#cli-inspection)
 
 ### `trace inspect calls`
@@ -401,6 +401,16 @@ trace inspect /tmp/hdf.db calls --callgraph-filter mem.json
 ### `trace inspect callgraph`
 
 Print the transitive callees or callers of the function containing a line.
+
+Pass `trace.meta.db` to follow ANI and NAPI bridges in either direction. Keep
+the member snapshots beside the catalog. The reader verifies both member
+identities and locates the start function by file and line. Do not replace
+the bundle while the query runs; a member changed during inspection fails the
+identity check, and you can rerun the command after publication finishes.
+Use a longer `--file` substring when both languages match. Cross-language
+edges carry an `ani` or `napi` label and the registration location. In JSON
+output, node IDs are scoped to the query and node details identify the
+language. [Mixed call graph example](docs/ECMA.md#ani-linking-demo)
 
 ```text
 trace inspect <DB> callgraph --file SUBSTR --line N [--depth N] [--direction down|up]
