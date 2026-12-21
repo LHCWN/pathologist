@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pair two merger binaries on fixed inputs and compare all logical output rows.
+"""Pair two native merge commands on fixed inputs and compare all logical output rows.
 
-Build both release binaries first, with separate Cargo target directories.
+Build both trace CLI releases with the same edge identity format first.
 Timed processes run serially, alternating order after one warm-up each.
 Elapsed time uses a monotonic clock; GNU time
 supplies CPU and peak RSS. Retain commands, hashes, logs and output databases
@@ -54,7 +54,7 @@ def main():
     if any(output in inputs for output in outputs.values()):
         parser.error("benchmark outputs must not overwrite input databases")
     setup = {
-        "binaries": {label: {"path": str(path), "sha256": sha256(path)}
+        "binaries": {label: {"path": str(path), "sha256": sha256(path), "args": ["merge"]}
                      for label, path in binaries.items()},
         "inputs": [{"path": str(path), "sha256": sha256(path)} for path in inputs],
         "repeats": args.repeats,
@@ -65,7 +65,7 @@ def main():
 
     def measure(label, repeat):
         stem = outdir / f"{label}-{repeat}"
-        command = [str(binaries[label]), *map(str, inputs), "-o", str(outputs[label])]
+        command = [str(binaries[label]), "merge", *map(str, inputs), "-o", str(outputs[label])]
         with stem.with_suffix(".log").open("w") as log:
             start = time.perf_counter()
             subprocess.run([timer, "-f", "%U %S %M", "-o",
@@ -102,7 +102,7 @@ def main():
     if not comparison["equal"]:
         different = [name for name, result in comparison["relations"].items()
                      if not result["equal"]]
-        raise RuntimeError(f"merged output differs: {different}")
+        raise RuntimeError(f"linked output differs: {different}")
     print(f"All {len(comparison['relations'])} logical output projections match.")
 
 

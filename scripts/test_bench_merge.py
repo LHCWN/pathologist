@@ -1,4 +1,4 @@
-"""GNU time capability checks run before any merger or input is opened."""
+"""GNU time capability checks run before any linker or input is opened."""
 import contextlib
 import io
 import subprocess

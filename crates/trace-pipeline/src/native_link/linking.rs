@@ -26,10 +26,7 @@ pub(super) fn scope_origins(facts: &mut LinkingFacts, input: Identity) {
             origin.clone_from(scoped);
             return;
         }
-        let identity = Identity::hash(
-            "trace-merge-linking-origin-v1",
-            &[input.bytes(), origin.as_bytes()],
-        );
+        let identity = Identity::hash(Domain::LinkingOrigin, &[input.bytes(), origin.as_bytes()]);
         let mut scoped = String::from("analysis:");
         for byte in identity.bytes() {
             write!(&mut scoped, "{byte:02x}").unwrap();

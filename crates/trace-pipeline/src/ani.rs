@@ -1,43 +1,20 @@
 //! Match explicit ANI bindings against indexed ArkTS declarations.
 
 use crate::bridge_source::{
-    callee_name, children, cxx_key, declarator_name, descendants, file_ids, literal,
-    resolve_implementation, stable_local, text, SourceViews,
+    callee_name, children, declarator_name, descendants, file_ids, is_std_array, literal,
+    resolve_implementation, resolve_implementation_in_scope, shared_library_owners, stable_local,
+    text, SourceViews,
 };
+use crate::bridges::{AniBinding, AniDeclaration, AniRegistrations, RegistrationFact};
 use std::collections::{BTreeMap, BTreeSet};
-use trace_ecma::{EcmaFacts, EcmaFunctionInfo, EcmaFunctionKind};
+use trace_ecma::{EcmaFacts, EcmaFunctionKind};
 use trace_ir::{CallSite, FileId, FnId, Language, Program, Span, TypeDesc, TypeId};
 use tree_sitter::Node;
 
-/// A synthetic edge from an ArkTS declaration to a C++ definition. The
-/// registration position refers to the C++ source table entry.
-#[derive(Debug)]
-pub struct AniBridge {
-    pub arkts: FnId,
-    pub cxx: FnId,
-    pub arkts_key: String,
-    pub cxx_key: String,
-    pub registration: Span,
-    pub owner: String,
-    pub signature: Option<String>,
-}
-
-#[derive(Debug, Default)]
-pub struct AniLinks {
-    pub bridges: Vec<AniBridge>,
-    pub diagnostics: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BindingKind {
-    Namespace,
-    Static,
-    Instance,
-}
-
-impl BindingKind {
+impl AniBinding {
     fn from_binder(name: &str) -> Option<Self> {
         match name {
+            "Module_BindNativeFunctions" => Some(Self::Module),
             "Namespace_BindNativeFunctions" => Some(Self::Namespace),
             "Class_BindStaticNativeMethods" => Some(Self::Static),
             "Class_BindNativeMethods" => Some(Self::Instance),
@@ -47,74 +24,119 @@ impl BindingKind {
 
     fn lookup(self) -> &'static str {
         match self {
+            Self::Module => "FindModule",
             Self::Namespace => "FindNamespace",
             Self::Static | Self::Instance => "FindClass",
         }
     }
-
-    fn accepts(self, function: &EcmaFunctionInfo, program: &Program) -> bool {
-        match self {
-            Self::Namespace => function.kind == EcmaFunctionKind::Function,
-            Self::Static => {
-                function.kind == EcmaFunctionKind::Method
-                    && program.symbols.function(function.fn_id).is_static_member
-            }
-            Self::Instance => {
-                function.kind == EcmaFunctionKind::Method
-                    && !program.symbols.function(function.fn_id).is_static_member
-            }
-        }
-    }
 }
 
-/// Link supported registrations after both frontends have resolved their own
-/// symbols. Language-local IDs are carried beside keys for snapshot joins.
-pub(crate) fn link_ani(
-    cxx: &Program,
-    arkts: &Program,
-    facts: &EcmaFacts,
-    views: &SourceViews,
-) -> AniLinks {
-    let mut declarations: BTreeMap<&str, Vec<&EcmaFunctionInfo>> = BTreeMap::new();
-    for function in facts.functions.values().filter(|f| f.is_native) {
-        if facts
-            .module(function.module)
-            .is_some_and(|module| module.language == Language::ArkTs)
-        {
-            declarations
-                .entry(&function.name)
-                .or_default()
-                .push(function);
-        }
-    }
-    let mut links = AniLinks::default();
-    if declarations.is_empty() {
-        return links;
-    }
+pub(crate) fn declarations(arkts: &Program, facts: &EcmaFacts) -> Vec<AniDeclaration> {
+    let mut declarations: Vec<_> = facts
+        .functions
+        .values()
+        .filter_map(|function| {
+            let module = facts.module(function.module)?;
+            if !function.is_native || module.language != Language::ArkTs {
+                return None;
+            }
+            let symbol = arkts.symbols.function(function.fn_id);
+            if symbol.is_defined {
+                return None;
+            }
+            let scope = function
+                .qualified_name
+                .rsplit_once('.')
+                .map(|(scope, _)| scope);
+            let kinds = match function.kind {
+                EcmaFunctionKind::Method if symbol.is_static_member => vec![AniBinding::Static],
+                EcmaFunctionKind::Method => vec![AniBinding::Instance],
+                EcmaFunctionKind::Function if scope.is_none() => {
+                    vec![AniBinding::Module, AniBinding::Namespace]
+                }
+                EcmaFunctionKind::Function => vec![AniBinding::Namespace],
+                _ => return None,
+            };
+            let key = module.arkts_module_path();
+            let stem = key.rsplit('/').next().unwrap_or(key);
+            let path = key.replace('/', ".");
+            let mut owners = match (&module.package, scope) {
+                (Some(package), Some(scope)) => vec![
+                    format!("{package}.{scope}"),
+                    format!("{package}.{stem}.{scope}"),
+                    format!("{package}.{path}.{scope}"),
+                ],
+                (Some(package), None) => {
+                    vec![format!("{package}.{stem}"), format!("{package}.{path}")]
+                }
+                (None, Some(scope)) => {
+                    vec![
+                        scope.to_owned(),
+                        format!("{stem}.{scope}"),
+                        format!("{path}.{scope}"),
+                    ]
+                }
+                (None, None) => vec![stem.to_owned(), path],
+            };
+            owners.sort();
+            owners.dedup();
+            Some(AniDeclaration {
+                function: function.fn_id,
+                symbol_key: function.symbol_key.clone(),
+                member: function.name.clone(),
+                owners,
+                kinds,
+            })
+        })
+        .collect();
+    declarations.sort_by_key(|declaration| declaration.function);
+    declarations
+}
 
+/// Extract configured native registrations while source and native scope are available.
+pub(crate) fn extract(cxx: &Program, views: &SourceViews) -> AniRegistrations {
+    let mut registrations = AniRegistrations::default();
     let mut binders: BTreeMap<(FileId, u32, u32), Vec<&CallSite>> = BTreeMap::new();
-    let mut lookups = BTreeMap::<_, Vec<_>>::new();
+    let mut lookup_positions = BTreeMap::<_, Vec<_>>::new();
     for site in &cxx.symbols.call_sites {
         if site.unevaluated {
             continue;
         }
         let span = site.expansion_span.unwrap_or(site.span);
         let name = callee_name(site);
-        if BindingKind::from_binder(name).is_some() {
+        if AniBinding::from_binder(name).is_some() {
             binders
                 .entry((span.file, span.line, span.col))
                 .or_default()
                 .push(site);
-        } else if matches!(name, "FindNamespace" | "FindClass") {
-            lookups
-                .entry((site.caller, span.file, span.line, span.col, name))
-                .or_default()
-                .push(site);
+        } else if matches!(name, "FindModule" | "FindNamespace" | "FindClass") {
+            lookup_positions.entry((span, name)).or_default().push(site);
         }
     }
+    // A GN source set can have a second copy of the same binder in the
+    // shared library that owns it. Keep the call in the actual link image.
+    let owners = shared_library_owners(cxx);
+    let target = |site: &CallSite| cxx.symbols.function(site.caller).target;
+    for sites in binders
+        .values_mut()
+        .filter(|sites| !owners.is_empty() && sites.len() > 1)
+    {
+        let copies: BTreeSet<_> = sites
+            .iter()
+            .map(|site| (site.tu, target(site), callee_name(site)))
+            .collect();
+        sites.retain(|site| {
+            target(site)
+                .and_then(|id| owners.get(&id))
+                .is_none_or(|&owner| !copies.contains(&(site.tu, Some(owner), callee_name(site))))
+        });
+    }
+    registrations.binders = Some(binders.values().map(Vec::len).sum());
+    registrations.tables = Some(0);
+    if binders.is_empty() {
+        return registrations;
+    }
     let root = trace_ir::canonicalize(&cxx.root);
-    let mut candidates: BTreeMap<FnId, Vec<AniBridge>> = BTreeMap::new();
-    let mut unresolved = BTreeSet::new();
     let file_ids = file_ids(cxx);
     let units: BTreeSet<_> = binders
         .values()
@@ -124,17 +146,46 @@ pub(crate) fn link_ani(
                 .unwrap_or(site.expansion_span.unwrap_or(site.span).file)
         })
         .collect();
+    // A caller outside the owning TU can invalidate an otherwise local proof.
+    let helpers: BTreeSet<_> = binders.values().flatten().map(|site| site.caller).collect();
+    let names: BTreeSet<_> = helpers
+        .iter()
+        .map(|&id| cxx.symbols.function(id).name.rsplit("::").next().unwrap())
+        .collect();
+    let mut incoming = Incoming::new();
+    let mut registrar_calls = RegistrarCalls::new();
+    for site in &cxx.symbols.call_sites {
+        if site.unevaluated {
+            continue;
+        }
+        if helpers.contains(&site.caller) {
+            registrar_calls
+                .entry((site.caller, site.expansion_span.unwrap_or(site.span)))
+                .or_default()
+                .push(site);
+        }
+        if !site.is_direct || !names.contains(callee_name(site)) {
+            continue;
+        }
+        let targets = cxx.symbols.callees_of_with_types(site, Some(&cxx.types));
+        for &target in targets.iter().filter(|id| helpers.contains(id)) {
+            incoming
+                .entry(target)
+                .or_default()
+                .push((site, targets.len() == 1));
+        }
+    }
     for unit in units {
         let unit_path = &cxx.symbols.files[unit.0 as usize].path;
         let Some(configured) = views.unique_source(unit_path) else {
-            links.diagnostics.push(format!(
+            registrations.diagnostics.push(format!(
                 "no unique configured ANI registration source for {}",
                 unit_path.display()
             ));
             continue;
         };
         let Ok(parsed) = configured.parse() else {
-            links.diagnostics.push(format!(
+            registrations.diagnostics.push(format!(
                 "could not parse ANI registration source for {}",
                 unit_path.display()
             ));
@@ -143,17 +194,68 @@ pub(crate) fn link_ani(
         let source = parsed.source.as_ref();
         let position = |node: Node<'_>| configured.position(&file_ids, node);
         let constants = owner_constants(parsed.tree.root_node(), source, position);
-        for function in
-            descendants(parsed.tree.root_node()).filter(|node| node.kind() == "function_definition")
-        {
-            let Some(body) = function.child_by_field_name("body") else {
-                continue;
-            };
+        let bodies: Vec<_> = descendants(parsed.tree.root_node())
+            .filter(|node| node.kind() == "function_definition")
+            .filter_map(|node| node.child_by_field_name("body"))
+            .collect();
+        let mut arguments = BTreeMap::new();
+        let mut returns = BTreeMap::new();
+        for &body in &bodies {
+            for call in descendants(body).filter(|n| n.kind() == "call_expression") {
+                let Some(name) = call.child_by_field_name("function") else {
+                    continue;
+                };
+                let leaf = name.child_by_field_name("field").unwrap_or(name);
+                if text(leaf, source)
+                    .rsplit("::")
+                    .next()
+                    .is_some_and(|name| names.contains(name.trim()))
+                {
+                    if let Some(span) = position(call) {
+                        arguments
+                            .entry(span)
+                            .or_insert_with(Vec::new)
+                            .push((body, call));
+                    }
+                }
+                // A returned handle needs an indexed lookup and a single,
+                // unchanged return in the helper that owns the lookup.
+                if let Some(find) = Call::parse(call, source).filter(|find| {
+                    matches!(find.name, "FindClass" | "FindNamespace" | "FindModule")
+                }) {
+                    let Some(sites) = lookup_sites(&find, position, &lookup_positions) else {
+                        continue;
+                    };
+                    if let Some(origin) = returned_origin(body, &find, source) {
+                        for indexed in sites.iter().filter(|site| {
+                            cxx.symbols
+                                .call_translation_units(site)
+                                .any(|tu| tu == unit)
+                        }) {
+                            returns
+                                .entry(indexed.caller)
+                                .or_insert_with(Vec::new)
+                                .push(origin);
+                        }
+                    }
+                }
+            }
+        }
+        let evidence = Owners {
+            cxx,
+            source,
+            unit,
+            arguments,
+            returns,
+            incoming: &incoming,
+            registrar_calls: &registrar_calls,
+        };
+        for body in bodies {
             let calls: Vec<_> = descendants(body)
                 .filter_map(|node| Call::parse(node, source))
                 .collect();
             for call in &calls {
-                let Some(kind) = BindingKind::from_binder(call.name) else {
+                let Some(kind) = AniBinding::from_binder(call.name) else {
                     continue;
                 };
                 let Some((location, sites)) =
@@ -171,165 +273,147 @@ pub(crate) fn link_ani(
                 if site.tu.unwrap_or(file) != unit || callee_name(site) != call.name {
                     continue;
                 }
+                let owner = |handle: &str| {
+                    let mut finds = calls.iter().filter(|find| {
+                        find.matches_owner(kind, call.receiver, handle, call.node, source)
+                    });
+                    if let Some(find) = finds.next() {
+                        if finds.next().is_some() {
+                            return None;
+                        }
+                        let indexed = lookup_site(find, position, &lookup_positions, site.caller)?;
+                        if site.receiver.is_some() && indexed.receiver != site.receiver {
+                            return None;
+                        }
+                        let name = lookup_name(cxx, indexed, find, source, &constants, body)?;
+                        return Some((Some(find.node), name));
+                    }
+                    if let Some(init) = initializer(body, handle, call.node, source) {
+                        let value = init.child_by_field_name("value")?;
+                        return Some((
+                            Some(init),
+                            evidence.returned(site, call, kind, value, position(value)?)?,
+                        ));
+                    }
+                    let name =
+                        evidence.forwarded(site, call, kind, handle, |find, caller, outer| {
+                            let indexed = lookup_site(find, position, &lookup_positions, caller)?;
+                            lookup_name(cxx, indexed, find, source, &constants, outer)
+                        })?;
+                    Some((None, name))
+                };
                 let Some(registration) = registration(
                     body,
                     call,
-                    kind,
-                    &calls,
                     source,
+                    |name| {
+                        cxx.symbols
+                            .function(site.caller)
+                            .params
+                            .iter()
+                            .any(|&p| cxx.symbols.variable(p).name == name)
+                    },
+                    owner,
+                    |data, init| {
+                        let Some(declaration) = init
+                            .child_by_field_name("declarator")
+                            .and_then(declarator_name)
+                            .and_then(position)
+                        else {
+                            return false;
+                        };
+                        [data.node, data.field]
+                            .into_iter()
+                            .filter_map(position)
+                            .any(|span| {
+                                let Some(sites) = registrar_calls.get(&(site.caller, span)) else {
+                                    return false;
+                                };
+                                let mut calls =
+                                    sites.iter().filter(|edge| callee_name(edge) == data.name);
+                                let Some(edge) = calls.next() else {
+                                    return false;
+                                };
+                                calls.next().is_none()
+                                    && edge.receiver.is_some_and(|var| {
+                                        let var = cxx.symbols.variable(var);
+                                        var.fn_id.is_none()
+                                            && var.span.file == declaration.file
+                                            && var.span.line == declaration.line
+                                    })
+                            })
+                    },
                     |node, index, table| {
                         position(node).is_some_and(|span| {
-                            table_argument_is_copy(cxx, site.caller, unit, span, index, table)
+                            table_argument_is_copy(
+                                cxx,
+                                &registrar_calls,
+                                site.caller,
+                                unit,
+                                span,
+                                index,
+                                table,
+                            )
                         })
                     },
-                    |lookup| {
-                        let sites = [lookup.node, lookup.field].into_iter().find_map(|node| {
-                            let at = position(node)?;
-                            lookups.get(&(site.caller, at.file, at.line, at.col, lookup.name))
-                        })?;
-                        let [lookup_site] = sites.as_slice() else {
-                            return None;
-                        };
-                        if site.receiver.is_some() && lookup_site.receiver != site.receiver {
-                            return None;
-                        }
-                        let argument = *lookup.args.first()?;
-                        Some(literal(argument, source).or_else(|| {
-                            let argument = text(argument, source);
-                            let mut vars = lookup_site.var_args.iter().filter_map(|&(_, var)| {
-                                let var = cxx.symbols.variable(var);
-                                (var.name == argument && var.span.file == file).then_some(var)
-                            });
-                            let var = vars.next()?;
-                            if vars.next().is_some() {
-                                return None;
-                            }
-                            constants
-                                .get(&(var.span.file, var.span.line, var.name.as_str()))
-                                .copied()
-                        }))
-                    },
                 ) else {
+                    registrations.diagnostics.push(format!(
+                        "unsupported ANI registration at {}:{}:{} ({})",
+                        cxx.symbols.files[file.0 as usize].path.display(),
+                        location.line,
+                        location.col,
+                        call.name
+                    ));
                     continue;
                 };
                 let caller = cxx.symbols.function(site.caller);
+                *registrations.tables.get_or_insert(0) += 1;
                 for entry in registration.entries {
-                    let Some(named) = declarations.get(entry.name) else {
-                        continue;
-                    };
-                    let found: Vec<_> = named
-                        .iter()
-                        .copied()
-                        .filter(|function| {
-                            kind.accepts(function, arkts)
-                                && owner_matches(function, facts, registration.owner)
-                                && !arkts.symbols.function(function.fn_id).is_defined
-                        })
-                        .collect();
-                    if found.len() != 1 {
-                        if found.len() > 1 {
-                            links.diagnostics.push(format!(
-                                "ambiguous ArkTS native declaration {}.{}",
-                                registration.owner, entry.name
-                            ));
-                        }
-                        continue;
-                    }
                     let name = entry.implementation.as_str();
-                    let Some(span) = position(entry.node).filter(|span| span.file == file) else {
-                        unresolved.insert(found[0].fn_id);
-                        continue;
-                    };
-                    let shadowed = !name.contains("::")
+                    let span = position(entry.node).filter(|span| span.file == file);
+                    let shadowed = registration.file_scope.is_none()
+                        && !name.contains("::")
                         && (caller
                             .params
                             .iter()
                             .any(|&param| cxx.symbols.variable(param).name == name)
                             || local_in_scope(body, entry.node, name, source));
-                    if shadowed {
-                        unresolved.insert(found[0].fn_id);
-                        links.diagnostics.push(format!(
-                            "ANI implementation {name} is a local binding for {}.{}",
-                            registration.owner, entry.name
-                        ));
-                        continue;
-                    }
-                    let (name, implementation) = resolve_implementation(cxx, caller, unit, name);
-                    let Some(implementation) = implementation else {
-                        unresolved.insert(found[0].fn_id);
-                        links.diagnostics.push(format!(
-                            "ANI implementation {name} has no unique C++ definition for {}.{}",
-                            registration.owner, entry.name
-                        ));
-                        continue;
+                    let implementation = if span.is_none() {
+                        Err("ANI table entry has no unique registration position".to_owned())
+                    } else if shadowed {
+                        Err(format!("ANI implementation {name} is a local binding"))
+                    } else {
+                        let (name, implementation) = match &registration.file_scope {
+                            Some(scope) => resolve_implementation_in_scope(
+                                cxx,
+                                caller.target,
+                                unit,
+                                (!scope.is_empty()).then_some(scope.as_str()),
+                                name,
+                            ),
+                            None => resolve_implementation(cxx, caller, unit, name),
+                        };
+                        implementation
+                            .map(|id| (id, trace_db::native_bridge_key(cxx, &root, id)))
+                            .ok_or_else(|| {
+                                format!("ANI implementation {name} has no unique C++ definition")
+                            })
                     };
-                    let declaration = found[0];
-                    candidates
-                        .entry(declaration.fn_id)
-                        .or_default()
-                        .push(AniBridge {
-                            arkts: declaration.fn_id,
-                            cxx: implementation,
-                            arkts_key: declaration.symbol_key.clone(),
-                            cxx_key: cxx_key(cxx, &root, implementation),
-                            registration: span,
-                            owner: registration.owner.to_owned(),
-                            signature: entry.signature.map(str::to_owned),
-                        });
+                    registrations.entries.push(RegistrationFact {
+                        binding: kind,
+                        owner: registration.owner.to_owned(),
+                        member: entry.name.to_owned(),
+                        signature: entry.signature,
+                        site: span.unwrap_or(location),
+                        implementation,
+                    });
                 }
             }
         }
     }
-
-    for (declaration, entries) in candidates {
-        if unresolved.contains(&declaration) {
-            continue;
-        }
-        if entries.iter().any(|edge| edge.cxx != entries[0].cxx) {
-            links.diagnostics.push(format!(
-                "conflicting ANI registrations for {}",
-                entries[0].arkts_key
-            ));
-        } else {
-            let mut seen = BTreeSet::new();
-            links.bridges.extend(entries.into_iter().filter(|edge| {
-                seen.insert((
-                    edge.registration.file,
-                    edge.registration.line,
-                    edge.registration.col,
-                ))
-            }));
-        }
-    }
-    links.diagnostics.sort();
-    links.diagnostics.dedup();
-    links
-}
-
-fn owner_matches(function: &EcmaFunctionInfo, facts: &EcmaFacts, owner: &str) -> bool {
-    let owner = owner
-        .strip_prefix('L')
-        .and_then(|name| name.strip_suffix(';'))
-        .unwrap_or(owner);
-    let owner = owner.replace('/', ".");
-    let declaration_owner = function
-        .qualified_name
-        .rsplit_once('.')
-        .map(|(scope, _)| scope);
-    let module = facts
-        .module(function.module)
-        .expect("indexed native module");
-    let key = module
-        .module_key
-        .strip_suffix(".ets")
-        .unwrap_or(&module.module_key);
-    let stem = key.rsplit('/').next().unwrap_or(key);
-    let path = key.replace('/', ".");
-    if let Some(scope) = declaration_owner {
-        owner == scope || owner == format!("{stem}.{scope}") || owner == format!("{path}.{scope}")
-    } else {
-        owner == stem || owner == path
-    }
+    registrations.diagnostics.sort();
+    registrations.diagnostics.dedup();
+    registrations
 }
 
 struct Call<'tree, 'src> {
@@ -341,6 +425,22 @@ struct Call<'tree, 'src> {
 }
 
 impl<'tree, 'src> Call<'tree, 'src> {
+    fn matches_owner(
+        &self,
+        kind: AniBinding,
+        env: &str,
+        handle: &str,
+        before: Node<'_>,
+        source: &str,
+    ) -> bool {
+        self.name == kind.lookup()
+            && self.receiver == env
+            && self.node.end_byte() <= before.start_byte()
+            && matches!(self.args.as_slice(), [_, output] if output.kind()=="pointer_expression"
+                && output.child_by_field_name("argument").is_some_and(|arg|text(arg,source)==handle)
+                && text(*output,source).starts_with('&'))
+    }
+
     fn parse(node: Node<'tree>, source: &'src str) -> Option<Self> {
         if node.kind() != "call_expression" {
             return None;
@@ -364,26 +464,271 @@ impl<'tree, 'src> Call<'tree, 'src> {
     }
 }
 
+fn initializer<'tree>(
+    scope: Node<'tree>,
+    name: &str,
+    before: Node<'_>,
+    source: &str,
+) -> Option<Node<'tree>> {
+    let mut found = children(scope)
+        .into_iter()
+        .filter(|n| n.kind() == "declaration" && n.end_byte() <= before.start_byte())
+        .flat_map(children)
+        .filter(|node| {
+            node.kind() == "init_declarator"
+                && node
+                    .child_by_field_name("declarator")
+                    .and_then(declarator_name)
+                    .is_some_and(|n| text(n, source) == name)
+        });
+    let init = found.next()?;
+    found.next().is_none().then_some(init)
+}
+
+type LookupSites<'a> = BTreeMap<(Span, &'a str), Vec<&'a CallSite>>;
+
+fn lookup_sites<'a, 'index, 'tree>(
+    find: &Call<'tree, 'index>,
+    position: impl Fn(Node<'tree>) -> Option<Span>,
+    sites: &'index LookupSites<'a>,
+) -> Option<&'index [&'a CallSite]> {
+    [find.node, find.field]
+        .into_iter()
+        .find_map(|n| sites.get(&(position(n)?, find.name)))
+        .map(Vec::as_slice)
+}
+
+fn lookup_site<'a, 'tree>(
+    find: &Call<'tree, '_>,
+    position: impl Fn(Node<'tree>) -> Option<Span>,
+    sites: &LookupSites<'a>,
+    caller: FnId,
+) -> Option<&'a CallSite> {
+    let mut matches = lookup_sites(find, position, sites)?
+        .iter()
+        .copied()
+        .filter(|site| site.caller == caller);
+    let site = matches.next()?;
+    matches.next().is_none().then_some(site)
+}
+
+fn lookup_name<'src>(
+    program: &Program,
+    site: &CallSite,
+    find: &Call<'_, 'src>,
+    source: &'src str,
+    constants: &BTreeMap<(FileId, u32, &'src str), &'src str>,
+    body: Node<'_>,
+) -> Option<&'src str> {
+    let arg = *find.args.first()?;
+    if let Some(name) = literal(arg, source) {
+        return Some(name);
+    }
+    let name = text(arg, source);
+    let mut vars = site.var_args.iter().filter_map(|&(_, id)| {
+        let var = program.symbols.variable(id);
+        (var.name == name && var.span.file == site.expansion_span.unwrap_or(site.span).file)
+            .then_some(var)
+    });
+    let var = vars.next()?;
+    if vars.next().is_some() {
+        return None;
+    }
+    if let Some(&constant) = constants.get(&(var.span.file, var.span.line, name)) {
+        return Some(constant);
+    }
+    if var.fn_id != Some(site.caller) {
+        return None;
+    }
+    let init = initializer(body, name, find.node, source)?;
+    // A local pointer initialized from a literal must not have escaped.
+    if !stable_local(body, find.node, name, Some(init), source)
+        || descendants(body).any(|n| {
+            n.start_byte() >= init.end_byte()
+                && n.start_byte() < find.node.start_byte()
+                && n.kind() == "identifier"
+                && text(n, source) == name
+        })
+    {
+        return None;
+    }
+    literal(init.child_by_field_name("value")?, source)
+}
+
+#[derive(Clone, Copy)]
+struct Returned<'a> {
+    lookup: &'a str,
+    env: &'a str,
+    owner: &'a str,
+}
+
+fn returned_origin<'src>(
+    body: Node<'_>,
+    find: &Call<'_, 'src>,
+    source: &'src str,
+) -> Option<Returned<'src>> {
+    let mut returns = descendants(body).filter(|n| n.kind() == "return_statement");
+    let ret = returns.next()?;
+    let values = children(ret);
+    let [value] = values.as_slice() else {
+        return None;
+    };
+    let handle = text(*value, source);
+    if returns.next().is_some()
+        || value.kind() != "identifier"
+        || find.node.end_byte() > ret.start_byte()
+        || !stable_local(body, ret, handle, Some(find.node), source)
+    {
+        return None;
+    }
+    let [name, output] = find.args.as_slice() else {
+        return None;
+    };
+    if output.kind() != "pointer_expression"
+        || !text(*output, source).starts_with('&')
+        || text(output.child_by_field_name("argument")?, source) != handle
+    {
+        return None;
+    }
+    Some(Returned {
+        lookup: find.name,
+        env: find.receiver,
+        owner: literal(*name, source)?,
+    })
+}
+
+type RegistrarCalls<'a> = BTreeMap<(FnId, Span), Vec<&'a CallSite>>;
+type Incoming<'a> = BTreeMap<FnId, Vec<(&'a CallSite, bool)>>;
+struct Owners<'tree, 'src, 'a> {
+    cxx: &'a Program,
+    unit: FileId,
+    source: &'src str,
+    arguments: BTreeMap<Span, Vec<(Node<'tree>, Node<'tree>)>>,
+    incoming: &'a Incoming<'a>,
+    registrar_calls: &'a RegistrarCalls<'a>,
+    returns: BTreeMap<FnId, Vec<Returned<'src>>>,
+}
+
+impl<'tree, 'src> Owners<'tree, 'src, '_> {
+    fn returned(
+        &self,
+        site: &CallSite,
+        call: &Call<'_, '_>,
+        kind: AniBinding,
+        value: Node<'_>,
+        span: Span,
+    ) -> Option<&'src str> {
+        if value.kind() != "call_expression" {
+            return None;
+        }
+        let args = children(value.child_by_field_name("arguments")?);
+        let [env] = args.as_slice() else { return None };
+        if text(*env, self.source) != call.receiver {
+            return None;
+        }
+        let symbols = &self.cxx.symbols;
+        let [edge] = self.registrar_calls.get(&(site.caller, span))?.as_slice() else {
+            return None;
+        };
+        if !edge.is_direct {
+            return None;
+        }
+        let targets = symbols.callees_in_tu(edge, Some(&self.cxx.types), self.unit);
+        let [target] = targets.as_slice() else {
+            return None;
+        };
+        let [origin] = self.returns.get(target)?.as_slice() else {
+            return None;
+        };
+        let [param] = symbols.function(*target).params.as_slice() else {
+            return None;
+        };
+        (origin.lookup == kind.lookup() && symbols.variable(*param).name == origin.env)
+            .then_some(origin.owner)
+    }
+
+    fn forwarded(
+        &self,
+        site: &CallSite,
+        call: &Call<'_, '_>,
+        kind: AniBinding,
+        handle: &str,
+        lookup: impl Fn(&Call<'tree, 'src>, FnId, Node<'tree>) -> Option<&'src str>,
+    ) -> Option<&'src str> {
+        let registrar = self.cxx.symbols.function(site.caller);
+        let slot = |name: &str| {
+            registrar
+                .params
+                .iter()
+                .position(|&id| self.cxx.symbols.variable(id).name == name)
+        };
+        let handle_slot = slot(handle)?;
+        let env_slot = slot(call.receiver)?;
+        let mut owner = None;
+        for &(edge, unique) in self.incoming.get(&site.caller)? {
+            if !unique
+                || self
+                    .cxx
+                    .symbols
+                    .call_translation_units(edge)
+                    .any(|tu| tu != self.unit)
+            {
+                return None;
+            }
+            let [(outer, invoke)] = self
+                .arguments
+                .get(&edge.expansion_span.unwrap_or(edge.span))?
+                .as_slice()
+            else {
+                return None;
+            };
+            let args = children(invoke.child_by_field_name("arguments")?);
+            let actual = |index: usize| {
+                let index = index.checked_sub(usize::from(edge.args_bound_past_this))?;
+                let arg: Node<'_> = *args.get(index)?;
+                (arg.kind() == "identifier").then(|| text(arg, self.source))
+            };
+            let name = actual(handle_slot)?;
+            let env = actual(env_slot)?;
+            let mut finds = descendants(*outer)
+                .filter_map(|n| Call::parse(n, self.source))
+                .filter(|find| find.matches_owner(kind, env, name, *invoke, self.source));
+            let find = finds.next()?;
+            if finds.next().is_some()
+                || !stable_local(*outer, *invoke, name, Some(find.node), self.source)
+            {
+                return None;
+            }
+            let found = lookup(&find, edge.caller, *outer)?;
+            if owner.replace(found).is_some_and(|old| old != found) {
+                return None;
+            }
+        }
+        owner
+    }
+}
+
 struct Registration<'tree, 'src> {
     owner: &'src str,
     entries: Vec<Entry<'tree, 'src>>,
+    file_scope: Option<String>,
 }
 
 struct Entry<'tree, 'src> {
     node: Node<'tree>,
     name: &'src str,
-    signature: Option<&'src str>,
+    signature: Option<String>,
     implementation: String,
 }
 
 fn registration<'tree, 'src>(
     body: Node<'tree>,
     call: &Call<'tree, 'src>,
-    kind: BindingKind,
-    calls: &[Call<'tree, 'src>],
     source: &'src str,
+    is_parameter: impl Fn(&str) -> bool,
+    owner: impl FnOnce(&str) -> Option<(Option<Node<'tree>>, &'src str)>,
+    is_file_table: impl Fn(&Call<'tree, 'src>, Node<'tree>) -> bool,
     argument_is_copy: impl Fn(Node<'tree>, usize, &str) -> bool,
-    lookup_owner: impl Fn(&Call<'tree, 'src>) -> Option<Option<&'src str>>,
 ) -> Option<Registration<'tree, 'src>> {
     let [handle, data, count] = call.args.as_slice() else {
         return None;
@@ -402,43 +747,46 @@ fn registration<'tree, 'src>(
     {
         return None;
     }
-    let mut owners = calls.iter().filter(|lookup| {
-        lookup.name == kind.lookup()
-            && lookup.receiver == call.receiver
-            && lookup.node.start_byte() < call.node.start_byte()
-            && matches!(lookup.args.as_slice(), [_, output] if output.kind() == "pointer_expression"
-                && output.child_by_field_name("argument").is_some_and(|arg| text(arg, source) == handle)
-                && text(*output, source).starts_with('&'))
-    }).filter_map(|lookup| Some((lookup, lookup_owner(lookup)?)));
-    let (lookup, owner) = owners.next()?;
-    let owner = owner?;
-    if owners.next().is_some() {
-        return None;
+    let (binding, owner) = owner(handle)?;
+    let local = initializer(body, table.receiver, call.node, source);
+    let table_init = local.or_else(|| {
+        if is_parameter(table.receiver) {
+            return None;
+        }
+        // Only file-scope immutable tables in the same lexical scope.
+        let scope = body.parent()?.parent()?;
+        if !matches!(scope.kind(), "translation_unit" | "declaration_list") {
+            return None;
+        }
+        let init = initializer(scope, table.receiver, call.node, source)?;
+        (children(init.parent()?)
+            .iter()
+            .any(|&n| matches!(text(n, source), "const" | "constexpr"))
+            && is_file_table(&table, init))
+        .then_some(init)
+    })?;
+    let mut list = table_init.child_by_field_name("value")?;
+    if list.kind() == "compound_literal_expression"
+        && is_std_array(list.child_by_field_name("type")?, source)
+    {
+        list = list.child_by_field_name("value")?;
     }
-
-    let mut tables = children(body)
-        .into_iter()
-        .filter(|node| node.kind() == "declaration" && node.start_byte() < call.node.start_byte())
-        .flat_map(children)
-        .filter(|node| node.kind() == "init_declarator")
-        .filter(|node| {
-            node.child_by_field_name("declarator")
-                .is_some_and(|name| text(name, source) == table.receiver)
-        });
-    let table_init = tables.next()?;
-    let list = table_init.child_by_field_name("value")?;
-    if tables.next().is_some() || list.kind() != "initializer_list" || list.has_error() {
+    if list.kind() != "initializer_list" || list.has_error() {
         return None;
     }
     let mentions_table = |node| {
         descendants(node)
             .any(|part| part.kind() == "identifier" && text(part, source) == table.receiver)
     };
-    if !stable_local(body, call.node, handle, Some(lookup.node), source)
-        || !stable_local(body, call.node, table.receiver, Some(table_init), source)
+    if !stable_local(body, call.node, handle, binding, source)
+        || !stable_local(body, call.node, table.receiver, local, source)
         || descendants(body)
             .take_while(|node| node.start_byte() < call.node.start_byte())
             .any(|earlier| {
+                // An enclosing expression consumes the binder result after the call.
+                if earlier.end_byte() > call.node.end_byte() {
+                    return false;
+                }
                 earlier
                     .child_by_field_name("function")
                     .is_some_and(mentions_table)
@@ -466,7 +814,30 @@ fn registration<'tree, 'src>(
         .into_iter()
         .map(|node| entry(node, source))
         .collect::<Option<Vec<_>>>()?;
-    Some(Registration { owner, entries })
+    let file_scope = local.is_none().then(|| {
+        let mut namespaces: Vec<_> =
+            std::iter::successors(table_init.parent(), |node| node.parent())
+                .filter(|node| node.kind() == "namespace_definition")
+                .filter_map(|node| node.child_by_field_name("name"))
+                .collect();
+        namespaces.reverse();
+        namespaces
+            .into_iter()
+            .flat_map(|node| text(node, source).split("::"))
+            .map(str::trim)
+            .map(|part| {
+                part.strip_prefix("inline")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .map_or(part, str::trim_start)
+            })
+            .collect::<Vec<_>>()
+            .join("::")
+    });
+    Some(Registration {
+        owner,
+        entries,
+        file_scope,
+    })
 }
 
 fn invocation_arguments(node: Node<'_>) -> Option<Node<'_>> {
@@ -487,6 +858,7 @@ fn invocation_arguments(node: Node<'_>) -> Option<Node<'_>> {
 
 fn table_argument_is_copy(
     cxx: &Program,
+    calls: &RegistrarCalls,
     registrar: FnId,
     unit: FileId,
     span: Span,
@@ -494,12 +866,12 @@ fn table_argument_is_copy(
     name: &str,
 ) -> bool {
     let symbols = &cxx.symbols;
-    let mut sites = symbols.call_sites.iter().filter(|site| {
-        site.caller == registrar
-            && !site.unevaluated
-            && site.expansion_span.unwrap_or(site.span) == span
-            && symbols.call_translation_units(site).any(|tu| tu == unit)
-    });
+    let mut sites = calls
+        .get(&(registrar, span))
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|site| symbols.call_translation_units(site).any(|tu| tu == unit));
     let Some(site) = sites.next() else {
         return false;
     };
@@ -660,7 +1032,14 @@ fn entry<'tree, 'src>(node: Node<'tree>, source: &'src str) -> Option<Entry<'tre
     let signature = if text(*signature, source) == "nullptr" {
         None
     } else {
-        Some(literal(*signature, source)?)
+        Some(if signature.kind() == "concatenated_string" {
+            children(*signature)
+                .into_iter()
+                .map(|part| literal(part, source))
+                .collect::<Option<String>>()?
+        } else {
+            literal(*signature, source)?.to_owned()
+        })
     };
     let mut target = *implementation;
     if target.kind() == "call_expression" {

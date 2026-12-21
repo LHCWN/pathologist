@@ -1013,6 +1013,24 @@ impl PreprocessorState {
         }
     }
 
+    fn install_missing_header_macros(&mut self, path: &str) {
+        for rule in self
+            .opts
+            .missing_header_macros
+            .iter()
+            .chain(self.opts.default_missing_header_macros)
+        {
+            if rule.language != self.language || rule.header != path {
+                continue;
+            }
+            self.record_read(rule.name);
+            if self.macros.contains_key(rule.name) {
+                continue;
+            }
+            self.insert_macro(rule.name, MacroDef::MissingHeader(rule));
+        }
+    }
+
     fn insert_macro_arc(&mut self, name: Arc<str>, def: Arc<MacroDef>) {
         if self.opts.record_macro_ops || !self.cache_frames.is_empty() {
             self.macro_ops
@@ -1038,6 +1056,10 @@ impl PreprocessorState {
         let before = self.macros.insert(Arc::clone(&name), Arc::clone(&def));
         if let Some(journal) = self.journal.as_mut() {
             journal.record_macro_change(name.as_ref(), before.map(|d| (d, was_fallback)));
+        }
+        if matches!(&*def, MacroDef::MissingHeader(_)) {
+            self.fallback_macros.insert(name.to_string());
+            return;
         }
         if self.opts.accumulate_macros {
             if let Some(shared) = &self.opts.shared_macros {
@@ -1847,6 +1869,12 @@ impl PreprocessorState {
         self.macros.reserve(prelude.ops.len());
         for op in prelude.ops.iter() {
             match op {
+                MacroOp::Define(name, def) if matches!(&**def, MacroDef::MissingHeader(_)) => {
+                    if !self.macros.contains_key(name.as_ref()) {
+                        self.fallback_macros.insert(name.to_string());
+                        self.macros.insert(name.clone(), def.clone());
+                    }
+                }
                 MacroOp::Define(name, def) => {
                     self.fallback_macros.remove(name.as_ref());
                     self.macros.insert(Arc::clone(name), Arc::clone(def));
@@ -2153,9 +2181,10 @@ impl PreprocessorState {
                                 continue;
                             }
                             let original = match op {
-                                MacroOp::Define(_, def) => {
-                                    Some(hash_macro_binding(def.as_ref(), false))
-                                }
+                                MacroOp::Define(_, def) => Some(hash_macro_binding(
+                                    def.as_ref(),
+                                    matches!(&**def, MacroDef::MissingHeader(_)),
+                                )),
                                 MacroOp::Undef(_) => None,
                             };
                             // An unchanged binding is already supplied by B's
@@ -2724,7 +2753,9 @@ impl PreprocessorState {
                         self.record_read(name);
                         if let Some(macro_def) = self.macros.get(name.as_str()).cloned() {
                             match macro_def.as_ref() {
-                                MacroDef::Function { .. } | MacroDef::GmockMethod => {
+                                MacroDef::Function { .. }
+                                | MacroDef::GmockMethod
+                                | MacroDef::MissingHeader(_) => {
                                     if Self::next_non_newline_is(tokens, i + 1, "(") {
                                         if !self.push_expansion(tok.line) {
                                             self.emit_token(tok);
@@ -2848,9 +2879,11 @@ impl PreprocessorState {
                             // nested definitions like
                             // `#define A SHARED_OBJ(T)` leak `SHARED_OBJ(T)`
                             // verbatim into the output.
-                            Some(MacroDef::Function { .. } | MacroDef::GmockMethod)
-                                if Self::next_non_newline_is(tokens, i + 1, "(") =>
-                            {
+                            Some(
+                                MacroDef::Function { .. }
+                                | MacroDef::GmockMethod
+                                | MacroDef::MissingHeader(_),
+                            ) if Self::next_non_newline_is(tokens, i + 1, "(") => {
                                 if !self.push_expansion(tok.line) {
                                     self.emit_token(tok);
                                     i += 1;
@@ -2874,7 +2907,12 @@ impl PreprocessorState {
                                 i = j;
                                 continue;
                             }
-                            Some(MacroDef::Function { .. } | MacroDef::GmockMethod) | None => {}
+                            Some(
+                                MacroDef::Function { .. }
+                                | MacroDef::GmockMethod
+                                | MacroDef::MissingHeader(_),
+                            )
+                            | None => {}
                         }
                     }
                 }
@@ -3233,6 +3271,7 @@ impl PreprocessorState {
         let (path, quoted) = path;
         let Ok(include_path) = self.resolve_include(&path, quoted) else {
             self.warn(line, format!("include file not found, skipping: {path}"));
+            self.install_missing_header_macros(&path);
             return Ok(i);
         };
         // Processing keeps the spelling: a symlinked header resolves its
@@ -3326,9 +3365,9 @@ impl PreprocessorState {
                     out.extend(nested?);
                     i += 1;
                 }
-                Some(MacroDef::Function { .. } | MacroDef::GmockMethod)
-                    if Self::next_non_newline_is(tokens, i + 1, "(") =>
-                {
+                Some(
+                    MacroDef::Function { .. } | MacroDef::GmockMethod | MacroDef::MissingHeader(_),
+                ) if Self::next_non_newline_is(tokens, i + 1, "(") => {
                     if !self.push_expansion(tokens[i].line) {
                         out.push(tokens[i].clone());
                         i += 1;
@@ -3933,7 +3972,7 @@ impl PreprocessorState {
                                 continue; // rescan at i
                             }
                         }
-                        Some(MacroDef::GmockMethod) | None => {}
+                        Some(MacroDef::GmockMethod | MacroDef::MissingHeader(_)) | None => {}
                     }
                 }
             }
@@ -4458,6 +4497,35 @@ impl PreprocessorState {
         args: &MacroArgs,
     ) -> Result<Vec<Token>, PreprocessError> {
         Ok(match def {
+            MacroDef::MissingHeader(rule) => {
+                let (line, _) = origin.expansion_site();
+                let valid = if rule.params.is_empty() {
+                    matches!(args.args.as_slice(), [arg] if arg_is_blank(arg))
+                } else {
+                    args.args.len() == rule.params.len()
+                        && !args.args.iter().any(|arg| arg_is_blank(arg))
+                };
+                if !valid {
+                    self.warn(
+                        line,
+                        format!("{}: unsupported arguments for {}", rule.model, rule.name),
+                    );
+                    return Ok(Vec::new());
+                }
+                self.warn(
+                    line,
+                    format!(
+                        "{}: modeled {} for missing {}",
+                        rule.model, rule.name, rule.header
+                    ),
+                );
+                let definition = MacroDef::Function {
+                    params: rule.params.iter().map(ToString::to_string).collect(),
+                    replacement: lex_macro_body(rule.replacement, self.language).into(),
+                    variadic: false,
+                };
+                self.expand_invocation(macro_name, origin, &definition, args)?
+            }
             MacroDef::Function {
                 params,
                 replacement,
@@ -5815,6 +5883,10 @@ pub(crate) fn hash_macro_binding(def: &MacroDef, fallback: bool) -> u64 {
             hash_tokens(&mut h, replacement);
         }
         MacroDef::GmockMethod => 2u8.hash(&mut h),
+        MacroDef::MissingHeader(rule) => {
+            3u8.hash(&mut h);
+            rule.hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -8559,6 +8631,60 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
             "a -D define must override the builtin even in the shared-table path: {}",
             result.output
         );
+    }
+
+    #[test]
+    fn missing_header_model_respects_macro_scope_and_cached_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("wrapper.h"), "#include <missing.h>\n").unwrap();
+        fs::write(root.join("real.h"), "#define ENTRY(x) real(x)\n").unwrap();
+        let cache: ExpansionCache = Arc::new(RwLock::new(FxHashMap::default()));
+        let mut opts = PreprocessOptions::new()
+            .with_include(root.to_owned())
+            .with_include_expansion_cache(cache.clone());
+        opts.missing_header_macros = &[crate::MissingHeaderMacro {
+            language: Language::Cpp,
+            header: "missing.h",
+            name: "ENTRY",
+            params: &["x"],
+            replacement: "modeled(x)",
+            model: "example-v1",
+        }];
+        let run = |file: &str, text: &str| {
+            preprocess_string(text, &root.join(file), &opts)
+                .output
+                .split_whitespace()
+                .collect::<String>()
+        };
+        let code = include_str!("../../../tests/fixtures/preproc/missing_header_macro.cpp");
+        assert_eq!(run("first.cpp", code), "modeled(a)ENTRY(b)");
+        assert!(!cache.read().unwrap().is_empty());
+        assert_eq!(run("second.cpp", code), "modeled(a)ENTRY(b)");
+        assert_eq!(run("a.c", code), "ENTRY(a)ENTRY(b)");
+        assert_eq!(
+            run(
+                "before.cpp",
+                "#define ENTRY(x) prior(x)\n#include <wrapper.h>\nENTRY(a)"
+            ),
+            "prior(a)"
+        );
+        assert_eq!(
+            run(
+                "after.cpp",
+                "#include <wrapper.h>\n#define ENTRY(x) own(x)\nENTRY(a)"
+            ),
+            "own(a)"
+        );
+        assert_eq!(
+            run("off.cpp", "#if 0\n#include <missing.h>\n#endif\nENTRY(a)"),
+            "ENTRY(a)"
+        );
+        assert_eq!(
+            run("bad.cpp", "#include \"missing.h\"\nENTRY(a,b)\nENTRY()"),
+            ""
+        );
+        assert_eq!(run("real.cpp", "#include <real.h>\nENTRY(a)"), "real(a)");
     }
 
     #[test]

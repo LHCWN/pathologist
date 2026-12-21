@@ -11,14 +11,14 @@ moves it: a bounded two-stage walk over `flow_edges` and the
 [execution contexts](MODELS.md#execution-contexts). It is an adviser query (#197): it
 lays out evidence for a person or a tool (an LLM) to judge, and is not a race
 report. This section is the authoritative statement of its rules; the CLI
-reference is in [README.md](../README.md#trace-inspect-slice).
+reference is in [CLI reference](../OPTIONS.md#trace-inspect-slice).
 
 It reads an analysis export's flow graph, the operation sites of
 `flow_origins` (every position it shows: [Where a value moves](POINTERS.md#where-a-value-moves)),
 `flow_memory_access` and `execution_contexts`. Under the v7 capability contract
 ([schema](SQLITE_SCHEMA.md#version-and-capability-contract)) it checks the
 tables and columns it reads, refusing a database without them (an earlier v7
-export: re-run `trace analyze`), and refuses a `trace-merge` output, whose
+export: re-run `trace analyze`), and refuses a native linked database, whose
 flow tables hold no flow graph, as source-level `inspect dataflow` does.
 
 ### Start
@@ -1116,10 +1116,10 @@ in its link target.
 - Post-merge virtual expansion adds override records as further sites of the
   same event (`Program::attach_alternative_sites`).
 
-`trace-merge` carries the graphs of its sequenced inputs the same way
+`trace merge` carries the graphs of its sequenced inputs the same way
 (`trace_ir::add_variant` and `FunctionCfg::remap` are shared): function,
 call-site and file ids are remapped, and row ids renumbered. A body several
-inputs share (a header function the merger unifies) keeps one graph per
+inputs share (a header function the linker unifies) keeps one graph per
 structurally distinct body, in input order: an input compiling it as an
 earlier one did adds nothing, one compiling it differently adds a variant.
 Repeated original call sites coalesce according to the
@@ -1142,7 +1142,7 @@ whose sites was carried is spliced out with an `omitted_sites` gap. The output's
 otherwise, with one `MissingSequencing` diagnostic per input without graphs:
 an unsequenced input's functions have no CFG, so a merged database never
 claims more order than its inputs recorded. Schema side:
-[Merger inputs and output](SQLITE_SCHEMA.md#merger-inputs-and-output).
+[Linker inputs and output](SQLITE_SCHEMA.md#native-linker-inputs-and-output).
 
 ### Boundaries and gaps
 
@@ -1175,7 +1175,7 @@ A gap or boundary is uncertainty, never evidence for an order.
 ### Query
 
 `trace inspect sequence` (`trace-db/src/inspect/sequence.rs`; options in the
-[README](../README.md#trace-inspect-sequence)) checks the capability marker
+[CLI reference](../OPTIONS.md#trace-inspect-sequence)) checks the capability marker
 first, then loads graphs only as it reaches them:
 
 - **Starting point.** `--function` names a function as the other inspect
@@ -1278,12 +1278,12 @@ graph representation, reachability at that depth, or truncation. The existing
 C ABI is unchanged. Analysis and resolution are unchanged.
 
 Source-level inspection requires an analysis export with the required metadata.
-`trace-merge` output records its merge origin but omits PAG/provenance data, even
-though shared DDL creates empty flow tables. Inspection reports that limitation
+A native linked database records its merge origin and has empty PAG and
+provenance tables. Inspection reports that limitation
 before symbol lookup; use an original analysis database or analyze a combined
 source tree. An ordinary analysis with no origins is supported, and a selected
 symbol without flow nodes retains its separate diagnostic. See the
-[SQLite capability and merger contract](SQLITE_SCHEMA.md#version-and-capability-contract).
+[SQLite capability and linker contract](SQLITE_SCHEMA.md#version-and-capability-contract).
 
 Dataflow JSON's `direction` and the output title use `down` (where values flow)
 or `up` (where values come from), matching the `--direction` argument.

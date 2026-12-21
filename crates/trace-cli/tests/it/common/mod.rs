@@ -549,3 +549,20 @@ pub fn flow_chain(edges: &[(i64, i64, String)], start: &[i64], hops: &[&str]) ->
     }
     cur
 }
+
+pub fn link_native_snapshots<P: AsRef<std::path::Path>>(
+    inputs: &[P],
+    output: &std::path::Path,
+) -> anyhow::Result<trace_pipeline::NativeLinkReport> {
+    use trace_pipeline::{SnapshotLink, SnapshotLinkReport};
+    let paths: Vec<_> = inputs.iter().map(|path| path.as_ref().to_owned()).collect();
+    match (SnapshotLink::Native {
+        inputs: &paths,
+        output,
+    })
+    .run()?
+    {
+        SnapshotLinkReport::Native(report) => Ok(report),
+        SnapshotLinkReport::Mixed { .. } => panic!("expected a native graph"),
+    }
+}

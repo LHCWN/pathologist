@@ -869,7 +869,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "trace-analysis"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "indexmap",
  "rustc-hash",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "trace-capi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "trace-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "trace-cxx"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "trace-db"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "trace-ecma"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustc-hash",
  "tempfile",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "trace-ir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "indexmap",
  "rustc-hash",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "trace-lsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -997,11 +997,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "trace-merge"
-version = "0.2.0"
+name = "trace-pipeline"
+version = "0.3.0"
 dependencies = [
  "anyhow",
- "clap",
  "rusqlite",
  "rustc-hash",
  "serde",
@@ -1009,17 +1008,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "trace-analysis",
- "trace-db",
- "trace-ir",
-]
-
-[[package]]
-name = "trace-pipeline"
-version = "0.2.0"
-dependencies = [
- "tempfile",
- "trace-analysis",
  "trace-cxx",
+ "trace-db",
  "trace-ecma",
  "trace-ir",
  "trace-preproc",
@@ -1028,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "trace-preproc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "indexmap",
  "rustc-hash",

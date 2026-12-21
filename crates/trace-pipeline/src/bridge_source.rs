@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use trace_cxx::{parse_source_with_lang, ParseResult, SourceLang};
-use trace_ir::{CallSite, FileId, FnId, Program, Span};
+use trace_ir::{CallSite, FileId, FnId, Program, Span, TargetId};
 use trace_preproc::LineMap;
 use tree_sitter::Node;
 
@@ -27,6 +27,7 @@ impl trace_preproc::IndexedSourceObserver for SourceViews {
     fn observe(&self, unit: &Path, text: &Arc<str>, line_map: &Arc<LineMap>) {
         let has_ani = self.ani
             && [
+                "Module_BindNativeFunctions",
                 "Namespace_BindNativeFunctions",
                 "Class_BindNativeMethods",
                 "Class_BindStaticNativeMethods",
@@ -39,17 +40,18 @@ impl trace_preproc::IndexedSourceObserver for SourceViews {
                 })
             });
         let has_napi = self.napi
-            && text
-                .match_indices("napi_module_register")
-                .any(|(offset, name)| {
-                    text[offset + name.len()..]
-                        .trim_start()
-                        .strip_prefix('(')
-                        .is_some_and(|args| {
-                            args.trim_start_matches(|ch: char| ch == '(' || ch.is_whitespace())
-                                .starts_with('&')
-                        })
-                });
+            && (text.contains("napi_register_module_v1")
+                || text
+                    .match_indices("napi_module_register")
+                    .any(|(offset, name)| {
+                        text[offset + name.len()..]
+                            .trim_start()
+                            .strip_prefix('(')
+                            .is_some_and(|args| {
+                                args.trim_start_matches(|ch: char| ch == '(' || ch.is_whitespace())
+                                    .starts_with('&')
+                            })
+                    }));
         if !has_ani && !has_napi {
             return;
         }
@@ -120,6 +122,14 @@ pub(crate) fn file_ids(program: &Program) -> BTreeMap<&Path, FileId> {
         .collect()
 }
 
+pub(crate) fn shared_library_owners(program: &Program) -> BTreeMap<TargetId, TargetId> {
+    program
+        .link_targets
+        .iter()
+        .filter_map(|target| Some((target.id, target.shared_library_owner?)))
+        .collect()
+}
+
 pub(crate) fn callee_name(site: &CallSite) -> &str {
     site.callee_name
         .as_str()
@@ -134,26 +144,33 @@ pub(crate) fn resolve_implementation<'a>(
     file: FileId,
     name: &'a str,
 ) -> (&'a str, Option<FnId>) {
+    let scope = registrar.name.rsplit_once("::").map(|(scope, _)| scope);
+    resolve_implementation_in_scope(program, registrar.target, file, scope, name)
+}
+
+pub(crate) fn resolve_implementation_in_scope<'a>(
+    program: &Program,
+    target: Option<TargetId>,
+    file: FileId,
+    mut scope: Option<&str>,
+    name: &'a str,
+) -> (&'a str, Option<FnId>) {
     let relative = !name.starts_with("::");
     let name = name.trim_start_matches("::");
     let resolve = |candidate: &str| {
         if program.symbols.file_static_named(file, candidate).is_some()
-            || program
-                .symbols
-                .global_named(registrar.target, candidate)
-                .is_some()
+            || program.symbols.global_named(target, candidate).is_some()
         {
             return Some(None);
         }
-        defined_candidates(program, registrar, file, candidate)
+        defined_candidates(program, target, file, candidate)
     };
     if relative {
-        let mut scope = registrar.name.as_str();
-        while let Some((parent, _)) = scope.rsplit_once("::") {
-            if let Some(found) = resolve(&format!("{parent}::{name}")) {
+        while let Some(current) = scope {
+            if let Some(found) = resolve(&format!("{current}::{name}")) {
                 return (name, found);
             }
-            scope = parent;
+            scope = current.rsplit_once("::").map(|(parent, _)| parent);
         }
     }
     (name, resolve(name).flatten())
@@ -161,14 +178,14 @@ pub(crate) fn resolve_implementation<'a>(
 
 fn defined_candidates(
     program: &Program,
-    registrar: &trace_ir::Function,
+    target: Option<TargetId>,
     file: FileId,
     name: &str,
 ) -> Option<Option<FnId>> {
     let candidates =
         program
             .symbols
-            .resolve_function_candidates_in_target(name, Some(file), registrar.target);
+            .resolve_function_candidates_in_target(name, Some(file), target);
     if candidates.is_empty() {
         return None;
     }
@@ -178,30 +195,31 @@ fn defined_candidates(
     Some(defined.next().filter(|_| defined.next().is_none()))
 }
 
-pub(crate) fn cxx_key(program: &Program, root: &Path, id: FnId) -> String {
-    let function = program.symbols.function(id);
-    let path = &program.symbols.files[function.file.0 as usize].path;
-    let path = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let target = function
-        .target
-        .and_then(|id| program.link_targets.iter().find(|target| target.id == id));
-    let image = target.map_or("", |target| target.name.as_str());
-    format!(
-        "cxx:{path}:{}:{}#{}@{image}",
-        function.span.line, function.span.col, function.name
-    )
-}
-
 pub(crate) fn literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     if node.kind() != "string_literal" {
         return None;
     }
     let value = text(node, source).strip_prefix('"')?.strip_suffix('"')?;
     (!value.contains(['\\', '"'])).then_some(value)
+}
+
+pub(crate) fn is_std_array(node: Node<'_>, source: &str) -> bool {
+    fn base_name(node: Node<'_>) -> Option<Node<'_>> {
+        if node.kind() == "template_type" {
+            node.child_by_field_name("name")
+        } else {
+            Some(node)
+        }
+    }
+    let Some(base) = base_name(node).filter(|node| node.kind() == "qualified_identifier") else {
+        return false;
+    };
+    base.child_by_field_name("scope")
+        .is_some_and(|scope| text(scope, source) == "std")
+        && base
+            .child_by_field_name("name")
+            .and_then(base_name)
+            .is_some_and(|name| text(name, source) == "array")
 }
 
 pub(crate) fn descendants(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {

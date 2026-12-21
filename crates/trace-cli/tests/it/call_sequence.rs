@@ -1481,7 +1481,7 @@ fn partial_merge_output_is_accepted_with_a_notice() {
     let root = fixture("call_sequence");
     let db = sequenced_db(&root, default_opts(&root));
     let conn = rusqlite::Connection::open(db.path()).unwrap();
-    // What trace-merge records when only some inputs were sequenced.
+    // What the native linker records when only some inputs were sequenced.
     conn.execute(
         "UPDATE analysis_run SET options_json = \
          json_set(options_json, '$.call_sequencing', 'partial')",

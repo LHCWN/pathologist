@@ -12,6 +12,38 @@ struct Token {
     quoted: bool,
 }
 
+fn literal_list_assignment(tokens: &[Token]) -> bool {
+    let [open, items @ ..] = tokens else {
+        return false;
+    };
+    if open.quoted || open.text != "[" {
+        return false;
+    }
+    let Some(end) = items.iter().position(|t| !t.quoted && t.text == "]") else {
+        return false;
+    };
+    items[..end].iter().enumerate().all(|(index, token)| {
+        if index.is_multiple_of(2) {
+            token.quoted && !token.text.contains('$')
+        } else {
+            !token.quoted && token.text == ","
+        }
+    }) && match &items[end + 1..] {
+        [] => true,
+        [close] => !close.quoted && close.text == "}",
+        // Target bodies have no line-break tokens. Check for the beginning
+        // of a statement so `[] + extra` cannot prove membership.
+        [name, op, ..] => {
+            !name.quoted
+                && name
+                    .text
+                    .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && !op.quoted
+                && matches!(op.text.as_str(), "=" | "+=" | "-=" | "(")
+        }
+    }
+}
+
 fn lex(text: &str) -> Result<Vec<Token>, String> {
     let mut chars = text.chars().peekable();
     let mut out = Vec::new();
@@ -131,6 +163,8 @@ fn load(path: &Path) -> Result<Vec<Token>, String> {
 }
 
 struct Target {
+    shared: bool,
+    source_set: bool,
     label: String,
     sources: Vec<PathBuf>,
     deps: Vec<String>,
@@ -439,7 +473,9 @@ impl<'a> Parser<'a, '_> {
                 for key in ["sources", "deps", "public_deps"] {
                     local.insert(key, Value::list());
                 }
+                let start = self.pos;
                 self.block(&mut local, true, false)?;
+                let body = &tokens[start..self.pos];
                 // The name may be a literal or a variable naming one
                 // (`shared_library(name) { ... }`), evaluated as any value is.
                 let target_name = Parser {
@@ -467,7 +503,49 @@ impl<'a> Parser<'a, '_> {
                     continue;
                 };
                 let sources = &local.vars["sources"];
+                // The general GN reader unions alternatives. A load-name hint
+                // requires unconditional literal membership, independently of
+                // unresolved build dependencies in other parts of the graph.
+                let direct_list = |key: &str| {
+                    let mut mentions = body
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| !t.quoted && t.text == key);
+                    let Some((at, _)) = mentions.next() else {
+                        return true;
+                    };
+                    let depth = body[..at].iter().filter(|t| !t.quoted).fold(0, |n, t| {
+                        match t.text.as_str() {
+                            "{" => n + 1,
+                            "}" => n - 1,
+                            _ => n,
+                        }
+                    });
+                    depth == 0
+                        && at
+                            .checked_sub(1)
+                            .is_none_or(|pos| body[pos].quoted || body[pos].text != ".")
+                        && mentions.next().is_none()
+                        && body.get(at + 1).is_some_and(|t| !t.quoted && t.text == "=")
+                        && body.get(at + 2..).is_some_and(literal_list_assignment)
+                };
+                let unconditional = !conditional
+                    && matches!(args,[arg] if arg.quoted && !arg.text.contains('$'))
+                    && sources.known
+                    && direct_list("sources")
+                    && !body.iter().any(|t| !t.quoted && t.text == "import");
                 let mut target = Target {
+                    shared: unconditional
+                        && matches!(name, "shared_library" | "ohos_shared_library")
+                        && direct_list("deps")
+                        && direct_list("public_deps")
+                        && !body.iter().any(|t| {
+                            matches!(
+                                t.text.as_str(),
+                                "output_name" | "output_extension" | "output_prefix_override"
+                            )
+                        }),
+                    source_set: unconditional && matches!(name, "source_set" | "ohos_source_set"),
                     label,
                     sources: Vec::new(),
                     deps: Vec::new(),
@@ -628,6 +706,8 @@ pub(crate) fn infer_link_targets(root: &Path) -> LinkDatabase {
     for target in &mut reader.targets {
         if duplicates.contains(&target.label) {
             target.complete = false;
+            target.shared = false;
+            target.source_set = false;
         }
     }
     // Incompleteness reaches every target that transitively depends on an
@@ -662,7 +742,39 @@ pub(crate) fn infer_link_targets(root: &Path) -> LinkDatabase {
         .map(|(i, t)| (t.label.clone(), i))
         .collect();
     let mut db = LinkDatabase::default();
-    for target in reader.targets {
+    let owners: Vec<_> = reader
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(i, target)| {
+            if !target.source_set {
+                return None;
+            }
+            let [dependent] = dependents[i].as_slice() else {
+                return None;
+            };
+            reader.targets[*dependent].shared.then_some(*dependent)
+        })
+        .collect();
+    let hints: Vec<_> = reader
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(i, target)| {
+            let image = if target.shared {
+                target
+            } else {
+                &reader.targets[owners[i]?]
+            };
+            let (_, name) = image.label.rsplit_once(':')?;
+            // GN adds the toolchain's lib prefix only when the name lacks it.
+            // The loader name omits that single prefix from the output stem.
+            Some(name.strip_prefix("lib").unwrap_or(name).to_owned())
+        })
+        .collect();
+    for ((target, shared_library_hint), shared_library_owner) in
+        reader.targets.into_iter().zip(hints).zip(owners)
+    {
         if !target.complete {
             reader.warnings.insert(format!(
                 "GN {}: incomplete source/dependency evidence; ownership remains unscoped",
@@ -670,6 +782,9 @@ pub(crate) fn infer_link_targets(root: &Path) -> LinkDatabase {
             ));
         }
         db.targets.push(LinkTargetSpec {
+            shared_library_hint,
+            shared_library_owner,
+            output_is_synthetic: true,
             output: root.join(".trace-gn").join(
                 target
                     .label
@@ -705,6 +820,100 @@ mod tests {
         }
         dir
     }
+    #[test]
+    fn gn_library_hints_strip_one_output_prefix() {
+        for kind in ["shared_library", "ohos_shared_library"] {
+            for (name, hint) in [
+                ("demo", "demo"),
+                ("libdemo", "demo"),
+                ("liblibdemo", "libdemo"),
+            ] {
+                let build = format!(
+                    r#"source_set("impl") {{ sources = ["plugin.cpp"] }}
+                       {kind}("{name}") {{ deps = [":impl"] }}"#
+                );
+                let dir = tree(&[("BUILD.gn", &build), ("plugin.cpp", "")]);
+                let db = infer_link_targets(dir.path());
+                assert_eq!(db.targets.len(), 2);
+                for target in db.targets {
+                    assert_eq!(target.shared_library_hint.as_deref(), Some(hint), "{build}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gn_library_hints_require_unconditional_unique_ownership() {
+        let source = r#"ohos_source_set("impl") { sources=["plugin.cpp"] if (flag) { deps += [":sdk"] } }
+                       ohos_shared_library("demo") { deps=[":impl"] }"#;
+        for (build, expected) in [
+            (source.to_owned(), Some("demo")),
+            (
+                source.replace(
+                    "sources=[\"plugin.cpp\"]",
+                    "if(flag){sources=[\"plugin.cpp\"]}",
+                ),
+                None,
+            ),
+            (
+                source.replace("deps=[\":impl\"]", "if(flag){deps=[\":impl\"]}"),
+                None,
+            ),
+            (source.replace("sources=", "meta.sources="), None),
+            (
+                source.replace("{ deps=[\":impl\"]", "{ meta.deps=[\":impl\"]"),
+                None,
+            ),
+            (
+                source.replace(
+                    "{ deps=[\":impl\"]",
+                    "{ deps=[\":impl\"] import(\"extra.gni\")",
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "{}\n{}",
+                    r#"extra=[] if(flag){extra=["plugin.cpp"]}"#,
+                    source.replace("sources=[\"plugin.cpp\"]", "sources=[] + extra")
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "{}\n{}",
+                    r#"extra=[] if(flag){extra=[":impl"]}"#,
+                    source.replace("deps=[\":impl\"]", "deps=[] + extra")
+                ),
+                None,
+            ),
+            (
+                source.replace(
+                    "deps=[\":impl\"]",
+                    "deps=[\":impl\"] output_name=\"different\"",
+                ),
+                None,
+            ),
+            (
+                format!("{source} shared_library(\"other\") {{deps=[\":impl\"]}}"),
+                None,
+            ),
+        ] {
+            let dir = tree(&[
+                ("BUILD.gn", &build),
+                ("plugin.cpp", ""),
+                ("extra.gni", "output_name = \"different\""),
+            ]);
+            let db = infer_link_targets(dir.path());
+            let target = db
+                .targets
+                .iter()
+                .find(|target| target.name == "//:impl")
+                .unwrap();
+            assert_eq!(target.shared_library_hint.as_deref(), expected, "{build}");
+        }
+    }
+
     #[test]
     fn target_kinds_and_literal_dependencies() {
         for kind in [

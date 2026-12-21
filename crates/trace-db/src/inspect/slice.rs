@@ -1190,12 +1190,12 @@ const SLICE_COLUMNS: [(&str, &[&str]); 4] = [
 /// The slice reads an analysis export's flow graph, operation sites and
 /// execution contexts. Under the schema capability contract
 /// (`docs/SQLITE_SCHEMA.md`, "Version and capability contract") it checks
-/// those structures, and refuses a `trace-merge` output, whose flow tables
+/// those structures, and refuses a merged C/C++ database, whose flow tables
 /// hold no flow graph.
 fn require_slice_schema(conn: &Connection) -> Result<()> {
-    if crate::dataflow::is_merge_output(conn)? {
+    if crate::dataflow::is_native_link_output(conn)? {
         bail!(
-            "`inspect slice` is unavailable in trace-merge output: the merger preserves \
+            "`inspect slice` is unavailable in a merged C/C++ database: the native linker preserves \
              call graphs but not PAG flow graphs or their provenance; inspect an original \
              trace analyze database"
         );
@@ -2736,6 +2736,6 @@ mod tests {
         )
         .unwrap();
         let err = resolve_slice_start(&conn, "main.cpp", 5, 5, Some("x")).unwrap_err();
-        assert!(err.to_string().contains("trace-merge"), "{err}");
+        assert!(err.to_string().contains("merged C/C++ database"), "{err}");
     }
 }

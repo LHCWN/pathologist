@@ -2,127 +2,61 @@
 
 All notable changes to `trace` are documented in this file.
 
-## Unreleased
+## 0.3.0 - 2026-12-21
 
-### Add ECMA analysis, SQLite bundles, and ANI linking
+### Added
 
-`trace analyze --languages ecma` now writes a queryable ECMA database
-(`files`, `modules`, `imports`, `exports`, `classes`, interfaces, enums, type
-aliases, functions, call sites, call edges and diagnostics).
-`--languages cxx,ecma --bundle DIR` writes the `trace.meta.db`,
-`trace.cxx.db` and `trace.ecma.db` bundle; the metadata database records
-language database identities and ECMA export ownership. Use
-`--ecma-api-root DIR` to include additional API sources. C/C++-only runs keep the historical single-database
-output. The `arkts` corpus in `scripts/eval_expected.json` pins the ArkTS module/declaration
-counts, call-edge resolutions and representative import/native/module-init
-probes on `ability_ability_runtime`.
+- JavaScript, TypeScript, and ArkTS analysis with module resolution, a solved
+  call graph, and a standalone ECMA SQLite snapshot. Use
+  `trace analyze --languages ecma` and add API source roots with
+  `--ecma-api-root`. [ECMA guide](docs/ECMA.md)
+- Mixed C/C++ and ECMA bundles with a catalog of ANI and NAPI links, endpoint
+  ownership, registration sites, and diagnostics. Use `--ecma-all` to enable
+  both bridge passes, or select them individually. The analyzer recognizes
+  supported ETS runtime calls and can model `NAPI_MODULE` when
+  `node_api.h` is missing and the native module has supported ownership evidence.
+  [Runtime bridges](docs/ECMA.md#ani-linking-demo)
+- Offline mixed linking via `trace merge --cxx native.db --ecma managed.db
+  --bundle DIR`. Each input carries versioned evidence from
+  `trace analyze --emit-bridge-facts`. The same matcher handles source runs
+  and saved snapshots. [Snapshot workflow](docs/ECMA.md#link-independent-snapshots)
 
-Use `--link-ani` on a mixed bundle to connect ArkTS native declarations
-to explicitly registered C++ implementations. The catalog retains
-synthetic bridge edges and original registration sites. See the
-[runnable ANI demo](docs/ECMA.md#ani-linking-demo).
+### Changed
 
-### Isolate fields of local callback tables
+- C++ analysis follows callable and pointer values through modeled containers
+  and range-for loops, preserves captured arguments through `std::bind`, and
+  isolates callback fields on eligible local objects.
+  [Container support](docs/CXX.md#container-elements) · [Callable wrappers](docs/MODELS.md#callable-wrappers) · [Local callback fields](docs/POINTERS.md#isolated-local-callback-fields)
+- C++ lowering preserves known reference overloads and chained call receivers,
+  models `std::move` and `std::forward`, and retains allocator specialization
+  identity through native linking. [C++ support](docs/CXX.md) · [Signature storage](docs/SQLITE_SCHEMA.md#functions)
+- Canonical indexing covers compiler headers reached through external
+  headers and reuses compatible preprocessing and syntax work. The canonical
+  evaluation profile uses the solver's derived work budget by default.
+  [Canonical prelude](docs/CANONICAL_SYSTEM_PRELUDE.md) · [Evaluation report](docs/EVAL_REPORT.md)
+- Debug locations can include bound callables (`TRACE_LOC_BOUND` in the C API).
+  [C API enums](docs/CAPI.md#enums-vs-strings)
 
-Local struct objects with tracked callback-field accesses keep separate
-field cells. Direct accesses and simple local aliases reach the object's own
-cell. Escaping tables and unresolved accesses continue using field summaries.
-See [Isolated local callback fields](docs/POINTERS.md#isolated-local-callback-fields).
+### Breaking changes
 
-### Cover standard headers behind external headers in the canonical prelude
+- **CLI.** The standalone `trace-merge` package and executable were removed.
+  Use `trace merge` from the `trace-cli` package. Positional input paths,
+  `-o`, `-v` and the default `unified.db` carry over. The native progress
+  prefix changes to `trace merge:`.
+- **SQLite metadata and identities.** The native schema remains v9 with the
+  same `merge` stage, `merge_*_identities` tables and public graph views.
+  The input list key in
+  `analysis_run.options_json` changes from `merged_databases` to
+  `input_databases`. Edge identity version 2 changes
+  merged `call_edges.id` values. Rebuild version-1 stages from the original
+  analysis snapshots before staging another merge, and refresh cached edge IDs.
+  [SQLite compatibility](docs/PIPELINE_MIGRATION.md#sqlite-compatibility)
+- **Rust.** The C/C++ frontend crate is now `trace-cxx` (`trace_cxx` in Rust).
+  Replace the old `trace_merge` API with `trace_pipeline::SnapshotLink`.
+  Users of the preview ECMA pipeline can find the typed result and export
+  API changes in the [Rust migration guide](docs/PIPELINE_MIGRATION.md#rust-integration).
 
-The canonical preamble scan read only project sources and headers. A standard
-header reached through an external SDK header (for example `<windows.h>`
-through a vendored `<uv.h>`) therefore stayed uncovered; because canonical
-indexing keeps `separate_system_headers` off, its whole compiler-root closure
-was inlined into every project header and translation unit that included the
-SDK header, greatly enlarging their expansion text and line maps. The scan now
-follows project and external includes transitively, including quoted
-spellings that resolve into the compiler roots, with the run's own search
-paths, and admits only the angle spellings whose real resolution names the
-compiler-default copy, so a shadowing SDK copy is followed instead and the
-standard headers behind it become prelude entries covered by the closure. A
-quoted spelling adds no preamble line itself; one written in a header is
-followed for its nested includes, while one written directly in a translation
-unit stays inline. Followed headers read the effective preprocessing text
-cache first, so replacement and virtual headers win over the graph's
-on-disk snapshot. Repeated identical lookup spellings are visited once,
-distinct aliases keep their own lookup context, and a canonical file
-repeating on the current include path ends the cycle. Observed external
-inputs are reported before a text-decoding failure. The C++ standard-library
-tree is not raw-walked,
-`# include` with a separating space is recognized, and transitively reached
-spellings are appended after the project's own angle spellings to preserve
-the baseline include order. Each distinct spelling's search-list result is
-memoized, so the scan walks the include directories once per spelling rather
-than once per occurrence. See
-[Canonical system-header prelude](docs/CANONICAL_SYSTEM_PRELUDE.md).
-
-### Track nested container elements
-
-Callback and pointer values stored in nested modeled containers now reach
-chained subscripts, modeled accessors, and nested range-for loops. Named inner
-containers copy their element summaries, and map inserts carry only the
-mapped values of compatible entries. See [Container elements](docs/CXX.md#container-elements).
-
-### Use the derived solver budget in canonical evaluation
-
-The canonical evaluation profile pinned `TRACE_SOLVE_BUDGET_POPS=850000`,
-which overrode the analyzer's derived `800 000 + 6 * constraints` pop budget.
-A corpus that converged above that cap produced a budget-truncated database,
-so its call graph was partial even though the analyzer would have reached a
-fixpoint. On the local Ability Runtime checkout the solve now converges at
-977,093 pops inside its 4,901,732-pop derived budget (the pinned cap stopped
-it early).
-
-`scripts/eval_check.py` now pins a budget only when the expectations file sets
-`budget_pops` or `--budget` is passed (`0` = unlimited). The canonical profile
-sets `budget_pops` to `null`, so canonical runs use the derived budget and
-always reach a fixpoint; the default profile keeps its pinned `800_000` for
-byte-identical exports. `scripts/build_pgo.py` omits `--solve-budget-pops` and
-clears an inherited override when no budget is pinned. See
-`docs/POINTERS.md`, "Work budget".
-
-### Track container elements through range-for
-
-Lowering connected a `range-for` variable to an array summary but gave a loop
-over a modeled container no element value. A callback or pointer inserted into
-a `std::vector` (or another modeled sequence or set container) was therefore
-reachable by subscript but not by iteration.
-
-A loop over a named modeled sequence or set container now reads the same typed,
-monotone element summary as a subscript read, so `for (T x : c) x();` reaches
-every compatible inserted callback and pointer elements keep their pointee type
-for member calls. Named containers stay isolated by variable; field-owned
-containers keep the documented declaring-member and element-type sharing. The
-read is flow-insensitive and monotone: `clear`, erasure, and replacement do not
-retract stored values. Arrays keep the array rule. Map iteration (which yields a
-pair), ranges over references or pointers to the container, nested containers,
-and structured bindings remain documented follow-ups. A reference loop variable
-receives the element value rather than aliasing the cell, so write-back through
-it is also a follow-up.
-
-Covered by range-for cases in `tests/fixtures/cpp_vector_elements` for typed and
-placeholder loop variables, unknown-index reads, sequences after `clear`,
-variable and field-owned isolation, pointer-element member calls, and a loop
-variable that shadows the range (`for (Callback callbacks : callbacks)`).
-The range source is resolved before the loop variable enters scope, the read is
-recorded in flow origins at the range expression, and an ignored range macro
-suppresses it even when the `for` statement starts outside the macro.
-Iteration is limited to standard iterable container models, so a custom
-`[[container]]` model's element index does not opt it into range iteration;
-vendor inline-namespace spellings (`std::__1::vector`, `std::__cxx11::list`)
-and declaration aliases are normalized for this gate.
-Placeholder (`auto`) loop variables take the container's resolved element
-descriptor, so a function-pointer element keeps its type through overload
-resolution and a const-pointee element keeps its qualification, selecting the
-const member overload. An ignored macro that supplies a field range's name,
-anywhere on the receiver chain (`holder.RANGE_MEMBER`,
-`outer.SELECT_NESTED.entries`), suppresses the read as well. A member call on
-a const receiver now reaches only const or static overloads; a non-const or
-unknown receiver keeps every candidate.
-
-Pinned canonical corpora gain the modeled element cells their loops read (HDF 3 -> 4, HiView 33 -> 35, Camera 7 -> 8, Ability Runtime 38 -> 39). Ability Runtime also gains three indirect edges and two argument-flow rows because `ConnectServerManager`'s range-for callback dispatch now reaches the callbacks its tests register. The const-receiver rule then removes the non-const `ExtractInsightIntentGenericInfo::get()` from const calls, recapturing ability_runtime edges_total 420602 -> 420591 and edges_direct 257078 -> 257064. The canonical check passes 81/81 and the default profile 190/190; see `docs/EVAL_REPORT.md`.
+[Upgrade checklist and table changes](docs/PIPELINE_MIGRATION.md)
 
 ## 0.2.0 - 2026-11-23
 
@@ -134,7 +68,7 @@ unqualified. The class derives from `IRemoteStub<IAppScheduler>`, whose
 definition is normally outside the analyzed tree, so the interface was only
 known after the merge-time template-base guess. Lowering therefore resolved
 the call to an external free function and `MainThread::ScheduleAbilityStage`
-was unreachable; only a `trace-merge` of the exported facts restored the edge.
+was unreachable; only linking the exported facts restored the edge.
 
 Lowering now adds the first template argument of the recognized binder wrappers
 (`IRemoteStub<I>`, `IRemoteProxy<I>`, `IProxyBroker<I>`), ignoring trailing
@@ -146,7 +80,7 @@ edge but contributes no dispatch target unless it overrides the interface. The
 handler's call resolves to the interface member, so virtual-override expansion
 reaches the service and the edge keeps the call's dispatch and value flow.
 Other undefined templates keep the post-merge evidence rule. The exported
-linking facts still let `trace-merge` recover the edge from databases written
+linking facts still let the native linker recover the edge from databases written
 by earlier versions.
 
 On the pinned `ability_ability_runtime` checkout (`6c18fdc9bdef`,
@@ -367,7 +301,7 @@ cost of conditional lowering").
 `locations` in a full export no longer publishes generated lambda names: a
 lambda's location reads `anonymous callable`, and `raw_locations` keeps the
 original. A string literal that looks like a generated name now keeps its text
-in `locations` and in its flow-node label. `trace analyze` and `trace-merge` now
+in `locations` and in its flow-node label. `trace analyze` and the native linker now
 check foreign keys after lambda-free publication, so a dangling reference left
 by that step fails the run instead of being published. `--debug-points-to` now
 exports the `locations` its `points_to` rows reference. Re-export to pick up the
@@ -464,7 +398,7 @@ corresponding stub handlers, including concrete service overrides. Previously
 only the transport helper's `SendRequest` call counted as a send, leaving its
 calling operations without IPC edges. Declaration-only helpers are supported.
 
-`trace-merge` reconstructs these bridges across independently indexed proxy
+The native linker reconstructs these bridges across independently indexed proxy
 and stub repositories. Re-index proxy-side databases created before this
 change to include `SendTransactCmd` senders.
 
@@ -668,7 +602,7 @@ Measurements and remaining corpus limits:
 
 ### Reconstruct cross-repository IPC and virtual member paths
 
-`trace-merge` combines declarations from independently indexed repositories to
+The native linker combines declarations from independently indexed repositories to
 recover virtual overrides, inherited member calls and proxy-to-stub IPC
 bridges using the analyzer's shared type/hierarchy rules and pure IPC detector.
 New bridges carry IPC-handler execution contexts. Indexing the media library
@@ -711,20 +645,20 @@ The DataShare `OpenFile` shortcut now requires an explicit `--models` file.
 With framework sources available, separate indexing and merging recover the
 source-backed route; configured summaries remain available for missing sources.
 
-The merger also moves facts instead of copying them, releases completed lookup
+The linker also moves facts instead of copying them, releases completed lookup
 tables sooner, records only needed callback redirections and assigns stable
 edge IDs in the existing edge allocation. Bounded SQLite page caches reduce
 repeated lookups. Provider finality uses indexed source lookups. Paired
 optimization benchmarks preserve all logical output
 projections, including retained linking facts and edge identities. The benchmark
-runner checks for GNU time before opening inputs or starting a merger.
+runner checks for GNU time before opening inputs or starting a linker.
 
 Rules: [Cross-repository reconstruction](docs/ANALYSIS.md#invariants-and-linking-rules)
 and [IPC models](docs/MODELS.md#openharmony-ipc-bridges).
-Storage and compatibility: [Linking metadata](docs/SQLITE_SCHEMA.md#merger-inputs-and-output).
+Storage and compatibility: [Linking metadata](docs/SQLITE_SCHEMA.md#native-linker-inputs-and-output).
 Validation, runtime, memory, storage and coverage:
 [Rebased comparison](docs/EVAL_REPORT.md#cross-repository-ipc-after-rebasing-onto-master--2026-10-30),
-[Merger optimization](docs/EVAL_REPORT.md#cross-repository-merger-optimization--2026-10-31)
+[Linker optimization](docs/EVAL_REPORT.md#cross-repository-linker-optimization--2026-10-31)
 [Dispatch and visibility review](docs/EVAL_REPORT.md#cross-repository-dispatch-and-visibility-review--2026-11-01),
 and [Provider/precedence review](docs/EVAL_REPORT.md#provider-finality-parameter-uncertainty-and-member-precedence--2026-11-01).
 
@@ -739,7 +673,7 @@ Rules: [compiler-predefined macros](docs/PREPROCESSOR.md#compiler-predefined-mac
 
 ### Stable IDs and reachability across database merges
 
-`trace-merge` keeps the existing `call_edges.id` column stable when unchanged
+The native linker keeps the existing `call_edges.id` column stable when unchanged
 databases are added, reordered, moved or copied. Input snapshots use a stored
 SHA-256 content identity; older databases receive the same identity through a
 read-only calculation. Identical database copies contribute once. The first
@@ -831,7 +765,7 @@ change immediately. Re-analysis applies the lookup and chained-position fixes.
 Rules: [Call source locations](docs/ANALYSIS.md#call-source-locations),
 [Methods](docs/CXX.md#c-support-first-step), and
 [callgraph query IDs](docs/SQLITE_SCHEMA.md#call-site-export-filter).
-Validation: [Evaluation report](docs/EVAL_REPORT.md#cpp-call-sites-and-unresolved-callgraphs--2026-10-15).
+Validation: [Evaluation report](docs/EVAL_REPORT.md#c-call-sites-and-unresolved-callgraphs--2026-10-15).
 
 ### Inspect analysis diagnostics
 
@@ -842,7 +776,7 @@ severity filters and a literal file-path substring filter can be combined;
 no source file. Both minimal and full exports work without a schema change.
 `analyze` now prints the diagnostic count and the command to inspect it.
 
-Usage: [Inspect diagnostics](README.md#trace-inspect-diagnostics).
+Usage: [Inspect diagnostics](OPTIONS.md#trace-inspect-diagnostics).
 Corpus validation, timings, problem files and root-cause investigation:
 [Evaluation report](docs/EVAL_REPORT.md#inspect-diagnostics--2026-10-14).
 
@@ -984,7 +918,7 @@ call through a pointer field reads the field at that call, and `flow_origins`
 now also records the operations of a `return` statement and a `new`
 expression's allocation. The slice reads every position from `flow_origins`,
 attributes a statement in a lambda task's body to the lambda (so to the
-task's context), requires `flow_memory_access` and refuses `trace-merge`
+task's context), requires `flow_memory_access` and refuses the native linker
 output. `--file` in inspect lookups now matches a literal substring (`%` and
 `_` are no longer wildcards). Rules:
 [Value slice](docs/USAGE.md#value-slice-inspect-slice) and
@@ -1006,7 +940,7 @@ and subclasses, so a plain `PostTask` model no longer matches every class's
 (`const std::stop_token &`, `const std::launch &`) counts as one. Member call
 sites record their receiver variable, and
 `execution_contexts` gains the nullable `receiver_var_id` and `model` columns
-(additive to v7; `trace-merge` carries `model`, NULL from an input whose table
+(additive to v7; the native linker carries `model`, NULL from an input whose table
 predates it, and leaves the receiver NULL).
 Rules: [Model matching](docs/MODELS.md#model-matching) and "Built-in models";
 measurements in `docs/EVAL_REPORT.md` ("Task and thread primitives: #203").
@@ -1020,11 +954,11 @@ handler. Each row has a kind (`thread`, `pool_task`, `serial_task`,
 `ipc_handler`, `unknown`), multi-instance evidence (`loop`, `cycle`, `parent`,
 `unknown`) and a self-concurrent flag; an `invoke` model states its kind with
 `context`. The table is an additive v7 table (no schema version change), and
-`call_edges` is unchanged. `trace-merge` carries the rows into merged
+`call_edges` is unchanged. The native linker carries the rows into merged
 databases, validates the table's columns when an input has it, and names an
 input without it in a `MissingExecutionContexts` diagnostic. Rules:
 [Execution contexts](docs/MODELS.md#execution-contexts); merge behaviour:
-[Merger inputs and output](docs/SQLITE_SCHEMA.md#merger-inputs-and-output);
+[Linker inputs and output](docs/SQLITE_SCHEMA.md#native-linker-inputs-and-output);
 measurements in `docs/EVAL_REPORT.md` ("Execution contexts: #202").
 
 ### Source locations of flow edges (#204)
@@ -1083,7 +1017,7 @@ Corpus movements and verification:
 
 ### Correctness cleanup and maintained reporting guides
 
-`trace-merge` opens inputs read-only and publishes through a unique temporary
+The native linker opens inputs read-only and publishes through a unique temporary
 file, avoiding collisions with input paths and cleaning up after failures.
 Published databases retain SQLite's `0644` creation mode filtered by the caller's
 umask, preserving read access without granting group or other users write access.
@@ -1298,15 +1232,15 @@ in `docs/EVAL_REPORT.md`.
   and 116 missing indirect call edges were recovered. All 94 pinned corpus checks pass
   cleanly.
 
-### Cross-repository database merger and callgraph reconstruction (`trace-merge`)
+### Cross-repository database linker and callgraph reconstruction
 
-A dedicated workspace crate and CLI tool `trace-merge` that merges multiple per-repository SQLite databases produced by `trace analyze` into a unified database, reconstructing the global callgraph across repository boundaries without running static analysis or dataflow solvers during the merge phase.
+A standalone native linker that merges multiple per-repository SQLite databases produced by `trace analyze` into a unified database, reconstructing the global callgraph across repository boundaries without running static analysis or dataflow solvers during the merge phase.
 
 - **Cross-repository callgraph reconstruction**: Ingests files, link targets, functions, call sites, and call edges across multiple input databases. Re-links external call edges (`functions.is_defined = 0` or `call_edges.resolution = 'external'`) against matching exported definitions (`is_defined = 1`, `linkage = 'external'`) in other repositories, updating edge resolution from `external` to `direct` or `ambiguous`, while preserving original non-direct resolutions (`indirect` and `ipc`).
 - **May-analysis over-approximation**: When multiple definitions match an external call across repositories (conflicting strong definitions or multiple weak definitions), an ambiguous edge (`resolution = 'ambiguous'`) is emitted to every candidate definition, ensuring downstream reachability queries (`trace inspect callchain`) do not miss execution paths. Deduplicates call edges per call site on `(call_site_id, callee_fn_id)` to eliminate redundant edges. Multi-weak candidate calls accurately increment the ambiguous calls summary metric.
 - **Intra-repository dataflow separation**: Andersen pointer analysis, PAG construction, and value-flow solvers remain strictly intra-repository within individual repository databases, keeping the merge stage lightweight, fast, and free of speculative cross-repository pointer propagation.
 - **Linker semantics and header deduplication**: Respects standard ELF linking rules: internal-linkage (`static`) functions remain file-scoped; strong definitions (`is_weak = 0`) take precedence over weak symbols (`is_weak = 1`) across repositories and retarget caller edges accordingly. Shared header declarations and inline functions are deduplicated; if any merged repository defines or declares an entity as non-dependency code (`is_dep = 0`), the unified entry is updated to `is_dep = 0`.
-- **Signature-aware C++ overload disambiguation and normalized matching**: Function export in `trace-db` records normalized parameter types in `functions.signature` (`name(type1, type2)`), decaying top-level array parameters to pointers (`int[]` -> `int*`). `trace-merge` uses signature matching to disambiguate calls to overloaded functions across repositories and groups definitions by signature to prevent false `MultipleDefinitions` collision warnings on valid C++ overloads, falling back to same-name candidates if exact signature matching misses. Only genuine generic unprototyped signatures trigger fallback. When candidates originate from same-name fallback with multiple candidate definitions, ambiguous edges are emitted to all candidates rather than arbitrarily selecting one via same-target or same-database preference.
+- **Signature-aware C++ overload disambiguation and normalized matching**: Function export in `trace-db` records normalized parameter types in `functions.signature` (`name(type1, type2)`), decaying top-level array parameters to pointers (`int[]` -> `int*`). The native linker uses signature matching to disambiguate calls to overloaded functions across repositories and groups definitions by signature to prevent false `MultipleDefinitions` collision warnings on valid C++ overloads, falling back to same-name candidates if exact signature matching misses. Only genuine generic unprototyped signatures trigger fallback. When candidates originate from same-name fallback with multiple candidate definitions, ambiguous edges are emitted to all candidates rather than arbitrarily selecting one via same-target or same-database preference.
 - **Diagnostic and problem reporting**: Reports collisions (multiple strong definitions of the same symbol and signature across repositories), unresolved external functions, and weak symbol overrides (scoped strictly to cross-repository overrides where weak definitions originate from a different database). Prints collision warnings and summary counts by default and full diagnostic lists under `--verbose`. Records merge diagnostics directly into the unified SQLite database (`stage = 'merge'`).
 - **Referential integrity and safety**: Validates foreign key constraints using `PRAGMA foreign_key_check` before committing merged transactions, and prevents accidental overwrite of any input database when specifying `--output`.
 
@@ -1513,7 +1447,7 @@ call-graph nodes read `name ([external])` and `calls` rows `-> name (external)` 
 `name (somefile.c:N [external])`; `--file` and `--line` no longer match them through their
 arbitrary stored file. Prototype-only externals keep their declaration line. C consumers must
 null-check `callee_path` (the shipped `ctrace` example assumed it was never NULL and segfaulted on
-the first libc edge). See `docs/CAPI.md` and the inspect reference in `README.md`.
+the first libc edge). See `docs/CAPI.md` and the inspect reference in `OPTIONS.md`.
 
 ### Faster analyze phase (#117)
 

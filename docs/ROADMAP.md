@@ -4,7 +4,7 @@
 
 ### M0 — Skeleton & docs ✅
 
-- Cargo workspace (initially 6 crates, now 8 with `trace-capi` and `trace-merge`)
+- Cargo workspace with the C API and analysis pipeline
 - README, AGENTS.md, docs/
 - Fixture: `tests/fixtures/direct_call/`
 
@@ -103,9 +103,9 @@
 - IPC proxy→stub bridges deliberately remain cross-image, being the one edge
   kind that models a process boundary.
 
-### M13 — Cross-repository database merger & callgraph reconstruction (`trace-merge`) ✅
+### M13 — Cross-repository native linking and call graph reconstruction (`trace merge`) ✅
 
-- Dedicated crate and CLI binary `crates/trace-merge` for merging multiple per-repository SQLite databases.
+- `trace merge` combines per-repository C/C++ snapshots using the native linking stage in `trace-pipeline`.
 - External call re-linking across repositories (`resolution = 'external'` -> `'direct'` / `'ambiguous'`).
 - Separation of concerns: intra-repo dataflow remains in individual databases; no static analysis or dataflow solvers during the merge phase.
 - ELF linker semantics: internal linkage (`static`) stays file-local, strong definitions override weak symbols across repositories.
@@ -113,7 +113,31 @@
 - Collision detection (`MultipleDefinitions`), unresolved external reporting, and weak override diagnostics (`stage = 'merge'`).
 - Transactional integrity verified with `PRAGMA foreign_key_check`.
 
+### M14 — Shared snapshot linking ✅
+
+The pipeline runs both positional C/C++ snapshot linking and mixed ANI/NAPI
+linking through `trace merge`. The [migration plan](PIPELINE_MIGRATION.md)
+records the deployed boundary and the proposed Semantic IR stages.
+
 ## In progress / next
+
+### Snapshot and runtime follow-ups
+
+- Profile parse reuse across ECMA's serial initializer and function-body
+  passes. Compare runs over the same source set and preserve initializer
+  ordering and the per-module tree lifetime.
+- Narrow ANI source retention for header-heavy configurations. PR #309
+  review found `ani.h` helper matches retained expanded text and line maps
+  in 328 units of Runtime Core's ETS plugin, adding about 653 MiB to peak RSS
+  in that configuration.
+- Extend NAPI evidence to property calls through pointer variables or
+  members where the native index can establish identity. Report unsupported
+  binder shapes separately from missing descriptor tables.
+- Consolidate overlapping ANI and NAPI syntax helpers when extending these
+  matchers. Keep runtime-specific rules local to their matcher.
+- Improve GN dependency discovery when target labels use interpolated
+  variables, and simplify pipeline setup as additional satellites are added.
+
 
 C++ beyond the first step is planned from the hiview corpus in
 **[docs/CPP_ROADMAP.md](CPP_ROADMAP.md)** (type inference, deferred

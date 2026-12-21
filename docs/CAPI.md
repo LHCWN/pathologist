@@ -70,7 +70,7 @@ subcommands).
 `libtrace_capi` runs inside the host process, so it cannot select the
 allocator configuration the `trace` binary chooses for itself: on macOS
 `trace analyze` re-executes under libmalloc's space-efficient mode
-(`MallocSpaceEfficient=1`; policy in the [README](../README.md#trace-analyze),
+(`MallocSpaceEfficient=1`; policy in the [CLI reference](../OPTIONS.md#trace-analyze),
 measurements in
 [EVAL_REPORT.md](EVAL_REPORT.md#macos-space-efficient-malloc--2026-09-30)).
 A host that indexes large trees sets that variable in its own environment
@@ -211,7 +211,8 @@ Fields with bounded domains cross the boundary as C enums, not strings:
 - edge `resolution` — `TRACE_RESOLUTION_*` (call graphs; `TRACE_RESOLUTION_IPC`
   is the no-call-site synthetic edge injected for an IPC proxy/stub pair)
 - edge `flow_kind` — `TRACE_FLOW_*` (dataflow)
-- node `kind` / `loc_kind` — `TRACE_NODE_*` / `TRACE_LOC_*` (dataflow)
+- node `kind` / `loc_kind` — `TRACE_NODE_*` / `TRACE_LOC_*` (dataflow).
+  `TRACE_LOC_BOUND` names a callable built by `std::bind`.
 - symbol `kind` — `TRACE_SYM_*` (crosses the boundary as a raw `int32_t`, not
   the C enum, so invalid values can be validated instead of being read as an
   out-of-band enum discriminant — see "Strict argument validation")

@@ -424,6 +424,7 @@ flowchart LR
 | Feature | Notes |
 |---------|-------|
 | Input-boundary recording | Optional shared collector for consumed headers and compilation/link metadata; see [compilation database options](#compilation-database-options-62). |
+| Missing-header macros | Recover selected macro invocations after failed includes. See [missing header macros](#missing-header-macros). |
 | Missing-header guidance | Bounded CLI summary and opt-in candidate include roots; see [missing-header guidance](#missing-header-guidance). |
 | Compilation options (#62) | Ordered command macro operations, quoted/normal/system/after include search classes, opt-in compiler default path discovery (`--system-includes`), opt-in [compiler predefined macro discovery](#compiler-predefined-macros-230) (#230), forced headers with original LineMap origins; language and standard-version predefines. Inferred paths respect the [test partition](ANALYSIS.md#declaring-header-eligibility). |
 | External-header lexing | Bounded sharing of raw tokens by path, language and contents; macro expansion remains per consumer. See [compilation database options](#compilation-database-options-62). |
@@ -462,6 +463,24 @@ flowchart LR
 ### P2 (planned)
 
 - `_Pragma`, the remaining standard predefined macros (`__DATE__` / `__TIME__`, the C++ feature-test macros); `__STDC_HOSTED__` is imported only by compiler discovery
+
+## Missing header macros
+
+A source plan can supply a `MissingHeaderMacro` for a specific language
+and include spelling. Only an active include that fails ordinary resolution
+installs the fallback. Preserve the missing-file warning. A bound macro wins,
+and a later definition or undefinition replaces or removes the fallback.
+Like builtin fallbacks, these macros expand in code and stay invisible to
+conditional expressions. Record the model revision at the outermost invocation,
+including when another macro wraps the call. Reject arguments that consist
+entirely of whitespace, including newlines.
+
+Include expansion caches belong to one indexing configuration. Record the
+incoming binding as a dependency and replay the fallback status with the
+header's macro operations. Keep the binding local to its translation unit.
+The NAPI producer supplies the [Node registration model](ECMA.md#missing-node-headers).
+Indexing-plan defaults are applied after caller-provided rules. Both lists are
+available in configured translation units.
 
 ## Builtin fallback macros
 
@@ -906,9 +925,9 @@ rationale, measurements and rejected approaches.
 
 Indexing output must be identical across runs of the same tree. Two mechanisms guarantee this:
 
-- **Macro warm pass** runs sequentially over TU-reachable headers in canonical (`index_order`) order, once per reachable language. C++ TUs and C++ header extensions select C++; C TUs also select C; an explicit language override applies to all units. Each warm starts from a **fresh local macro table** using the same predefined/compiler/command/CLI precedence as TU preprocessing. Final warm macro tables are discarded: publishing every definition to an additional locked table is unnecessary. The first language supplies the source cache; another language only fills its expansion variants and diagnostics. Warming grows include reachability through macro-spelled includes, so it runs to a **fixed point**: changed language lists evict and re-warm the affected headers. The root file is never replayed from the expansion cache; nested includes may replay. Deduplication uses the shared expansion cache, never another header's include guards.
+- **Macro warm pass** processes TU-reachable headers on the worker pool and commits results in canonical (`index_order`) order, once per reachable language. C++ TUs and C++ header extensions select C++; C TUs also select C; an explicit language override applies to all units. Each warm starts from a **fresh local macro table** using the same predefined/compiler/command/CLI precedence as TU preprocessing. Final warm macro tables are discarded: publishing every definition to an additional locked table is unnecessary. The first language supplies the source cache; another language only fills its expansion variants and diagnostics. Warming grows include reachability through macro-spelled includes, so it runs to a **fixed point**: changed language lists evict and re-warm the affected headers. The root file is never replayed from the expansion cache; nested includes may replay. Deduplication uses the shared expansion cache, never another header's include guards.
 - **No output reads a hash-map iteration order.** This is not a mechanism so much as an invariant the other two rest on, and it is worth stating because the maps are hashed with `rustc-hash`, which unlike `std`'s `RandomState` is *not* seeded per process: a change that started ordering output by a `HashMap`/`HashSet` traversal would no longer be caught by comparing two runs. Where an order matters it comes from a sort, a `Vec`, an `IndexMap`, or `index_order`. Byte-identical output across the hasher swap is the evidence that nothing did (#83).
-- **Expansion-cache freeze**: the cache is keyed by (canonical path, language), so a C unit never replays a header's C++ tokenization or vice versa. Every parallel phase after discovery reads the include-expansion cache read-only (`PreprocessOptions::frozen_expansion_cache`): hits replay stored entries, misses expand inline under each TU's own macro/guard state and are *not* inserted — first-writer-wins inserts would make results scheduling-dependent. The one pass that writes it, discovery, runs its units on the pool too, but publishes in unit order (see [Parallel discovery](#parallel-discovery-88)).
+- **Expansion-cache freeze**: the cache is keyed by (canonical path, language), so a C unit never replays a header's C++ tokenization or vice versa. Every parallel phase after discovery reads the include-expansion cache read-only (`PreprocessOptions::frozen_expansion_cache`): hits replay stored entries, misses expand inline under each TU's own macro/guard state and are *not* inserted — first-writer-wins inserts would make results scheduling-dependent. Warming and discovery publish cache updates in unit order (see [Parallel discovery](#parallel-discovery-88)).
 
 Translation units start from their own option-derived macro state and acquire
 header directives through their actual includes. Under
@@ -934,6 +953,8 @@ publishes the result, unless a stored variant already has that fingerprint's sig
 is full. A variant is named everywhere downstream by its **index** in that list:
 `PreprocessResult::replayed_variants` and `IncludeExpansion::nested_variants` record indices, and
 header units are lowered and merged per `(header, language, index)`.
+
+**Header warming.** The header warm pass runs on the same worker pool and commit protocol. Each round builds its units in the serial warm order, one per `(header, language)` pair. First-language units keep their include provenance and release discovery text when they expand an include inline. Other first-language text remains available in the source cache. Second-language units publish their expansion variants and record diagnostics. Workers preprocess with deferred expansion publication, and the committing thread publishes expansions and stores each unit's result in that order, so expansion variant order, source-cache spill victims and diagnostics match running headers one at a time. Warm failures are reported in header order and drop that header's second-language diagnostics, as in the serial pass.
 
 **Which variant a record names.** A unit merges only the header units its records name, so a
 record must name the variant that holds a header's declarations — the one the unit (or an entry's

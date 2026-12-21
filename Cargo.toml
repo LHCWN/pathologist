@@ -9,13 +9,12 @@ members = [
     "crates/trace-db",
     "crates/trace-capi",
     "crates/trace-cli",
-    "crates/trace-merge",
     "crates/trace-lsp",
     "crates/trace-pipeline",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["trace contributors"]

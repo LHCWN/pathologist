@@ -3,7 +3,7 @@ use trace_ir::Language;
 use walkdir::WalkDir;
 
 /// ECMA source extensions in indexing order.
-pub const ECMA_EXTENSIONS: &[&str] = &["ets", "ts", "js"];
+pub const ECMA_EXTENSIONS: &[&str] = &["ets", "ats", "ts", "js"];
 
 /// Directories never indexed as ECMA modules.
 const SKIPPED_DIRS: &[&str] = &[
@@ -29,7 +29,7 @@ pub fn is_ecma_path(path: &Path) -> bool {
 
 pub fn language_of(path: &Path) -> Option<Language> {
     match path.extension().and_then(|ext| ext.to_str()) {
-        Some("ets") => Some(Language::ArkTs),
+        Some("ets" | "ats") => Some(Language::ArkTs),
         Some("ts") => Some(Language::TypeScript),
         Some("js") => Some(Language::JavaScript),
         _ => None,

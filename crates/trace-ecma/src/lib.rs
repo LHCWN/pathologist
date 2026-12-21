@@ -42,6 +42,9 @@ pub struct EcmaOptions {
     /// Require canonical input paths to stay inside the target directory.
     pub require_local_inputs: bool,
     pub ui: UiMode,
+    /// Worker count for parallel per-file parsing; 0 means serial when called
+    /// directly, while the pipeline fills it from its configured jobs.
+    pub jobs: usize,
 }
 
 /// The ECMA satellite handoff: a common `Program` plus ECMA-only facts.

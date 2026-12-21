@@ -1217,6 +1217,8 @@ fn build_program_inner(
     }
     let eff_opts = eff_opts.with_record_conditionals(opts.explore || opts.record_conditionals);
 
+    let pool = index_pool(jobs)?;
+
     let gn_candidates = if opts.explore && opts.explore_budget > 0 {
         index_progress("explore: scanning GN candidate defines".to_string());
         Some(crate::explore::scan_project_gn_candidates(root))
@@ -1294,8 +1296,9 @@ fn build_program_inner(
     // unit; this run's text is discarded, so its diagnostics would go with
     // it. Keyed by header so an evicted, re-warmed header replaces (or
     // drops) its entry; ordered so the rows come out in a fixed order.
-    let mut second_language_diagnostics: BTreeMap<PathBuf, Vec<trace_preproc::SharedDiagnostic>> =
-        BTreeMap::new();
+    let second_language_diagnostics: std::sync::Mutex<
+        BTreeMap<PathBuf, Vec<trace_preproc::SharedDiagnostic>>,
+    > = std::sync::Mutex::new(BTreeMap::new());
     let mut round = 0usize;
     loop {
         register_system_header_units(&mut include_graph, &include_expansion_cache);
@@ -1342,24 +1345,16 @@ fn build_program_inner(
         round += 1;
         let warm_n = headers_for_macro_warm.len();
         index_progress(format!(
-            "warm[{round}]: {warm_n} reachable headers (jobs={jobs} after this sequential pass)"
+            "warm[{round}]: {warm_n} reachable headers (jobs={jobs})"
         ));
-        for (i, (path, languages)) in headers_for_macro_warm.iter().enumerate() {
-            let t = Instant::now();
-            index_item_progress(i, warm_n, || {
-                format!("warm: {}/{} {}", i + 1, warm_n, path.display())
-            });
-            if warmed_as.insert(path.clone(), languages.clone()).is_some() {
-                source_cache.evict(path, &include_graph);
-                second_language_diagnostics.remove(path);
-            }
-            let mut failed = false;
-            for (k, language) in languages.iter().copied().enumerate() {
-                // No later phase reads a warm run's final macro table. Use
-                // the normal fresh constructor/precedence and retain only
-                // its expansions and source result, without locking a second
-                // table for every replayed standard-library definition.
-                let mut header_prep_opts = eff_opts.clone().with_language(language);
+        let warm_t = Instant::now();
+        let warm_opts: HashMap<Language, PreprocessOptions> = [Language::C, Language::Cpp]
+            .into_iter()
+            .map(|language| {
+                let mut header_prep_opts = eff_opts
+                    .clone()
+                    .with_language(language)
+                    .with_deferred_expansion_publish(false);
                 header_prep_opts.shared_macros = None;
                 header_prep_opts.accumulate_macros = false;
                 let header_prep_opts = with_project_system_paths(
@@ -1367,49 +1362,75 @@ fn build_program_inner(
                     language,
                     project_compiler_paths.as_ref(),
                 );
-                let result = if k == 0 {
-                    source_cache
-                        .get_or_preprocess(path, &include_graph, &header_prep_opts)
-                        .map(|_| source_cache.retain_committed(path, &include_graph))
-                } else {
-                    source_cache
-                        .preprocess_uncached(path, &include_graph, &header_prep_opts)
-                        .map(|(src, _)| {
-                            second_language_diagnostics.insert(path.clone(), src.diagnostics);
-                        })
-                };
-                if let Err(e) = result {
-                    program.add_diagnostic(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        file: None,
-                        line: 0,
-                        message: format!(
-                            "macro warm preprocess failed for {}: {e}",
-                            path.display()
-                        ),
-                        stage: PREPROCESS_STAGE.into(),
-                    });
-                    failed = true;
-                    break;
-                }
+                (language, header_prep_opts)
+            })
+            .collect();
+        let mut unit_paths = Vec::new();
+        let mut unit_languages = Vec::new();
+        let mut unit_first = Vec::new();
+        let mut unit_headers = Vec::new();
+        for (header, (path, languages)) in headers_for_macro_warm.iter().enumerate() {
+            if warmed_as.insert(path.clone(), languages.clone()).is_some() {
+                source_cache.evict(path, &include_graph);
+                second_language_diagnostics
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(path);
             }
-            source_cache.check_load_errors()?;
-            if failed {
-                continue;
+            for (k, &language) in languages.iter().enumerate() {
+                unit_paths.push(path.clone());
+                unit_languages.push(language);
+                unit_first.push(k == 0);
+                unit_headers.push(header);
             }
-            index_item_progress(i, warm_n, || {
-                format!(
-                    "warm-done: {}/{} {:.1}s",
-                    i + 1,
-                    warm_n,
-                    t.elapsed().as_secs_f64()
-                )
-            });
         }
+        let warm_discovery = crate::expansion_discovery::Discovery {
+            units: &unit_paths,
+            graph: &include_graph,
+            sources: &source_cache,
+            expansions: &include_expansion_cache,
+            opts: &warm_opts,
+            language: &|_| Language::Cpp,
+            unit_languages: Some(&unit_languages),
+            mode: crate::expansion_discovery::DiscoveryMode::Warm {
+                first_language: &unit_first,
+                second_diagnostics: &second_language_diagnostics,
+            },
+        };
+        let warm_stats = warm_discovery.run(&pool, jobs);
+        source_cache.check_load_errors()?;
+        let mut failed_headers = BTreeSet::new();
+        for (unit, error) in warm_stats.errors {
+            let header = unit_headers[unit];
+            let path = &headers_for_macro_warm[header].0;
+            second_language_diagnostics
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(path);
+            if failed_headers.insert(header) {
+                program.add_diagnostic(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    file: None,
+                    line: 0,
+                    message: format!(
+                        "macro warm preprocess failed for {}: {error}",
+                        path.display()
+                    ),
+                    stage: PREPROCESS_STAGE.into(),
+                });
+            }
+        }
+        index_progress(format!(
+            "warm-done: {warm_n}/{warm_n} {:.1}s ({} runs, {} discarded)",
+            warm_t.elapsed().as_secs_f64(),
+            unit_paths.len(),
+            warm_stats.discarded
+        ));
     }
 
-    // Header warming is sequential; its temporary preprocess allocations
-    // are no longer needed when the parallel TU discovery starts.
+    // Header warming is parallel with deterministic cache commits; its
+    // temporary preprocess allocations are no longer needed when the parallel
+    // TU discovery starts.
     crate::memory::reclaim_unused_pages();
     let cpp_parse: Arc<HashSet<PathBuf>> = Arc::new(
         include_graph.reachable_from(cpp_tus.iter().chain(&include_graph.virtual_headers)),
@@ -1461,8 +1482,6 @@ fn build_program_inner(
         })
         .collect();
 
-    let pool = index_pool(jobs)?;
-
     // Preprocess every translation unit BEFORE choosing the PCH set, in two
     // passes.
     //
@@ -1492,6 +1511,8 @@ fn build_program_inner(
         expansions: &include_expansion_cache,
         opts: &discover_opts,
         language: &|p| index_language(p, &cpp_parse, no_c_units, forced_language),
+        unit_languages: None,
+        mode: crate::expansion_discovery::DiscoveryMode::Units,
     }
     .run(&pool, jobs);
     source_cache.check_load_errors()?;
@@ -1871,8 +1892,9 @@ fn build_program_inner(
             unit,
         );
     }
-    if eff_opts.separate_system_headers && !eff_opts.record_conditionals && gn_candidates.is_none()
-    {
+    if !eff_opts.record_conditionals && gn_candidates.is_none() {
+        // Header imports can affect receiver types and overload selection.
+        // Share only prefixes of the same order used by ordinary TU lowering.
         let mut keys = Vec::new();
         source_cache.visit_metadata(&file_order, &include_graph, |path, pre| {
             let language = index_language(path, &cpp_parse, no_c_units, forced_language);
@@ -1883,10 +1905,7 @@ fn build_program_inner(
                 pre,
                 language,
             );
-            if units
-                .iter()
-                .any(|unit| program.symbols.canonical_path_is_dep(&unit.path))
-            {
+            if !units.is_empty() {
                 keys.push(preamble_key(&units));
             }
         });
@@ -2166,6 +2185,9 @@ fn build_program_inner(
     program.types.complete_nested_tags();
     // After the merges, so the headers involved already hold their ids
     // and forwarding does not reorder the file table.
+    let second_language_diagnostics = second_language_diagnostics
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner());
     for (path, diagnostics) in second_language_diagnostics {
         let unit_file = program
             .symbols
@@ -3886,29 +3908,11 @@ fn headers_to_merge<'a>(
     out
 }
 
-/// The one language decision for a file during indexing: it is lexed,
-/// preprocessed AND parsed (tree-sitter grammar, C++ lowering rules) as
-/// this. An explicit `PreprocessOptions::with_language` wins; otherwise a
-/// file reachable from a C++ TU is C++ (a `.h` included from `.cpp`), and
-/// anything else follows its extension.
-/// The language a file is lexed and parsed as during indexing.
-///
-/// `cpp_parse` holds everything the include graph can reach from a C++
-/// translation unit. A file outside it falls back to its extension, and
-/// `.h` is language-ambiguous, so an orphan header — one no translation
-/// unit includes — used to be read as C even in a tree that contains no C
-/// at all. That is not a harmless default: the C lexer splits `->*`, and
-/// the C grammar does not know namespaces, so such a header lowered a
-/// second, unqualified copy of every declaration it pulled in and interned
-/// a phantom function for the operand of every pointer-to-member call
-/// (#37). `no_c_units` settles the ambiguity where the tree itself does:
-/// with no C translation unit anywhere, an ambiguous header is C++. A
-/// mixed tree keeps the extension fallback, where the ambiguity is real.
-/// Lowered units for one header: one per cached expansion of it that some
-/// translation unit replayed (see `trace_preproc::ExpansionVariants`).
-/// Ordered by variant index.
+const PREAMBLE_SNAPSHOTS: usize = 4;
+
 type PreambleSlot = Arc<std::sync::OnceLock<Arc<Program>>>;
 
+/// Header units grouped by path, with language and expansion variant in replay order.
 #[derive(Default)]
 struct HeaderIr {
     container_models: Arc<ContainerModels>,
@@ -3990,7 +3994,7 @@ impl HeaderIr {
         let key = preamble_key(units);
         let cell = {
             let mut cache = self.preambles.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.planned && cache.len() < 16 {
+            if !self.planned && cache.len() < PREAMBLE_SNAPSHOTS {
                 Some(Arc::clone(cache.entry(key.clone()).or_default()))
             } else {
                 cache.get(&key).cloned()
@@ -4045,7 +4049,7 @@ impl HeaderIr {
                 if !self.planned && end % 32 == 0 && end < units.len() {
                     let prefix = {
                         let mut cache = self.preambles.lock().unwrap_or_else(|e| e.into_inner());
-                        (cache.len() < 16)
+                        (cache.len() < PREAMBLE_SNAPSHOTS)
                             .then(|| Arc::clone(cache.entry(key[..end].to_vec()).or_default()))
                     };
                     if let Some(prefix) = prefix {
@@ -4108,7 +4112,7 @@ fn preamble_plan(keys: &[Vec<usize>]) -> Vec<Vec<usize>> {
         .collect::<Vec<_>>();
     let mut covered = vec![0; keys.len()];
     let mut result = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..PREAMBLE_SNAPSHOTS {
         let best = candidates
             .iter()
             .filter_map(|candidate| {
@@ -4462,6 +4466,10 @@ fn index_header_variant(
     }
 }
 
+/// Choose one language for preprocessing, parsing and lowering. A forced
+/// language wins, followed by reachability from C++ TUs and file extension.
+/// In C++-only projects, parse even orphan .h files as C++ to avoid phantom
+/// declarations from namespaced types and pointer-to-member calls (#37).
 fn index_language(
     path: &Path,
     cpp_parse: &HashSet<PathBuf>,
@@ -4709,11 +4717,7 @@ fn lower_prepared_source(
     );
     if let Some(ir) = header_ir {
         let selected = ir.select(graph, &pre, &headers, language);
-        if !types_only
-            && selected
-                .iter()
-                .any(|unit| program.symbols.canonical_path_is_dep(&unit.path))
-        {
+        if !types_only && !selected.is_empty() {
             *program = ir.preamble(program, &selected);
         } else {
             file_id = Some(program.symbols.add_file_interned(&self_canon));
@@ -5786,7 +5790,8 @@ fn reference_alias_identity(program: &Program, name: &str) -> Option<bool> {
 }
 
 fn lower_tree(program: &mut Program, ctx: &mut LowerContext, source: &str, node: Node) {
-    if node.cached_kind() == "expression_statement"
+    let node_kind = node.cached_kind();
+    if node_kind == "expression_statement"
         && callback_declarations::try_lower(program, ctx, source, node)
     {
         return;
@@ -5807,7 +5812,7 @@ fn lower_tree(program: &mut Program, ctx: &mut LowerContext, source: &str, node:
         return;
     }
     ctx.ast_depth += 1;
-    match node.cached_kind() {
+    match node_kind {
         "function_definition" => lower_function(program, ctx, source, node),
         "declaration" => {
             lower_class_defined_in(program, ctx, source, node);
@@ -9729,15 +9734,13 @@ fn parameter_type(
     node: Node,
 ) -> Option<Parameter> {
     let declarator = node.cached_field("declarator");
+    let type_node = node.cached_field("type");
     let reference = declaration_is_reference(program, ctx, source, node);
     // `using Ref = T &; Ref &&` collapses back to `T &`: its existing
     // pointer layer still represents the referent's address.
-    let alias_reference = reference
-        && node
-            .cached_field("type")
-            .is_some_and(|ty| type_is_reference_alias(program, ctx, source, ty));
-    let base_desc = node
-        .cached_field("type")
+    let alias_reference =
+        reference && type_node.is_some_and(|ty| type_is_reference_alias(program, ctx, source, ty));
+    let base_desc = type_node
         .map(|t| type_desc_from_node(program, ctx, source, t))
         .unwrap_or(TypeDesc::Int);
     // An unnamed parameter's declarator (`const T &`, `void (*)(int)`,
@@ -9903,13 +9906,10 @@ fn stand_in_parameter(
     type_id: trace_ir::TypeId,
 ) -> Option<trace_ir::TypeId> {
     let type_node = param.cached_field("type")?;
-    if !matches!(
-        type_node.cached_kind(),
-        "type_identifier" | "qualified_identifier" | "template_type"
-    ) && !(type_node.cached_kind() == "primitive_type"
-        && is_unresolved_integral_name(node_text(source, &type_node)))
-    {
-        return None;
+    match type_node.cached_kind() {
+        "type_identifier" | "qualified_identifier" | "template_type" => {}
+        "primitive_type" if is_unresolved_integral_name(node_text(source, &type_node)) => {}
+        _ => return None,
     }
     let (inner, layers) = program.types.get(type_id).desc.innermost();
     if !matches!(inner, TypeDesc::Int) {
@@ -15021,7 +15021,8 @@ fn declared_return_type(
     param_types: FactParams,
 ) -> trace_ir::TypeId {
     let base = normalize_reference_alias_result(program, ctx, source, node, base);
-    if let Some(decl) = node.cached_field("declarator") {
+    let declarator = node.cached_field("declarator");
+    if let Some(decl) = declarator {
         let mut shaped = walk_declarator_shape(decl, program.types.get(base).desc.as_ref().clone());
         refine_callable_pointer(program, ctx, source, decl, &mut shaped);
         if let Some(TypeDesc::FnPtr { ret, .. }) = shaped.callable_signature() {
@@ -15033,8 +15034,7 @@ fn declared_return_type(
             }
         }
     }
-    let depth = node
-        .cached_field("declarator")
+    let depth = declarator
         .and_then(fn_decl_under_pointer)
         .map_or(0, |(_, depth, _)| depth);
     if !ctx.has_templates
@@ -18509,14 +18509,19 @@ fn walk_function_body(
     node: Node,
     caller: FnId,
 ) {
+    let node_kind = node.cached_kind();
     // Declaration defaults execute at their invoking calls, not while the
     // surrounding block's declaration is indexed.
-    if ctx.declared_default_nodes.borrow().contains(&node.id()) {
+    let is_declared_default = {
+        let declared_defaults = ctx.declared_default_nodes.borrow();
+        !declared_defaults.is_empty() && declared_defaults.contains(&node.id())
+    };
+    if is_declared_default {
         return;
     }
     let first_site = program.symbols.call_sites.len();
     let cfg_mark = ctx.cfg_mark();
-    if node.cached_kind() == "expression_statement"
+    if node_kind == "expression_statement"
         && callback_declarations::try_lower(program, ctx, source, node)
     {
         ctx.record_recovered_cfg_sites(program, node, first_site, cfg_mark);
@@ -18538,11 +18543,11 @@ fn walk_function_body(
         return;
     }
     ctx.ast_depth += 1;
-    let is_block = node.cached_kind() == "compound_statement";
+    let is_block = node_kind == "compound_statement";
     let is_local_scope = ctx.is_cpp
         && (is_block
             || matches!(
-                node.cached_kind(),
+                node_kind,
                 "if_statement"
                     | "for_statement"
                     | "for_range_loop"
@@ -18554,7 +18559,7 @@ fn walk_function_body(
         ctx.default_scopes.push(HashMap::default());
     }
 
-    match node.cached_kind() {
+    match node_kind {
         "declaration" if lower_declaration(program, ctx, source, node, None) => {
             // Recovery already visited the evaluated expressions. The
             // original misparsed children must not be walked again.
@@ -18643,7 +18648,7 @@ fn walk_function_body(
             note_braced_copy(program, ctx, source, node);
         }
         "throw_statement" | "expression_statement"
-            if node.cached_kind() == "throw_statement" || is_statement_expression_result(node) =>
+            if node_kind == "throw_statement" || is_statement_expression_result(node) =>
         {
             if let Some(value) = node
                 .named_children(&mut node.walk())
@@ -18711,28 +18716,40 @@ fn walk_function_body(
     // A block or loop can hide a local until the end of its scope.
     let local_scope_len = ctx.local_scope_log.len();
     // A range-for variable or a catch parameter is in scope in the body only.
-    let statement_body = (is_local_scope
-        && matches!(node.cached_kind(), "for_range_loop" | "catch_clause"))
-    .then(|| node.cached_field("body"))
-    .flatten();
+    let statement_body = (is_local_scope && matches!(node_kind, "for_range_loop" | "catch_clause"))
+        .then(|| node.cached_field("body"))
+        .flatten();
+    let checks_unevaluated = matches!(
+        node_kind,
+        "sizeof_expression"
+            | "alignof_expression"
+            | "decltype"
+            | "requires_expression"
+            | "generic_expression"
+            | "call_expression"
+    );
+    let loops = matches!(
+        node_kind,
+        "for_statement" | "for_range_loop" | "while_statement" | "do_statement"
+    );
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         let first_site = program.symbols.call_sites.len();
         if statement_body.is_some_and(|body| body.id() == child.id()) {
             lower_statement_local(program, ctx, source, node);
         }
-        let never_runs =
-            unevaluated_operand(ctx.is_cpp, ctx.original_spelling(source), node, child)
-                || (ctx.is_cpp
-                    && matches!(
-                        node.cached_kind(),
-                        "sizeof_expression" | "alignof_expression" | "decltype"
-                    )
-                    && {
-                        let operand = peel_expression(child);
-                        operand.cached_kind() == "subscript_expression"
-                            && container_elements::access(program, ctx, source, operand).is_some()
-                    });
+        let never_runs = (checks_unevaluated
+            && unevaluated_operand(ctx.is_cpp, ctx.original_spelling(source), node, child))
+            || (ctx.is_cpp
+                && matches!(
+                    node_kind,
+                    "sizeof_expression" | "alignof_expression" | "decltype"
+                )
+                && {
+                    let operand = peel_expression(child);
+                    operand.cached_kind() == "subscript_expression"
+                        && container_elements::access(program, ctx, source, operand).is_some()
+                });
         walk_function_body(program, ctx, source, child, caller);
         if never_runs {
             // As for loops: a lambda written in the operand is a function of
@@ -18741,7 +18758,7 @@ fn walk_function_body(
                 site.unevaluated |= site.caller == caller;
             }
         }
-        if repeats_in_loop(node, child) {
+        if loops && repeats_in_loop(node_kind, node, child) {
             // The calls this child lowered are the function's own; a lambda
             // written here lowered its calls into a function of its own.
             for site in &mut program.symbols.call_sites[first_site..] {
@@ -18755,7 +18772,7 @@ fn walk_function_body(
         ctx.using_name_imports.truncate(using_imports_len);
         ctx.local_aliases.truncate(local_aliases_len);
     }
-    if is_block || is_local_scope || node.cached_kind() == "for_statement" {
+    if is_block || is_local_scope || node_kind == "for_statement" {
         for (name, shadowed) in ctx.local_scope_log.drain(local_scope_len..).rev() {
             match shadowed {
                 Some(outer) => ctx.locals.insert(name, outer),
@@ -18772,12 +18789,12 @@ fn walk_function_body(
 /// Whether `child` of `node` runs once per iteration of the loop `node` is:
 /// a loop's body, condition and update do, a `for` init-statement and a
 /// range-for's init-statement and range run once (`CallSite::in_loop`).
-fn repeats_in_loop(node: Node, child: Node) -> bool {
+fn repeats_in_loop(node_kind: &str, node: Node, child: Node) -> bool {
     let runs_once = |field: &str| {
         node.cached_field(field)
             .is_some_and(|once| once.id() == child.id())
     };
-    match node.cached_kind() {
+    match node_kind {
         "for_statement" => !runs_once("initializer"),
         "for_range_loop" => !runs_once("initializer") && !runs_once("right"),
         "while_statement" | "do_statement" => true,
@@ -19034,15 +19051,23 @@ fn collect_call_at_node(
         let mut in_loop = false;
         let mut unevaluated = false;
         for parent in ancestors(ctx, node).collect::<Vec<_>>().into_iter().rev() {
-            if matches!(
-                parent.cached_kind(),
-                "lambda_expression" | "function_definition"
-            ) {
+            let parent_kind = parent.cached_kind();
+            if matches!(parent_kind, "lambda_expression" | "function_definition") {
                 break;
             }
-            in_loop |= repeats_in_loop(parent, child);
-            unevaluated |=
-                unevaluated_operand(ctx.is_cpp, ctx.original_spelling(source), parent, child);
+            in_loop |= repeats_in_loop(parent_kind, parent, child);
+            if matches!(
+                parent_kind,
+                "sizeof_expression"
+                    | "alignof_expression"
+                    | "decltype"
+                    | "requires_expression"
+                    | "generic_expression"
+                    | "call_expression"
+            ) {
+                unevaluated |=
+                    unevaluated_operand(ctx.is_cpp, ctx.original_spelling(source), parent, child);
+            }
             child = parent;
         }
         for site in &mut program.symbols.call_sites[first_site..] {
@@ -37723,18 +37748,27 @@ fn refine_callable_pointer(
     let mut function_stars = Vec::new();
     let mut cur = Some(node);
     while let Some(n) = cur {
-        if matches!(
-            n.cached_kind(),
-            "function_declarator" | "abstract_function_declarator"
+        let kind = n.cached_kind();
+        let declarator = if matches!(
+            kind,
+            "parenthesized_declarator"
+                | "abstract_parenthesized_declarator"
+                | "reference_declarator"
+                | "abstract_reference_declarator"
         ) {
-            if let Some(star) = n.cached_field("declarator").and_then(|inner| {
+            None
+        } else {
+            n.cached_field("declarator")
+        };
+        if matches!(kind, "function_declarator" | "abstract_function_declarator") {
+            if let Some(star) = declarator.and_then(|inner| {
                 crate::parse::member_fn_pointer_star(spelling, inner.start_byte())
             }) {
                 function_stars.push(star);
             }
         }
         if matches!(
-            n.cached_kind(),
+            kind,
             "pointer_declarator"
                 | "abstract_pointer_declarator"
                 | "pointer_type_declarator"
@@ -37745,12 +37779,12 @@ fn refine_callable_pointer(
         ) {
             layers.push(n);
         }
-        cur = match n.cached_kind() {
+        cur = match kind {
             "parenthesized_declarator"
             | "abstract_parenthesized_declarator"
             | "reference_declarator"
             | "abstract_reference_declarator" => n.named_child(0),
-            _ => n.cached_field("declarator"),
+            _ => declarator,
         };
     }
     refine_data_member_layers(
@@ -38496,10 +38530,17 @@ pub(crate) fn normalize_qualified(text: &str) -> String {
     /// (`operator Vec<int>`), which is kept — see `normalize_spacing`, the
     /// half of this function a conversion target is normalized with.
     fn in_operator_name(out: &str) -> bool {
-        let segment = out.rsplit("::").next().unwrap_or(out);
+        let segment = out.rfind("::").map_or(out, |start| &out[start + 2..]);
         segment
             .strip_prefix("operator")
             .is_some_and(|rest| rest.chars().all(|c| matches!(c, '<' | '=' | '>')))
+    }
+    if text.is_ascii()
+        && !text
+            .bytes()
+            .any(|byte| byte == b'<' || byte.is_ascii_whitespace())
+    {
+        return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
     let mut angle_depth = 0i32;
@@ -38543,6 +38584,9 @@ pub(crate) fn normalize_qualified(text: &str) -> String {
 fn normalize_spacing(text: &str) -> String {
     fn is_word(c: char) -> bool {
         c.is_alphanumeric() || c == '_'
+    }
+    if text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
@@ -39579,6 +39623,63 @@ template<class... A> void data(S &s, A... args) { dispatch(args..., s.*pm); }
     }
 
     #[test]
+    fn project_header_preamble_is_reused_without_dependency_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let main = root.join("main.cpp");
+        let header = root.join("h.h");
+        std::fs::write(&main, "#include \"h.h\"\nvoid caller() { Header(); }\n").unwrap();
+        std::fs::write(&header, "struct HeaderType { int x; };\nvoid Header();\n").unwrap();
+        let graph = IncludeGraph::build(
+            root,
+            std::slice::from_ref(&main),
+            std::slice::from_ref(&header),
+        );
+        let header_canon = graph.intern_path(&header);
+        let mut header_unit = program_into_unit(
+            header_canon.clone(),
+            lower_cpp_snippet("struct HeaderType { int x; };\nvoid Header();"),
+            None,
+        );
+        header_unit.files[0] = header_canon.clone();
+        let mut ir = HeaderIr::default();
+        push_header_ir(&mut ir, &graph, &header, Language::Cpp, 0, header_unit);
+
+        let pre = PreprocessedSource {
+            cpp_standard: 201703,
+            text: "void caller() { Header(); }".into(),
+            line_map: Arc::new(trace_preproc::LineMap::new()),
+            included_headers: Default::default(),
+            inlined_headers: Default::default(),
+            language: Language::Cpp,
+            replayed_variants: Default::default(),
+            diagnostics: Vec::new(),
+            conditionals: Vec::new(),
+        };
+        let mut program = unit_program(root, &PreprocessOptions::new());
+        lower_prepared_source(
+            &mut program,
+            &main,
+            &graph,
+            Arc::new(pre),
+            Language::Cpp,
+            false,
+            false,
+            Some(&ir),
+            &HeaderOrder::new(&[header_canon]),
+        )
+        .unwrap();
+        assert!(program.symbols.functions.iter().any(|f| f.name == "Header"));
+        assert!(program.symbols.functions.iter().any(|f| f.name == "caller"));
+        let preambles = ir.preambles.lock().unwrap();
+        assert_eq!(preambles.len(), 1);
+        assert!(
+            preambles.values().all(|cell| cell.get().is_some()),
+            "project-header TU lowering must populate the planned preamble"
+        );
+    }
+
+    #[test]
     fn dependency_modules_cache_exact_order_and_preserve_scope_and_lookup_replay() {
         let unit = |path: &str, text: &str| {
             let program = lower_cpp_snippet(text);
@@ -39627,6 +39728,39 @@ template<class... A> void data(S &s, A... args) { dispatch(args..., s.*pm); }
                 .unwrap();
             assert_eq!(f.tu, Some(owner));
         }
+    }
+
+    #[test]
+    fn unrelated_tu_preserves_chained_call_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // The two declarations denote the same function. Importing the
+        // trailing-return redeclaration first used to lose the receiver type.
+        std::fs::write(
+            root.join("a.h"),
+            "struct Block { void AddSucc(); }; Block *start();\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("b.h"), "struct Block; auto start() -> Block *;\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include \"a.h\"\n#include \"b.h\"\nvoid run() { start()->AddSucc(); }\n",
+        )
+        .unwrap();
+
+        let check = |jobs| {
+            let program = build_program_with_jobs(root, &PreprocessOptions::new(), jobs).unwrap();
+            assert!(program
+                .symbols
+                .call_sites
+                .iter()
+                .any(|site| { site.is_direct && site.callee_name.as_str() == "Block::AddSucc" }));
+        };
+        check(1);
+        // This changes the relative reach of the two headers in the cache.
+        std::fs::write(root.join("extra.cpp"), "#include \"b.h\"\n").unwrap();
+        check(1);
+        check(2);
     }
 
     #[test]
@@ -39695,9 +39829,12 @@ template<class... A> void data(S &s, A... args) { dispatch(args..., s.*pm); }
             }
         }
         let plan = preamble_plan(&keys);
-        assert_eq!(plan.len(), 16);
+        assert_eq!(plan.len(), PREAMBLE_SNAPSHOTS);
         assert_eq!(plan[0], vec![0, 100]);
-        assert_eq!(plan[15], vec![15, 115]);
+        assert_eq!(
+            plan[PREAMBLE_SNAPSHOTS - 1],
+            vec![PREAMBLE_SNAPSHOTS - 1, 100 + PREAMBLE_SNAPSHOTS - 1]
+        );
     }
 
     fn lower_cpp_snippet_with_map(source: &str, line_map: trace_preproc::LineMap) -> Program {

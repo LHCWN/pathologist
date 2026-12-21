@@ -788,6 +788,10 @@ pub struct PreprocessOptions {
     /// without re-evaluating its conditionals, so the record is complete
     /// only for a run that expands every include itself.
     pub record_conditionals: bool,
+    /// Fixed for the lifetime of the index and its expansion caches.
+    pub missing_header_macros: &'static [crate::MissingHeaderMacro],
+    /// Recovery rules supplied by the indexing plan, after caller rules.
+    pub default_missing_header_macros: &'static [crate::MissingHeaderMacro],
     /// Optional consumer of the source and origin map actually used by an
     /// indexer. Preprocessing options and cache identity are independent of
     /// this observer.
@@ -867,6 +871,8 @@ impl Default for PreprocessOptions {
             max_expansion_variants: 8,
             max_file_expansions: 64,
             record_conditionals: false,
+            missing_header_macros: &[],
+            default_missing_header_macros: &[],
             source_observer: None,
             dep_roots: Vec::new(),
             explore: false,

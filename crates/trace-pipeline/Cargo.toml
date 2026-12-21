@@ -10,6 +10,11 @@ trace-cxx = { workspace = true }
 trace-ecma = { workspace = true }
 trace-analysis = { workspace = true }
 tree-sitter = { workspace = true }
-
-[dev-dependencies]
+serde.workspace = true
+trace-db.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+rustc-hash.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tempfile = { workspace = true }
