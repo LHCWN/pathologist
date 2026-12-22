@@ -38,8 +38,337 @@ pub(super) struct Pending {
 
 #[derive(Default)]
 pub(super) struct ObjectValues {
-    pub(super) projections: FxHashMap<VarId, VarId>,
-    pub(super) contents: FxHashMap<VarId, Vec<VarId>>,
+    projections: FxHashMap<VarId, Projection>,
+    pub(super) contents: FxHashMap<VarId, Vec<StoredValue>>,
+    pub(super) spreads: FxHashMap<VarId, Vec<VarId>>,
+    pub(super) unknown_spreads: FxHashSet<VarId>,
+    pub(super) stores: Vec<(VarId, StoredValue)>,
+    properties: FxHashMap<String, usize>,
+    pub(super) external_receivers: FxHashMap<usize, VarId>,
+}
+
+#[derive(Default)]
+struct GlobalEscapes<'a> {
+    roots: Vec<(FileId, VarId)>,
+    // Each call owns a contiguous range of argument roots and an optional receiver.
+    calls: Vec<(std::ops::Range<usize>, Option<VarId>)>,
+    slots: FxHashSet<&'a str>,
+}
+
+struct Projection {
+    base: VarId,
+    property: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct StoredValue {
+    property: Option<usize>,
+    value: VarId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ObjectAccess {
+    Read { projection: VarId, spread: bool },
+    Store(StoredValue),
+    Write(usize),
+}
+
+impl ObjectValues {
+    fn property_id(&mut self, name: String) -> usize {
+        let next = self.properties.len();
+        *self.properties.entry(name).or_insert(next)
+    }
+
+    pub(super) fn record_projection(&mut self, dst: VarId, base: VarId, name: Option<String>) {
+        let property = name.map(|name| self.property_id(name));
+        self.projections.insert(dst, Projection { base, property });
+    }
+
+    pub(super) fn stored_value(&mut self, value: VarId, name: Option<String>) -> StoredValue {
+        let property = name.map(|name| self.property_id(name));
+        StoredValue { property, value }
+    }
+
+    fn propagate<I: Iterator<Item = VarId>>(
+        &mut self,
+        sources: impl Fn(VarId) -> I,
+        mut unknown: FxHashSet<VarId>,
+        writes: &mut MemberWrites,
+        globals: &FxHashSet<VarId>,
+        escapes: GlobalEscapes<'_>,
+        file: impl Fn(VarId) -> FileId,
+    ) -> Option<()> {
+        let mut groups: Vec<_> = writes
+            .named
+            .iter_mut()
+            .map(|(name, receivers)| (Some(name.as_str()), receivers))
+            .chain(std::iter::once((None, &mut writes.unknown)))
+            .collect();
+        // Unknown keys and receivers can combine unrelated parts of a large
+        // program. Bound the work independently of wall-clock time.
+        let mut remaining = (self.stores.len()
+            + self.projections.len()
+            + groups.iter().map(|(_, vars)| vars.len()).sum::<usize>())
+        .saturating_mul(32)
+        .max(1 << 20);
+        let stores = std::mem::take(&mut self.stores);
+        let mut pending: Vec<_> = stores
+            .into_iter()
+            .map(|(receiver, value)| (receiver, ObjectAccess::Store(value)))
+            .collect();
+        for (index, (_, vars)) in groups.iter().enumerate() {
+            pending.extend(vars.iter().map(|&var| (var, ObjectAccess::Write(index))));
+        }
+        let mut accesses = FxHashMap::<_, FxHashSet<_>>::default();
+        let mut readers = FxHashMap::<_, Vec<_>>::default();
+        let mut projected_values = FxHashMap::<_, FxHashSet<_>>::default();
+        let mut active_projections = FxHashSet::default();
+        let mut opaque_stores = FxHashSet::default();
+        while let Some((receiver, access)) = pending.pop() {
+            remaining = remaining.checked_sub(1)?;
+            let mut aliases = sources(receiver).peekable();
+            let read = match access {
+                ObjectAccess::Read { projection, spread } => {
+                    // A spread copies the requested property, never its source
+                    // object. If that source is opaque, the copied value is unknown.
+                    let opaque_spread = spread
+                        && aliases.peek().is_none()
+                        && !self.contents.contains_key(&receiver)
+                        && !self.projections.contains_key(&receiver);
+                    if (opaque_spread
+                        || unknown.contains(&receiver)
+                        || self.unknown_spreads.contains(&receiver))
+                        && unknown.insert(projection)
+                    {
+                        pending.extend(
+                            accesses[&projection]
+                                .iter()
+                                .map(|&access| (projection, access)),
+                        );
+                    }
+                    Some(projection)
+                }
+                ObjectAccess::Write(index) if unknown.contains(&receiver) => {
+                    if let Some(name) = groups[index].0 {
+                        writes.any_receiver_named.insert(name.to_owned());
+                    } else {
+                        writes.any_receiver_unknown = true;
+                    }
+                    None
+                }
+                _ => None,
+            };
+            let first_access = accesses.entry(receiver).or_default().insert(access);
+            // A store on an opaque receiver may affect any object's matching property.
+            let opaque_store = match access {
+                ObjectAccess::Store(value)
+                    if unknown.contains(&receiver) && opaque_stores.insert(value) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            };
+            if !first_access && opaque_store.is_none() {
+                continue;
+            }
+            if first_access {
+                pending.extend(aliases.map(|source| (source, access)));
+                if let Some(projection) = self.projections.get(&receiver) {
+                    pending.push((
+                        projection.base,
+                        ObjectAccess::Read {
+                            projection: receiver,
+                            spread: false,
+                        },
+                    ));
+                    pending.extend(
+                        projected_values
+                            .get(&receiver)
+                            .into_iter()
+                            .flatten()
+                            .map(|&value| (value, access)),
+                    );
+                }
+                if let Some(projection) = read {
+                    pending.extend(self.spreads.get(&receiver).into_iter().flatten().map(
+                        |&source| {
+                            (
+                                source,
+                                ObjectAccess::Read {
+                                    projection,
+                                    spread: true,
+                                },
+                            )
+                        },
+                    ));
+                }
+            }
+
+            // Resume accesses when the base supplies a value for the projected
+            // property. Unknown keys can match any property.
+            let mut project = |projection, stored: StoredValue| {
+                remaining = remaining.checked_sub(1)?;
+                let property = self.projections[&projection].property;
+                if property.is_some() && stored.property.is_some() && property != stored.property {
+                    return Some(());
+                }
+                if projected_values
+                    .entry(projection)
+                    .or_default()
+                    .insert(stored.value)
+                {
+                    pending.extend(
+                        accesses[&projection]
+                            .iter()
+                            .map(|&access| (stored.value, access)),
+                    );
+                }
+                (pending.len() <= remaining).then_some(())
+            };
+            if let Some(value) = opaque_store {
+                for &projection in &active_projections {
+                    project(projection, value)?;
+                }
+            }
+            if !first_access {
+                continue;
+            }
+            match access {
+                ObjectAccess::Read { projection, .. } => {
+                    if active_projections.insert(projection) {
+                        for &value in &opaque_stores {
+                            project(projection, value)?;
+                        }
+                    }
+                    readers.entry(receiver).or_default().push(projection);
+                    for &value in self.contents.get(&receiver).into_iter().flatten() {
+                        project(projection, value)?;
+                    }
+                }
+                ObjectAccess::Store(value) => {
+                    self.contents.entry(receiver).or_default().push(value);
+                    for &projection in readers.get(&receiver).into_iter().flatten() {
+                        project(projection, value)?;
+                    }
+                }
+                ObjectAccess::Write(index) => {
+                    groups[index].1.insert(receiver);
+                }
+            }
+            if pending.len() > remaining {
+                return None;
+            }
+        }
+        // A known property value is only a lower bound when an opaque
+        // call could also have modified the same object through an alias.
+        let GlobalEscapes {
+            roots,
+            slots,
+            calls,
+        } = escapes;
+        if roots.is_empty() {
+            return Some(());
+        }
+        groups.retain(|(name, vars)| {
+            name.is_none_or(|key| loader_name(key).is_some() || slots.contains(key))
+                && vars.iter().any(|var| self.projections.contains_key(var))
+        });
+        if groups.is_empty() {
+            return Some(());
+        }
+        // Build the reverse graph once for all candidate files. Propagating
+        // from globals handles cycles and shared helper inputs in linear work.
+        let mut work: Vec<_> = roots.iter().map(|&(_, var)| var).collect();
+        let mut reverse = FxHashMap::<_, Vec<_>>::default();
+        let mut seen = FxHashSet::default();
+        let mut reaches_global = FxHashSet::default();
+        while let Some(var) = work.pop() {
+            remaining = remaining.checked_sub(1)?;
+            if !seen.insert(var) {
+                continue;
+            }
+            if globals.contains(&var) {
+                reaches_global.insert(var);
+                continue;
+            }
+            let values = sources(var)
+                .chain(
+                    self.contents
+                        .get(&var)
+                        .into_iter()
+                        .flatten()
+                        .map(|stored| stored.value),
+                )
+                .chain(self.spreads.get(&var).into_iter().flatten().copied())
+                .chain(projected_values.get(&var).into_iter().flatten().copied());
+            for value in values {
+                if work.len() >= remaining {
+                    return None;
+                }
+                reverse.entry(value).or_default().push(var);
+                work.push(value);
+            }
+        }
+        work.extend(reaches_global.iter().copied());
+        while let Some(var) = work.pop() {
+            for &parent in reverse.get(&var).into_iter().flatten() {
+                remaining = remaining.checked_sub(1)?;
+                if reaches_global.insert(parent) {
+                    work.push(parent);
+                }
+            }
+        }
+        // A shared receiver is exposed only by a call that also receives
+        // the global object. Unrelated calls in the same file stay separate.
+        for (range, receiver) in calls {
+            let args = &roots[range];
+            if args.iter().any(|(_, var)| reaches_global.contains(var)) {
+                work.extend(receiver);
+                work.extend(args.iter().map(|&(_, var)| var));
+            }
+        }
+        let escaped_files: FxHashSet<_> = roots
+            .into_iter()
+            .filter_map(|(unit, var)| reaches_global.contains(&var).then_some(unit))
+            .collect();
+        let mut exposed = FxHashSet::default();
+        while let Some(var) = work.pop() {
+            remaining = remaining.checked_sub(1)?;
+            if !exposed.insert(var) {
+                continue;
+            }
+            work.extend(
+                sources(var).chain(projected_values.get(&var).into_iter().flatten().copied()),
+            );
+            if work.len() > remaining {
+                return None;
+            }
+        }
+        // Replacing box.inner also invalidates reads of box.inner.g.
+        // Follow dependent reads only: the old value of inner can still
+        // be reached independently and was not itself passed to the call.
+        let mut affected = FxHashSet::default();
+        work.extend(exposed);
+        while let Some(base) = work.pop() {
+            if let Some(reads) = readers.remove(&base) {
+                remaining = remaining.checked_sub(reads.len())?;
+                work.extend(reads.into_iter().filter(|&read| affected.insert(read)));
+            }
+        }
+        if let Some(&global) = globals.iter().min() {
+            for (_, receivers) in groups {
+                if receivers.iter().any(|&var| {
+                    affected.contains(&var)
+                        || (self.projections.contains_key(&var)
+                            && !projected_values.contains_key(&var)
+                            && escaped_files.contains(&file(var)))
+                }) {
+                    receivers.insert(global);
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 pub(super) struct SpreadArguments {
@@ -342,13 +671,20 @@ impl CallableSources {
 }
 
 impl Inputs {
-    fn new(program: &trace_ir::Program, facts: &EcmaFacts, pending: &mut Pending) -> Self {
+    fn new(
+        program: &trace_ir::Program,
+        facts: &EcmaFacts,
+        pending: &mut Pending,
+        inherited_values: impl Iterator<Item = VarId>,
+    ) -> Option<Self> {
         let Pending {
             written,
             loads,
             unknown_returns,
             members,
             member_writes,
+            global_values,
+            global_slots,
             method_receivers,
             method_classes,
             constructions,
@@ -425,6 +761,27 @@ impl Inputs {
         let mut calls = Vec::new();
         let mut members = members.iter().peekable();
         let mut escaped = FxHashSet::default();
+        let mut escapes = GlobalEscapes::default();
+        let track_escapes = !global_values.is_empty() && !object_values.projections.is_empty();
+        if track_escapes {
+            escapes
+                .slots
+                .extend(global_slots.values().map(String::as_str));
+        }
+        if track_escapes && !base_values.is_empty() {
+            escapes
+                .roots
+                .extend(inherited_values.map(|var| (file(var), var)));
+            escapes.roots.extend(
+                object_values
+                    .stores
+                    .iter()
+                    .filter(|(receiver, _)| {
+                        implicit_receiver(*receiver) || object_symbols.contains_key(receiver)
+                    })
+                    .map(|(receiver, stored)| (file(*receiver), stored.value)),
+            );
+        }
         let mut uncertain_call_inputs = FxHashSet::default();
         let mut callable_actuals: Vec<_> = program
             .fn_returns
@@ -490,6 +847,42 @@ impl Inputs {
             } else {
                 Vec::new()
             };
+            if track_escapes
+                && (site.return_dst.is_none()
+                    || proven.is_none_or(|id| !program.symbols.function(id).is_defined))
+            {
+                let receiver = member
+                    .map(|m| m.receiver)
+                    .or_else(|| object_values.external_receivers.get(&index).copied());
+                let start = escapes.roots.len();
+                let actuals = site.var_args.iter().map(|&(_, var)| var).chain(
+                    spread
+                        .into_iter()
+                        .flat_map(|args| args.values.iter().copied()),
+                );
+                for var in actuals {
+                    escapes.roots.push((site.span.file, var));
+                }
+                // Before store propagation, contents holds fresh literal
+                // temporaries and rest parameters. Expand only the literal
+                // tree passed here, without following aliases to older values.
+                let mut next = start;
+                while next < escapes.roots.len() {
+                    let (_, arg) = escapes.roots[next];
+                    next += 1;
+                    if !rest_params.contains(&arg) {
+                        if let Some(values) = object_values.contents.get(&arg) {
+                            escapes
+                                .roots
+                                .extend(values.iter().map(|v| (site.span.file, v.value)));
+                        }
+                    }
+                }
+                let end = escapes.roots.len();
+                if start != end {
+                    escapes.calls.push((start..end, receiver));
+                }
+            }
             if !base_values.is_empty()
                 && proven.is_none_or(|id| !program.symbols.function(id).is_defined)
                 && (!site.var_args.is_empty() || spread.is_some_and(|args| !args.values.is_empty()))
@@ -518,7 +911,16 @@ impl Inputs {
                         .filter(|param| rest_params.contains(param));
                     for &(slot, actual) in &site.var_args {
                         if let Some(&param) = target.params.get(slot as usize).or(rest) {
-                            mutation_inputs.0.entry(param).or_default().push(actual);
+                            if rest == Some(&param) {
+                                object_values.contents.entry(param).or_default().push(
+                                    StoredValue {
+                                        property: None,
+                                        value: actual,
+                                    },
+                                );
+                            } else {
+                                mutation_inputs.0.entry(param).or_default().push(actual);
+                            }
                         }
                     }
                     if let Some(spread) = spread {
@@ -528,10 +930,23 @@ impl Inputs {
                         });
                         for &param in target.params.iter().skip(first_slot) {
                             if !spread.values.is_empty() {
-                                spread_inputs.entry(param).or_default().push(&spread.values);
+                                if rest == Some(&param) {
+                                    object_values.contents.entry(param).or_default().extend(
+                                        spread.values.iter().map(|&value| StoredValue {
+                                            property: None,
+                                            value,
+                                        }),
+                                    );
+                                } else {
+                                    spread_inputs.entry(param).or_default().push(&spread.values);
+                                }
                             }
                             if spread.unknown_elements {
-                                unknown_spread_params.insert(param);
+                                if rest == Some(&param) {
+                                    object_values.unknown_spreads.insert(param);
+                                } else {
+                                    unknown_spread_params.insert(param);
+                                }
                             }
                         }
                     }
@@ -563,14 +978,31 @@ impl Inputs {
                 }
             }
         }
-        inputs.mark_written_sources(
-            &mutation_inputs,
-            &this_receivers,
-            &spread_inputs,
-            &unknown_spread_params,
-            object_values,
+        // Keep expression-local temporaries for source attribution, but
+        // give every unshadowed globalThis read the same receiver origin.
+        let global_object = global_values.iter().copied().min();
+        let receiver_sources = |var| {
+            inputs
+                .sources_with(&mutation_inputs, var)
+                .chain(this_receivers.0.get(&var).into_iter().flatten())
+                .chain(
+                    spread_inputs
+                        .get(&var)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|slots| slots.iter()),
+                )
+                .copied()
+                .chain(global_object.filter(|&root| root != var && global_values.contains(&var)))
+        };
+        object_values.propagate(
+            receiver_sources,
+            unknown_spread_params,
             member_writes,
-        );
+            global_values,
+            escapes,
+            file,
+        )?;
 
         // These are possible bases, so keep every reachable class even when
         // the corresponding value cannot prove a unique receiver.
@@ -597,14 +1029,22 @@ impl Inputs {
                         bases.extend(spread.values.iter().copied());
                     }
                 }
-                bases.extend(object_values.projections.get(&var).copied());
+                bases.extend(object_values.projections.get(&var).map(|read| read.base));
+                bases.extend(
+                    object_values
+                        .spreads
+                        .get(&var)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
                 bases.extend(
                     object_values
                         .contents
                         .get(&var)
                         .into_iter()
                         .flatten()
-                        .copied(),
+                        .map(|stored| stored.value),
                 );
                 bases.extend(
                     spread_inputs
@@ -755,7 +1195,7 @@ impl Inputs {
                 inputs.add_returns(program, dst, target.id);
             }
         }
-        inputs
+        Some(inputs)
     }
 
     fn add_returns(&mut self, program: &trace_ir::Program, dst: VarId, id: FnId) {
@@ -830,73 +1270,6 @@ impl Inputs {
         // Recursion through `this` supplies no new receiver.
         if receiver != this_var {
             self.0.entry(this_var).or_default().push(receiver);
-        }
-    }
-
-    fn mark_written_sources(
-        &self,
-        mutation_inputs: &Self,
-        this_receivers: &Self,
-        spread_inputs: &FxHashMap<VarId, Vec<&[VarId]>>,
-        unknown_spread_params: &FxHashSet<VarId>,
-        object_values: &ObjectValues,
-        writes: &mut MemberWrites,
-    ) {
-        // A receiver proof checks each variable along its input paths. Marking
-        // the sources handles reads through other aliases without equating
-        // unrelated objects that happen to flow into a common variable.
-        for (property, vars) in writes
-            .named
-            .iter_mut()
-            .map(|(property, vars)| (Some(property.as_str()), vars))
-            .chain(std::iter::once((None, &mut writes.unknown)))
-        {
-            let mut pending: Vec<_> = vars.iter().map(|&var| (var, false)).collect();
-            let mut projected = FxHashSet::default();
-            while let Some((var, through_member)) = pending.pop() {
-                if unknown_spread_params.contains(&var) {
-                    // The iterable can supply any tracked object to this write.
-                    if let Some(property) = property {
-                        writes.any_receiver_named.insert(property.to_owned());
-                    } else {
-                        writes.any_receiver_unknown = true;
-                    }
-                    break;
-                }
-                let mut visit = |src, through_member| {
-                    let new = vars.insert(src);
-                    let unseen = if through_member {
-                        projected.insert(src)
-                    } else {
-                        new
-                    };
-                    if unseen {
-                        pending.push((src, through_member));
-                    }
-                };
-                if let Some(&base) = object_values.projections.get(&var) {
-                    visit(base, true);
-                }
-                // Only a nested receiver can refer to a contained object.
-                if through_member {
-                    for &src in object_values.contents.get(&var).into_iter().flatten() {
-                        visit(src, true);
-                    }
-                }
-                for &src in self
-                    .sources_with(mutation_inputs, var)
-                    .chain(this_receivers.0.get(&var).into_iter().flatten())
-                    .chain(
-                        spread_inputs
-                            .get(&var)
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|slots| slots.iter()),
-                    )
-                {
-                    visit(src, through_member);
-                }
-            }
         }
     }
 
@@ -1061,7 +1434,7 @@ impl Lowerer<'_> {
         }
         let receiver = evaluated.or_else(|| {
             let mut base = object;
-            // Compound writes may reach a member without a lowered receiver.
+            // Some indexed member reads already resolved a storage binding.
             while matches!(base.kind(), "member_expression" | "subscript_expression")
                 && self.value_storage(base).is_none()
             {
@@ -1217,14 +1590,43 @@ impl Lowerer<'_> {
     pub(super) fn resolve_interop(&mut self) {
         let mut pending = std::mem::take(&mut self.interop);
         pending.written.extend(pending.unknown_values.drain());
+        // A skipped subtree can replace a process-wide loader or mutate an
+        // alias in another module. Keep ordinary dispatch through the fallbacks.
+        let complete = self.limited_units.is_empty();
         pending.loads.retain(|_, load| {
-            !pending.loader_writes.contains(&Some(load.loader))
+            complete
+                && !pending.loader_writes.contains(&Some(load.loader))
                 && !pending.loader_writes.contains(&None)
         });
+        let inherited_values = self
+            .static_fields
+            .iter()
+            .flat_map(|fields| fields.values().copied())
+            .chain(
+                self.getters
+                    .iter()
+                    .flat_map(|id| self.program.fn_returns.get(id).into_iter().flatten())
+                    .filter_map(|ret| match *ret {
+                        ReturnFlow::Copy { src } => Some(src),
+                        _ => None,
+                    }),
+            );
         let inputs = if pending.loads.is_empty() {
             Inputs::default()
+        } else if let Some(inputs) =
+            Inputs::new(self.program, self.facts, &mut pending, inherited_values)
+        {
+            inputs
         } else {
-            Inputs::new(self.program, self.facts, &mut pending)
+            pending.loads.clear();
+            self.program.diagnostics.push(trace_ir::Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                file: None,
+                line: 0,
+                message: "ECMA receiver provenance work limit reached; loader-derived NAPI evidence omitted".into(),
+                stage: "ecma".into(),
+            });
+            Inputs::default()
         };
         let Pending {
             mut loads,
@@ -1238,13 +1640,11 @@ impl Lowerer<'_> {
         } = pending;
         // Writes through copies of globalThis can replace loaders and slots.
         let mut clobbered = FxHashMap::default();
-        let global_files: FxHashSet<_> = global_values
-            .iter()
-            .map(|&var| self.program.symbols.variable(var).span.file)
-            .collect();
+        // A receiver that could not be modeled blocks member matches in its
+        // own file. Treating it as a process-wide loader write also requires
+        // evidence that the written receiver can hold the global object.
         let unknown_global_write = member_writes.any_receiver_unknown
-            || !member_writes.unknown.is_disjoint(&global_values)
-            || !member_writes.unresolved_unknown.is_disjoint(&global_files);
+            || !member_writes.unknown.is_disjoint(&global_values);
         let mut replaced_global = |property| {
             unknown_global_write
                 || member_writes.any_receiver_named.contains(property)
@@ -1253,10 +1653,6 @@ impl Lowerer<'_> {
                         .named
                         .get(property)
                         .is_some_and(|receivers| !receivers.is_disjoint(&global_values))
-                        || member_writes
-                            .unresolved_named
-                            .get(property)
-                            .is_some_and(|files| !files.is_disjoint(&global_files))
                 })
         };
         if !global_values.is_empty()

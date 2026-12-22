@@ -77,6 +77,8 @@ The pinned `tree-sitter-arkts` 0.3.0 grammar parses `.js`, `.ts`, `.ets`, and `.
 
 Invalid UTF-8 is decoded with replacement characters and reported at the first affected line. Other files in the same run are still analyzed.
 
+The lowerer walks unary chains, left-associative binary chains, nested call receivers, and `else if` chains without consuming stack for each syntax node in the chain. Long callee expressions use a source-relative range and a short suffix to avoid storing every growing prefix in a chain. Other recursive statement and expression lowering has a depth limit. When a module reaches the limit, Trace reports the first affected source line and continues outside the omitted subtree.
+
 ArkTS discovery records a leading `package` header and masks it with offset-preserving whitespace for parsing. The package supplies ANI owner identity. Source paths identify individual modules and relative imports. If the initial tree contains errors, it can identify `native` declaration tokens in function and method modifier positions and replace them with spaces before reparsing. The byte width stays the same and the collector retains the modifier ranges, including when a comment separates `native` from the declaration. Ordinary identifiers, property accesses and literal text keep their original spelling. Exported source lines and character columns are one-based. Diagnostics aggregate parser recovery nodes by file and identify the first affected line. Syntax trees are dropped after declaration collection. The receiver preparation pass
 reparses each module with top-level class expressions once. Module initializers
 then run across all modules before registered bodies are lowered. Each pass
@@ -103,7 +105,7 @@ Type-only imports and re-exports preserve source and declaration identity. A typ
 | Classes | Explicit instance constructors, instance and static methods, getter return values and callable static fields. Block-local declarations are bound before any bodies in the block are lowered. Class expressions can be constructed directly and carry their class identity into initialized variables. The identity of an imported class expression binding is available before any module body is lowered. A named expression's name is visible inside the class. Superclass expressions, computed keys, static fields and static blocks are evaluated at the declaration or expression. Member lookup uses lexical `this` in arrows and receiver hints from simple annotations or construction. Conflicting receiver hints leave member calls unresolved. |
 | Callable values | Local and logical assignments, writable JavaScript function bindings, captures, zero-based positional arguments, explicit returns, expression-bodied arrows and conditional value joins feed flow-insensitive propagation. Switch case declarations share a scope. Named function expressions have a private self-binding. Lexical loop targets shadow outer bindings, and `for...of` can propagate callable array literal elements. |
 | External calls | An unresolved named call can have an external placeholder. Unknown indirect values can leave a call site without an edge. |
-| ArkUI | The default `UiMode::Methods` indexes component methods and closures found in `build()`. `UiMode::Skip` omits component methods. Builder and modifier calls inside `build()` are outside the graph. |
+| ArkUI | The default `UiMode::Methods` indexes component methods, field initializers and closures found in `build()`. Field initializer calls are attributed to the module initializer in the absence of a modeled component construction. `UiMode::Skip` omits component methods and initializers. Builder and modifier calls inside `build()` are outside the graph. |
 
 The graph is best effort. It unions tracked values across assignments and branches. Coverage is limited by the binding and value model, including destructuring, default/rest/spread argument semantics, computed or mutable properties, type narrowing, inherited dispatch, and dynamic rebinding of `this`. An implicit constructor currently contributes no constructor edge. Async functions and `await` can contain ordinary calls. Promise continuation and task scheduling edges require runtime models.
 
@@ -198,9 +200,26 @@ existing language-local format.
   pass considers indexed `Module_BindNativeFunctions`, `Namespace_BindNativeFunctions`,
   `Class_BindNativeMethods` and `Class_BindStaticNativeMethods` calls. It
   looks for the corresponding preceding `FindModule`, `FindNamespace`, or `FindClass` on the same
-  receiver and handle. The owner may be a literal, a same-file indexed
-  `constexpr` string or a local initialized from a literal with no intervening
-  uses or mutations.
+  receiver and handle. The owner may be a literal, an indexed `constexpr`
+  string in the TU or a consistently configured included header, or a local
+  pointer initialized from a literal with no intervening uses or mutations.
+  This includes pointers deduced with `auto`. A configured TU or a
+  consistently configured header can also supply an immutable character array
+  initialized from a literal. The TU admits file-static
+  string pointers when the source and index show no writes or address escape,
+  including escapes through an indexed reference return. Indexed writes use
+  the variable's identity. Source checks recognize shadowing through reference and
+  parenthesized declarators as well as ordinary member assignments. Qualified
+  writes use indexed bindings from the enclosing namespaces outward. Reference
+  defaults, constructor member initializers and aggregate elements can also
+  expose the pointer. Passing a file-static owner pointer to a call counts
+  as an escape unless every indexed target proves that the argument is
+  passed by value. Indirect calls and calls with unavailable parameter
+  evidence leave the owner unresolved.
+  The owner literal is tied to the indexed declaration's full source position.
+  A qualified owner argument must agree with the indexed binding.
+  For lookups in header macros, the invocation site determines whether
+  the owner is local to the invoking file.
 - The normal path uses a lookup in the binder function. Two bounded helper
   forms are also supported within one translation unit. A direct helper
   may receive the environment and handle as parameters. Every observed
@@ -225,15 +244,59 @@ existing language-local format.
   and verifies recursively that by-value members can be copied trivially.
   The initializer can use `std::array {...}`. Entries use
   `ani_native_function` with a literal member name, a literal signature
-  (including adjacent C++ strings) or `nullptr`, and a named C++ implementation. The C/C++ index
+  (including adjacent C++ strings) or `nullptr`, and a named C++ implementation.
+  A signature may also name a preceding file-scope `const` or `constexpr`
+  character array with a literal initializer. The unqualified name must occur
+  only at its declaration and in ANI signature slots in the configured TU.
+  The C/C++ index
   supplies the preprocessed tokens and their original source positions for
   the registrar's translation unit. ANI resolves the expanded implementation
   spelling in the lexical scope of the table initializer within the binder's
-  link target. For a file-scope table the indexed `data()` receiver must point
+  link target. When distinct TUs define the same native signature and no
+  image scope separates them, the registrar's own strong definition takes
+  precedence. This does not select between different C++ overloads. For a
+  file-scope table the indexed `data()` receiver must point
   to that declaration. Binder macros use
   the indexed expansion site, and table entries keep their source position.
   A variable that shadows the implementation at the entry or a conflicting
-  source variant leaves the bridge unresolved.
+  source variant leaves the bridge unresolved. A template-id can point to the
+  unique indexed function template body. An entry with a known member name
+  and an unsupported signature or implementation produces its own diagnostic.
+  It does not suppress entries for other members.
+- The OpenHarmony `Exports` registry adapter follows parameterless,
+  constructor-attributed `GetInstance()->AddMethod` producers through the
+  shared registry and the `ani_native_function` vector to
+  `Class_BindNativeMethods`. It recognizes the
+  module-to-class initializer map and the converter tests' fixed class lookup.
+  Registration enumerates all module keys and fails if any produced module
+  lacks a nonempty class name in the map. The fixed lookup consumes only
+  its selected module.
+  Module keys, member names, and class owners can use adjacent C++ string
+  literals.
+  Both the literal registration arguments and the binder's data path must be
+  visible in configured C++ source. Producers must be in the binder's link
+  target, or under its source directory in a bare-tree analysis. Its indexed
+  `GetInstance` and `AddMethod` calls must reach the validated registry
+  definitions. The adapter checks that the `AddMethod` definition takes
+  `module`, `name`, and `impl` in that order before interpreting producer
+  arguments. The constructor prefix through registration must match the
+  supported environment setup and lookup statements. Accesses to
+  `implementations_` outside the validated registry methods leave the registry
+  unresolved. `GetMethods` must return a const lvalue reference, and the
+  adapter checks configured field users in scope even when they do not call
+  the singleton getter. It checks every configured variant for field use,
+  ignoring declarations and accesses to a separate class's own field.
+  For out-of-line methods, the qualified owner resolved in the enclosing
+  namespace must have that field in its indexed layout before the adapter
+  ignores an implicit or explicit `this` access.
+  Indexed users of the getter require configured
+  source evidence. Each producer
+  is indexed by its initializer and expansion position, including macro calls
+  that register several members at one location. The registration site is the
+  producer's expansion position. An indexed call that can reach `AddMethod`
+  without a verified producer leaves its module and member unresolved. If the
+  call has no recoverable key, that registry's matches stay unresolved. Other
+  registry implementations need their own evidence path.
 - ArkTS matching uses the owner, member name and binding kind. Module
   registrations select top-level functions. A declared package qualifies
   a class or namespace owner and its filename- and path-qualified forms.
@@ -241,9 +304,18 @@ existing language-local format.
   The module path excludes the full source or declaration suffix, including
   `.d.ets` and `.d.ats`. Runtime descriptor lookup uses the same path.
   Without a package, the matcher recognizes the same source forms directly.
-  A unique native declaration and a unique C++
-  implementation are required. The signature is kept as provenance. ABI and overload
-  matching are later work.
+  A nearby `arktsconfig.json` can add an owner qualified by its
+  `compilerOptions.package` and `rootDir`. The equivalent CMake
+  `arktsconfig.in.json` works when `rootDir` is equal to or below
+  `${CMAKE_CURRENT_SOURCE_DIR}`. Source package declarations take precedence.
+  An ANI namespace owner ending in `.ETSGLOBAL` can address the corresponding
+  module's top-level native declarations.
+  ANI `<ctor>` entries match ArkTS native constructors. A unique native
+  declaration and a unique C++ implementation are required. When there are
+  several ArkTS declarations for one member, a structurally valid descriptor
+  can select a unique declaration by parameter count. Fixed arrays must contain
+  exactly one element type. Same-arity overloads still require
+  type matching. The signature is kept as provenance.
 - Catalog schema version 3 adds `language_bridges`, `bridge_sites` and
   `bridge_diagnostics`. The catalog records selected passes in
   `analysis_run.options_json.bridge_passes`. Competing registrations or ambiguous endpoints
@@ -306,6 +378,7 @@ The initial pass uses these forms:
   including writes in default parameters of functions and closures, even in
   a different module. Writes can use an
   unshadowed identifier, `globalThis`, or a tracked copy of the global object.
+  Unshadowed `globalThis` reads share one receiver identity across modules.
   The straight-line
   `globalThis` slot model accepts a single assignment before use in the same
   function and rejects competing writes, including writes through tracked copies
@@ -320,8 +393,34 @@ The initial pass uses these forms:
   slot assignment. Both forms of loading use the
   loader-write facts collected during normal lowering, including from modules
   without literal loads. A write to an unknown `globalThis` property can affect
-  every loader. In files that read `globalThis`, writes through unmodeled
-  receivers can also invalidate a matching loader or slot.
+  every loader. Unmodeled receiver writes can block member matches in their
+  own file. Whole-project loader invalidation uses writes to the global object
+  or receiver provenance that can reach it. The mutation check follows values
+  stored on a receiver, including `globalThis` stored by an object or array
+  literal or a later assignment. A member store follows receiver copies,
+  possible helper arguments and tracked member projections. Both stores and
+  write invalidation follow the requested property through tracked object
+  spreads and skip mismatched known property names. A projection is uncertain
+  when it has no known value or an unmodeled call received its base as an
+  argument or receiver. For a projection without a known value, the check
+  considers global escapes in the same file. For shared objects it matches
+  each opaque call or constructor with its own arguments and receiver.
+  If an argument can reach the global object, the check follows the receiver,
+  other arguments and values within object and array literals passed to that
+  call. It follows their aliases and dependent property reads across modules.
+  Replacing `box.inner` can therefore make a write through `box.inner.g` a
+  possible loader replacement.
+  In programs with inheritance, the check also considers stores on implicit
+  receivers and class objects, static fields and getter returns.
+  The escape check shares reachability across files and
+  considers only writes to loader names, tracked slots or unknown keys. Compound
+  assignments and updates use the receiver evaluated for the member read or recover
+  its indexed class or namespace identity. If depth-limited lowering
+  omits any subtree, Trace withholds loader-derived bridge evidence across the
+  project and retains ordinary call lowering and explicit import evidence. The
+  same fallback applies when receiver provenance propagation exhausts its work
+  budget. Property comparisons count toward that budget. A store through an
+  unknown spread can supply its value to any matching property projection.
 - For local loads the frontend defers member calls on value bindings in candidate
   files until their bodies are lowered. It follows copies, indexed actual
   arguments and returned variables within a file containing a load. The pass

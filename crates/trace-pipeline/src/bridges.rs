@@ -116,6 +116,8 @@ pub(crate) struct AniDeclaration {
     pub(crate) member: String,
     pub(crate) owners: Vec<String>,
     pub(crate) kinds: Vec<AniBinding>,
+    #[serde(default)]
+    pub(crate) arity: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -164,15 +166,64 @@ fn link_ani(registrations: &AniRegistrations, declarations: &[AniDeclaration]) -
             .and_then(|name| name.strip_suffix(';'))
             .unwrap_or(&entry.owner)
             .replace('/', ".");
-        let Some(found) = indexed.get(&(entry.binding, owner.as_str(), entry.member.as_str()))
-        else {
+        let member = entry.member.as_str();
+        let found = indexed.get(&(entry.binding, owner.as_str(), member));
+        // ArkTS places top-level definitions in the module's ETSGLOBAL class.
+        // A runtime namespace lookup can bind that class by its full name.
+        let module_globals = (entry.binding == AniBinding::Namespace)
+            .then(|| owner.strip_suffix(".ETSGLOBAL"))
+            .flatten()
+            .and_then(|module| indexed.get(&(AniBinding::Module, module, member)));
+        let found = match (found, module_globals) {
+            (Some(namespace), Some(globals))
+                if !namespace
+                    .iter()
+                    .map(|decl| decl.function)
+                    .eq(globals.iter().map(|decl| decl.function)) =>
+            {
+                unresolved.extend(namespace.iter().chain(globals).map(|decl| decl.function));
+                links.diagnostics.push(format!(
+                    "ambiguous ArkTS native declaration {}.{}",
+                    entry.owner, entry.member
+                ));
+                continue;
+            }
+            (matches, globals) => matches.or(globals),
+        };
+        let Some(found) = found else {
             links.diagnostics.push(format!(
                 "no ArkTS native declaration for {}.{}",
                 entry.owner, entry.member
             ));
             continue;
         };
-        let [declaration] = found.as_slice() else {
+        let declaration = match found.as_slice() {
+            [declaration] => Some(*declaration),
+            _ if found.iter().all(|declaration| declaration.arity.is_some()) => entry
+                .signature
+                .as_deref()
+                .and_then(ani_arity)
+                .and_then(|arity| {
+                    let mut candidates = found
+                        .iter()
+                        .copied()
+                        .filter(|decl| decl.arity == Some(arity));
+                    candidates.next().filter(|_| candidates.next().is_none())
+                }),
+            _ => None,
+        };
+        let Some(declaration) = declaration else {
+            let arity = entry.signature.as_deref().and_then(ani_arity);
+            unresolved.extend(
+                found
+                    .iter()
+                    .filter(|decl| {
+                        arity
+                            .zip(decl.arity)
+                            .is_none_or(|(expected, actual)| expected == actual)
+                    })
+                    .map(|decl| decl.function),
+            );
             links.diagnostics.push(format!(
                 "ambiguous ArkTS native declaration {}.{}",
                 entry.owner, entry.member
@@ -244,6 +295,61 @@ fn link_ani(registrations: &AniRegistrations, declarations: &[AniDeclaration]) -
     links.diagnostics.sort();
     links.diagnostics.dedup();
     links
+}
+
+/// Count top-level ANI descriptor types. Object, enum, array, and union
+/// bodies belong to a single type, even when they contain nested descriptors.
+fn ani_arity(signature: &str) -> Option<usize> {
+    fn descriptor(rest: &mut &str, depth: usize) -> Option<()> {
+        if depth == 64 {
+            return None;
+        }
+        let kind = *rest.as_bytes().first()?;
+        if !kind.is_ascii() {
+            return None;
+        }
+        *rest = &rest[1..];
+        match kind {
+            b'z' | b'c' | b'b' | b's' | b'i' | b'l' | b'f' | b'd' | b'Y' | b'N' | b'U' => {}
+            b'A' => {
+                *rest = rest.strip_prefix('{')?;
+                descriptor(rest, depth + 1)?;
+                *rest = rest.strip_prefix('}')?;
+            }
+            b'X' => {
+                *rest = rest.strip_prefix('{')?;
+                descriptor(rest, depth + 1)?;
+                while !rest.starts_with('}') {
+                    descriptor(rest, depth + 1)?;
+                }
+                *rest = &rest[1..];
+            }
+            b'C' | b'E' => {
+                let (name, tail) = rest.strip_prefix('{')?.split_once('}')?;
+                if name.split('.').any(str::is_empty)
+                    || name
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || "{/:;".contains(c))
+                {
+                    return None;
+                }
+                *rest = tail;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    fn types(mut rest: &str) -> Option<usize> {
+        let mut count = 0;
+        while !rest.is_empty() {
+            descriptor(&mut rest, 0)?;
+            count += 1;
+        }
+        Some(count)
+    }
+    let (args, result) = signature.split_once(':')?;
+    (types(result)? <= 1).then_some(())?;
+    types(args)
 }
 
 #[derive(Debug)]
@@ -367,6 +473,24 @@ fn link_napi(registrations: &NapiRegistrations, members: &[NapiMember]) -> NapiL
 mod tests {
     use super::*;
     use trace_ir::FileId;
+
+    #[test]
+    fn ani_overload_arity_requires_complete_nested_descriptors() {
+        assert_eq!(
+            ani_arity("X{A{C{std.core.String}}E{demo.Kind}}i:A{A{i}}"),
+            Some(2)
+        );
+        for invalid in [
+            "A{ii}:i",
+            "X{A{ii}i}:i",
+            "C{{demo.Class}}:i",
+            "X{}:i",
+            "i:A{ii}",
+            "i:ii",
+        ] {
+            assert_eq!(ani_arity(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn napi_coverage_counts_distinct_managed_function_ids() {

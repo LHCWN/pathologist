@@ -20,6 +20,11 @@ use trace_ir::{
 };
 use tree_sitter::{Node, Parser};
 
+// A long chain can traverse several lowering routines for every syntax node.
+// Keep the recursive path bounded even on a test thread's stack.
+const MAX_LOWERING_DEPTH: usize = 96;
+const MAX_CALLEE_TEXT_BYTES: usize = 512;
+
 pub(crate) fn build_program(root: &Path, opts: &EcmaOptions) -> Result<EcmaOutput, String> {
     let root = trace_ir::canonicalize(root);
     if !root.exists() {
@@ -318,6 +323,8 @@ struct Lowerer<'a> {
     var_class: FxHashMap<VarId, Option<ReceiverClass>>,
     interop: interop::Pending,
     lowered: FxHashSet<FnId>,
+    lowering_depth: usize,
+    limited_units: FxHashSet<usize>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -362,6 +369,8 @@ impl<'a> Lowerer<'a> {
             var_class: FxHashMap::default(),
             interop,
             lowered: FxHashSet::default(),
+            lowering_depth: 0,
+            limited_units: FxHashSet::default(),
         }
     }
 
@@ -1197,6 +1206,26 @@ impl<'a> Lowerer<'a> {
                 _ => {}
             }
         }
+        if class.kind() == "struct_declaration" {
+            // Components are constructed by ArkUI. Index their initializers
+            // even when there is no explicit constructor body to visit.
+            self.static_this = false;
+            self.this_var = None;
+            for member in body.named_children(&mut body.walk()) {
+                if member.kind() == "public_field_definition"
+                    && !member
+                        .children(&mut member.walk())
+                        .any(|child| child.kind() == "static")
+                {
+                    if let Some(value) = member
+                        .child_by_field_name("value")
+                        .filter(|value| !is_closure(value.kind()))
+                    {
+                        self.expr(value);
+                    }
+                }
+            }
+        }
         self.static_this = previous_static;
         self.current_class = previous_class;
         self.this_var = previous_this;
@@ -1401,6 +1430,31 @@ impl<'a> Lowerer<'a> {
     }
 
     fn statement(&mut self, node: Node<'_>) {
+        if self.enter_lowering(node) {
+            self.lower_statement(node);
+            self.lowering_depth -= 1;
+        }
+    }
+
+    fn enter_lowering(&mut self, node: Node<'_>) -> bool {
+        if self.lowering_depth < MAX_LOWERING_DEPTH {
+            self.lowering_depth += 1;
+            return true;
+        }
+        if self.limited_units.insert(self.current_unit) {
+            let span = self.span(node);
+            self.program.diagnostics.push(trace_ir::Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                file: Some(span.file),
+                line: span.line,
+                message: "ECMA lowering depth limit reached; nested code omitted".into(),
+                stage: "ecma".into(),
+            });
+        }
+        false
+    }
+
+    fn lower_statement(&mut self, node: Node<'_>) {
         match node.kind() {
             "for_in_statement" => self.for_in(node),
             "statement_block" | "for_statement" | "switch_body" => {
@@ -1420,9 +1474,9 @@ impl<'a> Lowerer<'a> {
                     self.interop.unknown_returns.insert(self.current_fn);
                 }
             }
-            "if_statement" | "else_clause" | "try_statement" | "finally_clause"
-            | "while_statement" | "do_statement" | "switch_statement" | "switch_case"
-            | "switch_default" | "labeled_statement" => {
+            "if_statement" | "else_clause" => self.if_statement(node),
+            "try_statement" | "finally_clause" | "while_statement" | "do_statement"
+            | "switch_statement" | "switch_case" | "switch_default" | "labeled_statement" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.statement(child);
@@ -1432,6 +1486,29 @@ impl<'a> Lowerer<'a> {
             "function_declaration" | "generator_function_declaration" => self.nested_function(node),
             _ => {
                 self.expr(node);
+            }
+        }
+    }
+
+    fn if_statement(&mut self, node: Node<'_>) {
+        // An else-if chain is nested syntax without a new lexical scope.
+        let mut cursor = node.walk();
+        loop {
+            let branch = cursor.node();
+            if matches!(branch.kind(), "if_statement" | "else_clause") {
+                if cursor.goto_first_child() {
+                    continue;
+                }
+            } else if branch.is_named() {
+                self.statement(branch);
+            }
+            if branch == node {
+                return;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() || cursor.node() == node {
+                    return;
+                }
             }
         }
     }
@@ -1783,6 +1860,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, node: Node<'_>) -> Option<VarId> {
+        if !self.enter_lowering(node) {
+            return None;
+        }
+        let result = self.lower_expr(node);
+        self.lowering_depth -= 1;
+        result
+    }
+
+    fn lower_expr(&mut self, node: Node<'_>) -> Option<VarId> {
         match node.kind() {
             "class_declaration" | "class" | "abstract_class_declaration" | "struct_declaration" => {
                 self.lower_local_class(node)
@@ -1840,43 +1926,42 @@ impl<'a> Lowerer<'a> {
                 self.assignment(node, true)
             }
             "augmented_assignment_expression" | "update_expression" => {
-                if let Some(operand) = node
+                let operand = node
                     .child_by_field_name("left")
-                    .or_else(|| node.child_by_field_name("argument"))
-                {
-                    self.record_local_write(operand, None);
-                }
+                    .or_else(|| node.child_by_field_name("argument"));
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.expr(child);
+                    if Some(child) == operand {
+                        let (target, receiver) = self.read_write_operand(child);
+                        self.record_local_write(target, receiver);
+                    } else {
+                        self.expr(child);
+                    }
                 }
                 None
             }
-            "unary_expression"
-                if node
-                    .child_by_field_name("operator")
-                    .is_some_and(|op| op.kind() == "delete") =>
-            {
-                if let Some(argument) = node.child_by_field_name("argument") {
-                    self.record_local_write(argument, None);
-                    self.expr(argument);
+            "unary_expression" => {
+                let mut unary = node;
+                while unary.kind() == "unary_expression" {
+                    let argument = unary.child_by_field_name("argument")?;
+                    if unary
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| op.kind() == "delete")
+                    {
+                        let target = unwrap_value(argument);
+                        if matches!(target.kind(), "member_expression" | "subscript_expression") {
+                            let receiver = self.member_assignment_receiver(target);
+                            self.record_local_write(target, receiver);
+                            return None;
+                        }
+                        self.record_local_write(target, None);
+                    }
+                    unary = argument;
                 }
+                self.expr(unary);
                 None
             }
-            "binary_expression" => {
-                let operator = node.child_by_field_name("operator").map(|node| node.kind());
-                let left = node
-                    .child_by_field_name("left")
-                    .and_then(|child| self.expr(child));
-                let right = node
-                    .child_by_field_name("right")
-                    .and_then(|child| self.expr(child));
-                if matches!(operator, Some("||" | "??" | "&&")) {
-                    self.join_values(node, left, right)
-                } else {
-                    None
-                }
-            }
+            "binary_expression" => self.binary_expression(node),
             "ternary_expression" => {
                 if let Some(condition) = node.child_by_field_name("condition") {
                     self.expr(condition);
@@ -1897,13 +1982,9 @@ impl<'a> Lowerer<'a> {
                 }
                 result
             }
-            "object" if self.interop.track_writes => self.object_value(node),
+            "object" | "array" if self.interop.track_writes => Some(self.object_value(node)),
             "subscript_expression" if self.interop.track_writes => {
-                if let Some(value) = self.read_storage(node).or_else(|| self.member_object(node)) {
-                    return Some(value);
-                }
-                let receiver = self.member_assignment_receiver(node)?;
-                Some(self.member_projection(node, receiver))
+                self.read_subscript(node, &mut None)
             }
             _ => {
                 let mut cursor = node.walk();
@@ -1915,35 +1996,67 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn object_value(&mut self, node: Node<'_>) -> Option<VarId> {
+    fn object_value(&mut self, node: Node<'_>) -> VarId {
         let mut values = Vec::new();
+        let mut spreads = Vec::new();
+        let mut unknown_spread = false;
         for child in node.named_children(&mut node.walk()) {
-            let value = match child.kind() {
+            let (value, name) = match child.kind() {
                 "pair" => {
-                    if let Some(key) = child.child_by_field_name("key") {
+                    let name = child.child_by_field_name("key").and_then(|key| {
                         self.expr(key);
-                    }
-                    child
+                        let text = self.text(key);
+                        match key.kind() {
+                            "property_identifier" => Some(text),
+                            "string" => Some(text.get(1..text.len().checked_sub(1)?)?.into()),
+                            _ => None,
+                        }
+                    });
+                    let value = child
                         .child_by_field_name("value")
-                        .and_then(|value| self.expr(value))
+                        .and_then(|value| self.expr(value));
+                    (value, name)
                 }
-                "shorthand_property_identifier" => self.identifier_value(child),
-                "spread_element" => first_expression(child).and_then(|value| self.expr(value)),
-                _ => self.expr(child),
+                "shorthand_property_identifier" => {
+                    (self.identifier_value(child), Some(self.text(child)))
+                }
+                "spread_element" => {
+                    if let Some(source) = first_expression(child).and_then(|value| self.expr(value))
+                    {
+                        spreads.push(source);
+                    } else {
+                        unknown_spread = true;
+                    }
+                    continue;
+                }
+                _ => (self.expr(child), None),
             };
-            values.extend(value);
-        }
-        if values.is_empty() {
-            return None;
+            if let Some(value) = value {
+                let name = name.filter(|name| name != "__proto__" && !name.contains('\\'));
+                values.push(self.interop.object_values.stored_value(value, name));
+            }
         }
         let var = self.temp(node, TempKind::Ret);
-        self.interop.object_values.contents.insert(var, values);
-        Some(var)
+        // Empty literals still have an identity when reached through an alias.
+        let objects = &mut self.interop.object_values;
+        objects.contents.insert(var, values);
+        if !spreads.is_empty() {
+            objects.spreads.insert(var, spreads);
+        }
+        if unknown_spread {
+            objects.unknown_spreads.insert(var);
+        }
+        var
     }
 
     fn member_projection(&mut self, node: Node<'_>, base: VarId) -> VarId {
         let var = self.temp(node, TempKind::Ret);
-        self.interop.object_values.projections.insert(var, base);
+        let name = self
+            .member_write_name(node)
+            .filter(|name| !name.contains('\\'));
+        self.interop
+            .object_values
+            .record_projection(var, base, name);
         var
     }
 
@@ -1971,6 +2084,32 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn binary_expression(&mut self, node: Node<'_>) -> Option<VarId> {
+        // Left-associative chains put the first operand at the bottom of the
+        // syntax tree. Visit it first and retain the order of the right operands.
+        let mut outer = Vec::new();
+        let mut current = node;
+        let mut left = current.child_by_field_name("left");
+        while let Some(inner) = left.filter(|child| child.kind() == "binary_expression") {
+            outer.push(current);
+            current = inner;
+            left = current.child_by_field_name("left");
+        }
+        let mut value = left.and_then(|child| self.expr(child));
+        for expression in std::iter::once(current).chain(outer.into_iter().rev()) {
+            let right = expression
+                .child_by_field_name("right")
+                .and_then(|child| self.expr(child));
+            let operator = expression.child_by_field_name("operator");
+            value = if operator.is_some_and(|op| matches!(op.kind(), "||" | "??" | "&&")) {
+                self.join_values(expression, value, right)
+            } else {
+                None
+            };
+        }
+        value
+    }
+
     fn assignment(&mut self, node: Node<'_>, logical: bool) -> Option<VarId> {
         let left = node.child_by_field_name("left")?;
         if self.interop.track_writes && matches!(left.kind(), "array_pattern" | "object_pattern") {
@@ -1981,6 +2120,7 @@ impl<'a> Lowerer<'a> {
             return value;
         }
         let mut receiver = None;
+        let mut left_target = left;
         let dst = if left.kind() == "identifier" {
             self.lookup(&self.text(left))
                 .and_then(|binding| binding.variable())
@@ -1988,7 +2128,7 @@ impl<'a> Lowerer<'a> {
             receiver = self.member_assignment_receiver(left);
             None
         } else {
-            self.expr(left);
+            (left_target, receiver) = self.read_write_operand(left);
             None
         };
         let right = node.child_by_field_name("right");
@@ -1998,7 +2138,16 @@ impl<'a> Lowerer<'a> {
         {
             self.record_global_loader(node, left, src);
         }
-        self.record_local_write(left, receiver);
+        if self.interop.track_writes {
+            if let (Some(base), Some(value)) = (receiver, src) {
+                let name = self
+                    .member_write_name(left_target)
+                    .filter(|name| !name.contains('\\'));
+                let stored = self.interop.object_values.stored_value(value, name);
+                self.interop.object_values.stores.push((base, stored));
+            }
+        }
+        self.record_local_write(left_target, receiver);
         if let (Some(dst), Some(src)) = (dst, src) {
             if dst != src {
                 self.copy_value(dst, src);
@@ -2009,6 +2158,39 @@ impl<'a> Lowerer<'a> {
         } else {
             src
         }
+    }
+
+    // Compound writes read the member and write to the same evaluated receiver.
+    fn read_write_operand<'tree>(&mut self, target: Node<'tree>) -> (Node<'tree>, Option<VarId>) {
+        let target = unwrap_value(target);
+        let mut receiver = None;
+        match target.kind() {
+            "member_expression" if self.interop.track_writes => {
+                self.read_member_with_receiver(target, false, &mut receiver);
+            }
+            "subscript_expression" if self.interop.track_writes => {
+                self.read_subscript(target, &mut receiver);
+            }
+            _ => {
+                self.expr(target);
+            }
+        }
+        // Indexed reads can resolve a field or nested class without evaluating
+        // its base. Recover the class or namespace identity without a second read.
+        if self.interop.track_writes && receiver.is_none() {
+            receiver = target
+                .child_by_field_name("object")
+                .and_then(|object| self.member_object(object));
+        }
+        (target, receiver)
+    }
+
+    fn read_subscript(&mut self, node: Node<'_>, receiver: &mut Option<VarId>) -> Option<VarId> {
+        if let Some(value) = self.read_storage(node).or_else(|| self.member_object(node)) {
+            return Some(value);
+        }
+        *receiver = self.member_assignment_receiver(node);
+        Some(self.member_projection(node, (*receiver)?))
     }
 
     fn member_assignment_receiver(&mut self, target: Node<'_>) -> Option<VarId> {
@@ -2054,8 +2236,44 @@ impl<'a> Lowerer<'a> {
     }
 
     fn call(&mut self, node: Node<'_>) -> Option<VarId> {
-        let function = node.child_by_field_name("function")?;
+        // Evaluate a call used immediately as a callee or receiver before
+        // its containing call. Walking that spine keeps fluent chains on the heap.
+        let mut chain = Vec::new();
+        let mut inner = node;
+        let mut function = inner.child_by_field_name("function")?;
+        loop {
+            let expression = unwrap_value(function);
+            let receiver = expression
+                .child_by_field_name("object")
+                .zip(expression.child_by_field_name("property"))
+                .filter(|_| expression.kind() == "member_expression");
+            let value = receiver.map_or(expression, |(object, _)| object);
+            let Some(next) = value
+                .child_by_field_name("function")
+                .filter(|_| value.kind() == "call_expression")
+            else {
+                break;
+            };
+            chain.push((inner, function, expression, receiver));
+            inner = value;
+            function = next;
+        }
         let callee = self.resolve_callee(function);
+        let mut result = self.emit_call(inner, function, callee);
+        for (call, spelling, callee, receiver) in chain.into_iter().rev() {
+            let callee = if let Some((receiver, property)) = receiver {
+                let property = self.text(property);
+                let member = self.resolve_value_member(result, callee, receiver, &property, true);
+                self.finish_member(callee, member)
+            } else {
+                Callee::Indirect(result)
+            };
+            result = self.emit_call(call, spelling, Some(callee));
+        }
+        Some(result)
+    }
+
+    fn emit_call(&mut self, node: Node<'_>, function: Node<'_>, callee: Option<Callee>) -> VarId {
         let args = self.call_arguments(node);
         let dst = self.temp(node, TempKind::Ret);
         if self.interop.active(self.current_unit) {
@@ -2063,8 +2281,8 @@ impl<'a> Lowerer<'a> {
                 self.interop.loads.insert(dst, module);
             }
         }
-        self.record_call(node, self.text(function), callee, args, Some(dst));
-        Some(dst)
+        self.record_call(node, self.callee_text(function), callee, args, Some(dst));
+        dst
     }
 
     fn new_expression(&mut self, node: Node<'_>) -> Option<VarId> {
@@ -2185,6 +2403,13 @@ impl<'a> Lowerer<'a> {
             Some(Callee::Direct(id)) => (Some(id), None),
             Some(Callee::Indirect(var)) => (None, Some(var)),
             Some(Callee::External(name)) => (Some(self.external(&name, node)), None),
+            Some(Callee::ExternalMember(name, receiver)) => {
+                self.interop
+                    .object_values
+                    .external_receivers
+                    .insert(self.program.symbols.call_sites.len(), receiver);
+                (Some(self.external(&name, node)), None)
+            }
             Some(Callee::Member(receiver, property, fallback)) => {
                 self.defer_member(receiver, property, fallback, node);
                 (None, None)
@@ -2445,6 +2670,16 @@ impl<'a> Lowerer<'a> {
     // ---- callee resolution --------------------------------------------
 
     fn resolve_callee(&mut self, function: Node<'_>) -> Option<Callee> {
+        let mut function = function;
+        while matches!(
+            function.kind(),
+            "parenthesized_expression"
+                | "non_null_expression"
+                | "as_expression"
+                | "satisfies_expression"
+        ) {
+            function = first_expression(function)?;
+        }
         match function.kind() {
             "identifier" => {
                 let name = self.text(function);
@@ -2472,25 +2707,23 @@ impl<'a> Lowerer<'a> {
                 }
             }
             "member_expression" => self.read_member(function, true),
-            "parenthesized_expression"
-            | "non_null_expression"
-            | "as_expression"
-            | "satisfies_expression" => {
-                let inner = first_expression(function)?;
-                self.resolve_callee(inner)
-            }
-            "call_expression" => self
-                .expr(function)
-                .map(Callee::Indirect)
-                .or_else(|| Some(Callee::External(self.text(function)))),
             _ => self
                 .expr(function)
                 .map(Callee::Indirect)
-                .or_else(|| Some(Callee::External(self.text(function)))),
+                .or_else(|| Some(Callee::External(self.callee_text(function)))),
         }
     }
 
     fn read_member(&mut self, node: Node<'_>, is_call: bool) -> Option<Callee> {
+        self.read_member_with_receiver(node, is_call, &mut None)
+    }
+
+    fn read_member_with_receiver(
+        &mut self,
+        node: Node<'_>,
+        is_call: bool,
+        receiver: &mut Option<VarId>,
+    ) -> Option<Callee> {
         if let Some(var) = self.global_load(node).or_else(|| self.read_storage(node)) {
             return Some(Callee::Indirect(var));
         }
@@ -2499,7 +2732,11 @@ impl<'a> Lowerer<'a> {
                 return Some(Callee::Indirect(var));
             }
         }
-        let member = self.resolve_member(node, is_call)?;
+        let member = self.resolve_member(node, is_call, receiver)?;
+        Some(self.finish_member(node, member))
+    }
+
+    fn finish_member(&mut self, node: Node<'_>, member: Callee) -> Callee {
         if matches!(member, Callee::Direct(id) if self.getters.contains(&id))
             || matches!(
                 member,
@@ -2509,14 +2746,14 @@ impl<'a> Lowerer<'a> {
             let result = self.temp(node, TempKind::Ret);
             self.record_call(
                 node,
-                self.text(node),
+                self.callee_text(node),
                 Some(member),
                 CallArguments::default(),
                 Some(result),
             );
-            Some(Callee::Indirect(result))
+            Callee::Indirect(result)
         } else {
-            Some(member)
+            member
         }
     }
 
@@ -2530,12 +2767,18 @@ impl<'a> Lowerer<'a> {
         Some(self.symbol_object_value(symbol, node))
     }
 
-    fn resolve_member(&mut self, node: Node<'_>, is_call: bool) -> Option<Callee> {
+    fn resolve_member(
+        &mut self,
+        node: Node<'_>,
+        is_call: bool,
+        receiver: &mut Option<VarId>,
+    ) -> Option<Callee> {
         let object = node.child_by_field_name("object")?;
         let property = self.text(node.child_by_field_name("property")?);
         let property = property.as_str();
         if object.kind() == "this" {
             if let Some(class) = &self.current_class {
+                *receiver = self.this_var;
                 let fallback =
                     self.member_by_path(self.current_unit, class, property, self.static_this);
                 if let Some(var) = self
@@ -2554,6 +2797,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         if let Some(var) = self.read_storage(object) {
+            *receiver = Some(var);
             return Some(self.resolve_value_member(var, node, object, property, is_call));
         }
         if let Some(symbol) = self.symbol_expression(object) {
@@ -2582,6 +2826,7 @@ impl<'a> Lowerer<'a> {
                 return Some(fallback);
             }
             if let Some(var) = self.symbol_value(&symbol) {
+                *receiver = Some(var);
                 return Some(self.resolve_value_member(var, node, object, property, is_call));
             }
         }
@@ -2604,12 +2849,12 @@ impl<'a> Lowerer<'a> {
             }
         }
         if let Some(var) = self.expr(object) {
+            *receiver = Some(var);
             return Some(self.resolve_value_member(var, node, object, property, is_call));
         }
-        Some(Callee::External(format!(
-            "{}.{property}",
-            self.text(object)
-        )))
+        Some(Callee::External(
+            self.external_member_name(node, object, property),
+        ))
     }
 
     fn resolve_value_member(
@@ -2639,13 +2884,24 @@ impl<'a> Lowerer<'a> {
         if self.should_defer_member(is_call, fallback.as_ref()) {
             return self.deferred_member(var, object, property, is_call, fallback);
         }
+        if is_call
+            && self.interop.track_writes
+            && matches!(fallback, None | Some(Callee::External(_)))
+        {
+            let name = match fallback {
+                Some(Callee::External(name)) => name,
+                _ => self.external_member_name(node, object, property),
+            };
+            return Callee::ExternalMember(name, var);
+        }
         if !is_call
             && self.interop.track_writes
             && matches!(fallback, None | Some(Callee::External(_)))
         {
             return Callee::Indirect(self.member_projection(node, var));
         }
-        fallback.unwrap_or_else(|| Callee::External(format!("{}.{property}", self.text(object))))
+        fallback
+            .unwrap_or_else(|| Callee::External(self.external_member_name(node, object, property)))
     }
 
     fn should_defer_member(&self, is_call: bool, fallback: Option<&Callee>) -> bool {
@@ -2689,8 +2945,11 @@ impl<'a> Lowerer<'a> {
         let loader = if let Some(name) = global.as_deref() {
             interop::loader_name(name)?
         } else {
+            if function.kind() != "identifier" {
+                return None;
+            }
             let name = self.text(function);
-            if function.kind() != "identifier" || self.lookup(&name).is_some() {
+            if self.lookup(&name).is_some() {
                 return None;
             }
             interop::loader_name(&name)?
@@ -2772,17 +3031,20 @@ impl<'a> Lowerer<'a> {
     }
 
     fn symbol_expression(&self, node: Node<'_>) -> Option<SymbolRef> {
+        self.symbol_expression_within(node, MAX_LOWERING_DEPTH)
+    }
+
+    fn symbol_expression_within(&self, node: Node<'_>, remaining: usize) -> Option<SymbolRef> {
+        let remaining = remaining.checked_sub(1)?;
+        let node = unwrap_value(node);
         let symbol = match node.kind() {
             "identifier" => self.runtime_symbol(&self.text(node)),
             "member_expression" => {
-                let object = self.symbol_expression(node.child_by_field_name("object")?)?;
+                let object =
+                    self.symbol_expression_within(node.child_by_field_name("object")?, remaining)?;
                 let property = self.text(node.child_by_field_name("property")?);
                 self.namespace_member(&object, &property, false)
             }
-            "parenthesized_expression"
-            | "as_expression"
-            | "satisfies_expression"
-            | "non_null_expression" => self.symbol_expression(first_expression(node)?),
             _ => None,
         }?;
         Some(self.static_symbol(symbol, false))
@@ -2791,6 +3053,15 @@ impl<'a> Lowerer<'a> {
     // Declaration bindings carry an identity. Value bindings can only offer a
     // receiver hint, which must be checked against their inputs and writes.
     fn indexed_symbol_expression(&self, node: Node<'_>) -> Option<SymbolRef> {
+        self.indexed_symbol_expression_within(node, MAX_LOWERING_DEPTH)
+    }
+
+    fn indexed_symbol_expression_within(
+        &self,
+        node: Node<'_>,
+        remaining: usize,
+    ) -> Option<SymbolRef> {
+        let remaining = remaining.checked_sub(1)?;
         let node = unwrap_value(node);
         match node.kind() {
             "identifier" => match self.lookup(&self.text(node))? {
@@ -2798,7 +3069,10 @@ impl<'a> Lowerer<'a> {
                 _ => None,
             },
             "member_expression" | "subscript_expression" => {
-                let base = self.indexed_symbol_expression(node.child_by_field_name("object")?)?;
+                let base = self.indexed_symbol_expression_within(
+                    node.child_by_field_name("object")?,
+                    remaining,
+                )?;
                 self.namespace_member(&base, &self.member_write_name(node)?, false)
             }
             _ => None,
@@ -3087,6 +3361,32 @@ impl<'a> Lowerer<'a> {
         self.text_in(self.current_unit, node)
     }
 
+    fn callee_text(&self, node: Node<'_>) -> String {
+        if node.byte_range().len() <= MAX_CALLEE_TEXT_BYTES {
+            return self.text(node);
+        }
+        let unit = &self.units[self.current_unit];
+        let source = &unit.source;
+        let end = node.end_byte();
+        let tail_end = source.floor_char_boundary(end.min(source.len()));
+        let start = source.ceil_char_boundary(tail_end.saturating_sub(64));
+        format!(
+            "<{}@{}..{}>…{}",
+            unit.module_key,
+            node.start_byte(),
+            end,
+            &source[start..tail_end]
+        )
+    }
+
+    fn external_member_name(&self, node: Node<'_>, object: Node<'_>, property: &str) -> String {
+        if node.byte_range().len() > MAX_CALLEE_TEXT_BYTES {
+            self.callee_text(node)
+        } else {
+            format!("{}.{property}", self.text(object))
+        }
+    }
+
     fn text_in(&self, unit: usize, node: Node<'_>) -> String {
         node.utf8_text(self.units[unit].source.as_bytes())
             .unwrap_or("")
@@ -3218,20 +3518,23 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_ui_body(&mut self, body: Node<'_>) {
-        fn visit(lowerer: &mut Lowerer<'_>, node: Node<'_>) {
-            if matches!(
-                node.kind(),
-                "arrow_function" | "function_expression" | "generator_function"
-            ) {
-                lowerer.closure(node);
+        let mut cursor = body.walk();
+        loop {
+            let node = cursor.node();
+            if is_closure(node.kind()) {
+                self.closure(node);
+            } else if cursor.goto_first_child() {
+                continue;
+            }
+            if node == body {
                 return;
             }
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                visit(lowerer, child);
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() || cursor.node() == body {
+                    return;
+                }
             }
         }
-        visit(self, body);
     }
 }
 
@@ -3254,6 +3557,7 @@ enum Callee {
     Direct(FnId),
     Indirect(VarId),
     External(String),
+    ExternalMember(String, VarId),
     Napi(String, EcmaNapiMember),
     Member(VarId, String, interop::MemberFallback),
 }
@@ -3522,4 +3826,142 @@ fn parse_errors(root: Node<'_>) -> (usize, u32) {
         );
     }
     (count, line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_expressions_preserve_calls_in_the_rest_of_the_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("deep.ts");
+        let unary = "!".repeat(20_000);
+        let chain = ".next()".repeat(1_000);
+        let binary = " + leaf()".repeat(1_000);
+        let nested = format!("{}leaf(){}", "(".repeat(1_000), ")".repeat(1_000));
+        let branches = "if (cond) leaf(); else ".repeat(1_000);
+        std::fs::write(
+            &input,
+            format!("function leaf() {{}}\n{unary}leaf();\nleaf(){binary};\nstart(){chain};\nleaf();\n{nested};\n{branches}leaf();\n"),
+        )
+        .unwrap();
+        let result = build_program(&input, &EcmaOptions::default()).unwrap();
+        let sites = &result.program.symbols.call_sites;
+        for line in [2, 5] {
+            assert!(sites
+                .iter()
+                .any(|site| site.span.line == line && site.callee_name.as_str() == "leaf"));
+        }
+        for line in [3, 7] {
+            assert_eq!(
+                sites
+                    .iter()
+                    .filter(|site| site.span.line == line && site.callee_name.as_str() == "leaf")
+                    .count(),
+                1_001
+            );
+        }
+        assert_eq!(
+            sites.iter().filter(|site| site.span.line == 4).count(),
+            1_001
+        );
+        assert!(result
+            .program
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.line == 6 && diagnostic.message.contains("depth limit")));
+    }
+
+    #[test]
+    fn component_fields_emit_call_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("component.ets");
+        std::fs::write(&input, "function createListener() {}\n@Component\nstruct Popup {\n private listener = createListener();\n build() {}\n}\n").unwrap();
+        let result = build_program(&input, &EcmaOptions::default()).unwrap();
+        assert!(result
+            .program
+            .symbols
+            .call_sites
+            .iter()
+            .any(|site| site.span.line == 4 && site.callee_name.as_str() == "createListener"));
+        let skipped = build_program(
+            &input,
+            &EcmaOptions {
+                ui: crate::UiMode::Skip,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(skipped.program.symbols.call_sites.is_empty());
+    }
+
+    #[test]
+    fn if_walk_leaves_following_statements_to_the_enclosing_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("branch.ts");
+        std::fs::write(
+            &input,
+            "function first(flag: boolean) { if (flag) inside(); else alternative(); after(); }\n\
+             function second() { outside(); }",
+        )
+        .unwrap();
+        let result = build_program(&input, &EcmaOptions::default()).unwrap();
+        let mut calls = result
+            .program
+            .symbols
+            .call_sites
+            .iter()
+            .map(|site| {
+                let caller = result.facts.function(site.caller).unwrap();
+                (caller.qualified_name.as_str(), site.callee_name.as_str())
+            })
+            .collect::<Vec<_>>();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                ("first", "after"),
+                ("first", "alternative"),
+                ("first", "inside"),
+                ("second", "outside")
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_walk_leaves_closures_in_following_methods_to_their_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("component.ets");
+        std::fs::write(
+            &input,
+            "@Component\nstruct Popup {\n\
+                build() { Button('Open').onClick(() => inside()); }\n\
+                later() { const callback = () => outside(); callback(); }\n\
+             }",
+        )
+        .unwrap();
+        let result = build_program(&input, &EcmaOptions::default()).unwrap();
+        for (callee, owner) in [
+            ("inside", "Popup.build$closure@"),
+            ("outside", "Popup.later$closure@"),
+        ] {
+            let mut sites = result
+                .program
+                .symbols
+                .call_sites
+                .iter()
+                .filter(|site| site.callee_name.as_str() == callee);
+            let site = sites
+                .next()
+                .unwrap_or_else(|| panic!("missing call to {callee}"));
+            assert!(sites.next().is_none(), "duplicate call to {callee}");
+            let caller = result.facts.function(site.caller).unwrap();
+            assert!(
+                caller.qualified_name.starts_with(owner),
+                "{}",
+                caller.qualified_name
+            );
+        }
+    }
 }

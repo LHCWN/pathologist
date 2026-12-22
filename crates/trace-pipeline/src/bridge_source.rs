@@ -20,25 +20,34 @@ pub(crate) struct ConfiguredSource {
 pub(crate) struct SourceViews {
     ani: bool,
     napi: bool,
-    units: Mutex<BTreeMap<PathBuf, Option<ConfiguredSource>>>,
+    units: Mutex<BTreeMap<PathBuf, ObservedSource>>,
+}
+
+#[derive(Debug)]
+struct ObservedSource {
+    source: Option<ConfiguredSource>,
+    field_variants: Vec<ConfiguredSource>,
 }
 
 impl trace_preproc::IndexedSourceObserver for SourceViews {
     fn observe(&self, unit: &Path, text: &Arc<str>, line_map: &Arc<LineMap>) {
+        let registry_field = self.ani && text.contains("implementations_");
         let has_ani = self.ani
-            && [
-                "Module_BindNativeFunctions",
-                "Namespace_BindNativeFunctions",
-                "Class_BindNativeMethods",
-                "Class_BindStaticNativeMethods",
-            ]
-            .into_iter()
-            .any(|binder| {
-                text.match_indices(binder).any(|(offset, _)| {
-                    let prefix = text[..offset].trim_end();
-                    prefix.ends_with("->") || prefix.ends_with('.')
-                })
-            });
+            && (registry_field
+                || (text.contains("Exports") && text.contains("GetInstance"))
+                || [
+                    "Module_BindNativeFunctions",
+                    "Namespace_BindNativeFunctions",
+                    "Class_BindNativeMethods",
+                    "Class_BindStaticNativeMethods",
+                ]
+                .into_iter()
+                .any(|binder| {
+                    text.match_indices(binder).any(|(offset, _)| {
+                        let prefix = text[..offset].trim_end();
+                        prefix.ends_with("->") || prefix.ends_with('.')
+                    })
+                }));
         let has_napi = self.napi
             && (text.contains("napi_register_module_v1")
                 || text
@@ -52,21 +61,45 @@ impl trace_preproc::IndexedSourceObserver for SourceViews {
                                     .starts_with('&')
                             })
                     }));
-        if !has_ani && !has_napi {
+        // Headers can be lowered separately from the registrar's prepared TU.
+        // Keep only candidate owner headers and remember conflicting variants.
+        let header = self.ani
+            && matches!(
+                unit.extension().and_then(|ext| ext.to_str()),
+                Some("h" | "hh" | "hpp" | "hxx" | "inc" | "inl")
+            );
+        let owner_header = header
+            && text.contains('"')
+            && text.split(';').any(|part| {
+                part.contains('"')
+                    && part.contains('=')
+                    && (part.contains("constexpr")
+                        || (part.contains("const") && part.contains("char")))
+            });
+        if !has_ani && !has_napi && !header {
             return;
         }
-        let source = ConfiguredSource {
+        let source = (has_ani || has_napi || owner_header).then(|| ConfiguredSource {
             text: text.clone(),
             line_map: line_map.clone(),
-        };
+        });
         let mut views = self.units.lock().expect("indexed source views");
         match views.entry(unit.to_path_buf()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Some(source));
+                entry.insert(ObservedSource {
+                    field_variants: source.iter().filter(|_| registry_field).cloned().collect(),
+                    source,
+                });
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                if entry.get().as_ref() != Some(&source) {
-                    entry.insert(None);
+                let observed = entry.get_mut();
+                if let Some(view) = source.as_ref().filter(|_| registry_field) {
+                    if !observed.field_variants.contains(view) {
+                        observed.field_variants.push(view.clone());
+                    }
+                }
+                if observed.source != source {
+                    observed.source = None;
                 }
             }
         }
@@ -87,7 +120,18 @@ impl SourceViews {
             .lock()
             .expect("indexed source views")
             .get(unit)?
+            .source
             .clone()
+    }
+
+    pub(crate) fn registry_field_units(&self) -> Vec<(PathBuf, Vec<ConfiguredSource>)> {
+        self.units
+            .lock()
+            .expect("indexed source views")
+            .iter()
+            .filter(|(_, observed)| !observed.field_variants.is_empty())
+            .map(|(path, observed)| (path.clone(), observed.field_variants.clone()))
+            .collect()
     }
 }
 
@@ -185,7 +229,7 @@ fn defined_candidates(
     let candidates =
         program
             .symbols
-            .resolve_function_candidates_in_target(name, Some(file), target);
+            .function_address_candidates_in_tu(name, file, target, &program.types);
     if candidates.is_empty() {
         return None;
     }
@@ -201,6 +245,17 @@ pub(crate) fn literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     }
     let value = text(node, source).strip_prefix('"')?.strip_suffix('"')?;
     (!value.contains(['\\', '"'])).then_some(value)
+}
+
+pub(crate) fn literal_string(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() == "concatenated_string" {
+        children(node)
+            .into_iter()
+            .map(|part| literal(part, source))
+            .collect()
+    } else {
+        literal(node, source).map(str::to_owned)
+    }
 }
 
 pub(crate) fn is_std_array(node: Node<'_>, source: &str) -> bool {

@@ -2300,8 +2300,16 @@ int other(ani_env *env) {{ ani_namespace *ns; env->FindNamespace("other", &ns); 
              "function getGlobal() { return globalThis; } getGlobal().requireNapi = fake;"),
             ("import './other'; requireNapi('demo').echo();",
              "async function getGlobal() { return globalThis; } async function patch() { (await getGlobal()).requireNapi = fake; }"),
+            ("import './other'; globalThis.slot = requireNapi('demo'); globalThis.slot.echo();",
+             "const box = { g: {} }; const alias = box; Object.assign(alias, { g: globalThis }); box.g.slot = fake;"),
             ("import './other'; requireNapi('demo').echo();",
              "const box = { g: globalThis }; box.g.requireNapi = fake;"),
+            ("import './other'; requireNapi('demo').echo();",
+             "[globalThis][0].requireNapi = fake;"),
+            ("import './other'; requireNapi('demo').echo();",
+             "const globals = [globalThis]; globals[i][key] = fake;"),
+            ("import { save } from './other'; const box = {}; save(box); box.g.requireNapi = fake; requireNapi('demo').echo();",
+             "export function save(target) { target.g = globalThis; }"),
             ("import { breakIt } from './other'; export class F { poison() { this.load = () => ({}); } load() { return requireNapi('demo'); } } const f = new F(); breakIt(f); f.load().echo();",
              "import { F } from './main'; export function breakIt(f: F) { f.poison(); }"),
             ("import './other'; export function use(x) { x.echo(); } use(requireNapi('demo'));",
@@ -2320,6 +2328,303 @@ int other(ani_env *env) {{ ani_namespace *ns; env->FindNamespace("other", &ns); 
             std::fs::write(dir.path().join("other.ts"), other).unwrap();
             let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
             assert!(ecma.facts.napi_members.is_empty(), "{main}");
+        }
+    }
+
+    #[test]
+    fn napi_global_member_reads_do_not_turn_other_writes_into_loader_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.ts"), "requireNapi('demo').echo();").unwrap();
+        for (other, expected) in [
+            ("function update(view, key) { view[key].style = 1; } globalThis.__getUIContext__();", true),
+            ("const globals = globalThis; globals[key] = fake;", false),
+            ("class A { g; run(fake) { this.g = globalThis; this.g.requireNapi = fake; } } new A().run(1);", false),
+            ("class A { g; run(fake) { this.g = globalThis; this.g[key] = fake; } } new A().run(1);", false),
+            ("const box = {}; box.g = globalThis; box.g.requireNapi = fake;", false),
+            ("globalThis.box = { g: globalThis }; globalThis.box.g.requireNapi = fake;", false),
+            ("globalThis.box = { g: globalThis, local: {} }; globalThis.box.local.requireNapi = fake;", true),
+            ("globalThis.box = { g: globalThis }; function run(globalThis) { globalThis.box.g.requireNapi = fake; } run({ box: { g: {} } });", true),
+            ("class Box { static g; } Box.g = globalThis; Box.g.requireNapi = fake;", false),
+            ("class Box { static g; } Box['g'] ??= globalThis; Box.g[key] = fake;", false),
+            ("class B { init() { this.g = globalThis; } run() { this.g.requireNapi = fake; } } class A extends B {} const a = new A(); a.init(); a.run();", false),
+            ("class B { constructor(g) { this.g = g; } } class A extends B { constructor() { super(globalThis); } } const a = new A(); a.g.requireNapi = fake;", false),
+            ("class B { init() { this.g = globalThis; } } class A extends B { run() { this.init(); this.g.requireNapi = fake; } } new A().run();", false),
+            ("class B { static g = globalThis; } class A extends B {} A.g.requireNapi = fake;", false),
+            ("class B { get g() { return globalThis; } } class A extends B {} new A().g.requireNapi = fake;", false),
+            ("function forward(...args) { use(...args); } function use(x) { x.requireNapi = fake; } forward(globalThis);", false),
+            ("const box = { g: {} }; install({ target: box, global: globalThis }); box.g.requireNapi = fake;", false),
+            ("const box = { g: {} }; install([box], globalThis); box.g.requireNapi = fake;", false),
+            ("class A { run() { this.g ??= globalThis; this.g.requireNapi = fake; } } new A().run();", false),
+            ("class A { run() { this.requireNapi += 1; } } function patch(a: A) { a.run(); } patch(globalThis);", false),
+            ("const a = [{}]; a.push(globalThis); a[1].requireNapi = fake;", false),
+            ("const box = { g: {} }; Object.assign(box, { g: globalThis }); box.g.requireNapi = fake;", false),
+            ("const box = { local: {} }; const other = {}; Object.assign(other, { g: globalThis }); box.local.requireNapi = fake;", true),
+            ("const a = []; a.push(globalThis); a[0].requireNapi = fake;", false),
+            ("const box = Object.assign({}, { g: globalThis }); box.g.requireNapi = fake;", false),
+            ("class A { constructor(private g) {} } const a = new A(globalThis); a.g.requireNapi = fake;", false),
+            ("const a = [globalThis]; a[0].requireNapi = fake;", false),
+            ("const a = []; a[0] = globalThis; a[0].requireNapi = fake;", false),
+            ("const box = {}; const alias = box; alias.g = globalThis; box.g.requireNapi = fake;", false),
+            ("const box = { inner: {} }; box.inner.g = globalThis; box.inner.g.requireNapi = fake;", false),
+            ("function save(target) { target.g = globalThis; } const box = {}; save(box); box.g.requireNapi = fake;", false),
+            ("const inner = {}; const box = { inner }; box.inner.g = globalThis; inner.g[key] = fake;", false),
+            ("const inner = {}; const box = {}; box.inner = inner; box.inner.g = globalThis; inner.g.requireNapi = fake;", false),
+            ("const inner = {}; const source = {inner}; const box = {...source}; box.inner.g = globalThis; inner.g.requireNapi = fake;", false),
+            ("const source = {g: globalThis}; const box = {...source}; box.g.requireNapi = fake;", false),
+            ("const source = {local: {}, g: globalThis}; const box = {...source}; box.local.requireNapi = fake;", true),
+            ("const target = {}; const box = {...makeBox()}; box.inner.g = globalThis; target.g.requireNapi = fake;", false),
+            ("const target = {local: {}}; const box = {...makeBox()}; box.inner.g = globalThis; target.local.requireNapi = fake;", true),
+            ("const box = {local: {}}; box.g = globalThis; box.local.requireNapi = fake;", true),
+            ("const box = {inner: {local: {}}}; box.inner.g = globalThis; box.inner.local.requireNapi = fake;", true),
+            ("const inner = {}; const other = {}; const box = { 'inner': inner, other }; box['inner'].g = globalThis; other.g.requireNapi = fake;", true),
+            ("const box = {}; box.g = globalThis; const other = {}; other.g.requireNapi = fake;", true),
+            ("const box = {}; function inspect(x) {} const other = {}; inspect(box); inspect(other); box.g = globalThis; other.g.requireNapi = fake;", true),
+            ("const box = {}; box.next = box; const other = {}; other.g = globalThis; box.next.g.requireNapi = fake;", true),
+            ("const box = { globals: globalThis }; box.globals[key] = fake;", false),
+            ("(0, globalThis).requireNapi += 1;", false),
+            ("(0, globalThis)['requireNapi']++;", false),
+            ("(0, globalThis).requireNapi ??= fake;", false),
+            ("delete (0, globalThis).requireNapi;", false),
+            ("const local = {}; (globalThis, local).requireNapi += 1;", true),
+        ] {
+            std::fs::write(dir.path().join("other.ts"), other).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert_eq!(!ecma.facts.napi_members.is_empty(), expected, "{other}");
+        }
+        std::fs::write(
+            dir.path().join("setup.ts"),
+            "globalThis.box = { g: globalThis };",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("other.ts"),
+            "globalThis.box.g.requireNapi = fake;",
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        assert!(ecma.facts.napi_members.is_empty());
+    }
+
+    #[test]
+    fn napi_opaque_calls_only_expose_their_own_arguments_and_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("main.ts"),
+            "import './patch'; import './write'; requireNapi('demo').echo();",
+        )
+        .unwrap();
+        std::fs::write(root.join("shared.ts"), "export const cache = { map: {} };").unwrap();
+        std::fs::write(
+            root.join("write.ts"),
+            "import { cache } from './shared'; export function put(k, v) { cache.map[k] = v; }",
+        )
+        .unwrap();
+        for (calls, expected) in [
+            ("debug(globalThis); debug(cache);", true),
+            ("debug(globalThis); cache.clear();", true),
+            ("debug(cache, globalThis);", false),
+            ("cache.set(globalThis);", false),
+        ] {
+            std::fs::write(
+                root.join("patch.ts"),
+                format!("import {{ cache }} from './shared'; {calls}"),
+            )
+            .unwrap();
+            let ecma = trace_ecma::build_program(root, &Default::default()).unwrap();
+            assert_eq!(!ecma.facts.napi_members.is_empty(), expected, "{calls}");
+        }
+        std::fs::write(root.join("shared.ts"), "class Cache { map = {}; put(k, v) { this.map[k] = v; } } export const cache = new Cache();").unwrap();
+        std::fs::write(
+            root.join("write.ts"),
+            "import { cache } from './shared'; cache.put('x', 1);",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("patch.ts"),
+            "import { cache } from './shared'; debug(globalThis); cache.clear();",
+        )
+        .unwrap();
+        let ecma = trace_ecma::build_program(root, &Default::default()).unwrap();
+        assert_eq!(ecma.facts.napi_members.len(), 1);
+    }
+
+    #[test]
+    fn napi_opaque_mutations_follow_shared_receivers_across_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("main.ts"),
+            "import './patch'; import './write'; requireNapi('demo').echo();",
+        )
+        .unwrap();
+        for (initial, replacement, receiver) in [
+            ("{ g: {} }", "{ g: globalThis }", "box.g"),
+            (
+                "{ inner: { g: {} } }",
+                "{ inner: { g: globalThis } }",
+                "box.inner.g",
+            ),
+            (
+                "{ inner: original }",
+                "{ inner: { next: { g: globalThis } } }",
+                "box.inner.next.g",
+            ),
+        ] {
+            std::fs::write(
+                root.join("shared.ts"),
+                format!(
+                    "const original = {{ next: {{ g: {{}} }} }}; export const box = {initial}; export const other = {initial};"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("write.ts"),
+                format!("import {{ box }} from './shared'; {receiver}.requireNapi = fake;"),
+            )
+            .unwrap();
+            for (target, expected) in [("other", true), ("box", false)] {
+                std::fs::write(
+                    root.join("patch.ts"),
+                    format!("import {{ {target} }} from './shared'; Object.assign({target}, {replacement});"),
+                )
+                .unwrap();
+                let ecma = trace_ecma::build_program(root, &Default::default()).unwrap();
+                assert_eq!(
+                    !ecma.facts.napi_members.is_empty(),
+                    expected,
+                    "{target}: {receiver}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn napi_loader_evidence_requires_complete_lowering_across_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            "import { keep } from '@ohos.kept'; keep(); requireNapi('demo').echo();",
+        )
+        .unwrap();
+        let write = format!(
+            "{}globalThis.requireNapi = fake{};",
+            "(".repeat(120),
+            ")".repeat(120)
+        );
+        std::fs::write(dir.path().join("other.ts"), write).unwrap();
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        assert!(ecma
+            .program
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("depth limit")));
+        assert!(ecma
+            .program
+            .symbols
+            .call_sites
+            .iter()
+            .any(|site| site.callee_name.as_str() == "requireNapi"));
+        let exports = ecma
+            .facts
+            .napi_members
+            .values()
+            .map(|member| member.export_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(exports, ["keep"]);
+    }
+
+    #[test]
+    fn napi_receiver_budget_handles_large_unrelated_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.ts"), "requireNapi('demo').echo();").unwrap();
+        let mut table = format!("const table = [{}];", "{},".repeat(1000));
+        for i in 0..50 {
+            table.push_str(&format!("function set{i}(k,v) {{ table[k].f{i} = v; }}"));
+        }
+        let mut visitor = String::from("class Visitor { dispatch(node, ctx) {");
+        for i in 0..200 {
+            visitor.push_str(&format!("this.visit{i}(node, ctx);"));
+        }
+        visitor.push('}');
+        for i in 0..200 {
+            visitor.push_str(&format!(
+                "visit{i}(node, ctx) {{ ctx.p{i} = node; this.dispatch(node, ctx); }}"
+            ));
+        }
+        visitor.push('}');
+        for source in [table, visitor] {
+            std::fs::write(dir.path().join("other.ts"), source).unwrap();
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert_eq!(ecma.facts.napi_members.len(), 1);
+        }
+    }
+
+    #[test]
+    fn napi_escape_walk_shares_helper_inputs_across_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            "requireNapi('demo').echo(); const w = globalThis.innerWidth;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("util.ts"),
+            "export function orDefault(v, d) { return v ?? d; }",
+        )
+        .unwrap();
+        let calls = (0..10)
+            .map(|i| format!("log(orDefault(x.p{i}, 0));"))
+            .collect::<String>();
+        for i in 0..400 {
+            std::fs::write(dir.path().join(format!("set{i}.ts")), format!(
+                "import {{ orDefault }} from './util'; export function set{i}(o, x, k) {{ o.view.width = 1; o.view[k] = 2; {calls} }}"
+            )).unwrap();
+        }
+        let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+        assert_eq!(ecma.facts.napi_members.len(), 1);
+    }
+
+    #[test]
+    fn napi_loader_evidence_requires_complete_receiver_propagation() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            "import { keep } from '@ohos.kept'; keep(); requireNapi('demo').echo();",
+        )
+        .unwrap();
+        for known_keys in [false, true] {
+            let mut writes = String::from("const box = {};");
+            for index in 0..1100 {
+                let key = if known_keys {
+                    format!(".p{index}")
+                } else {
+                    "[key]".into()
+                };
+                writeln!(
+                    writes,
+                    "const v{index} = {{}}; box{key} = v{index}; box{key}.g = v{index};"
+                )
+                .unwrap();
+            }
+            std::fs::write(dir.path().join("other.ts"), writes).unwrap();
+
+            let ecma = trace_ecma::build_program(dir.path(), &Default::default()).unwrap();
+            assert!(
+                ecma.program.diagnostics.iter().any(|diagnostic| diagnostic
+                    .message
+                    .contains("receiver provenance work limit")),
+                "known_keys = {known_keys}"
+            );
+            let exports = ecma
+                .facts
+                .napi_members
+                .values()
+                .map(|member| member.export_name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(exports, ["keep"]);
         }
     }
 
@@ -2674,11 +2979,20 @@ int other(ani_env *env) {{ ani_namespace *ns; env->FindNamespace("other", &ns); 
             ..PipelineConfig::all().with_jobs(1)
         });
         for (source, owner, expected) in [
-            (&class, "std.core.Worker", "Worker.nativeEcho"),
-            (&class, "Lstd/core/Intl/Worker;", "Worker.nativeEcho"),
-            (&class, "Lstd/core/nested/Intl/Worker;", "Worker.nativeEcho"),
-            (&module, "Lstd/core/Intl;", "nativeEcho"),
-            (&module, "Lstd/core/nested/Intl;", "nativeEcho"),
+            (class.as_str(), "std.core.Worker", "Worker.nativeEcho"),
+            (
+                class.as_str(),
+                "Lstd/core/Intl/Worker;",
+                "Worker.nativeEcho",
+            ),
+            (
+                class.as_str(),
+                "Lstd/core/nested/Intl/Worker;",
+                "Worker.nativeEcho",
+            ),
+            (module.as_str(), "Lstd/core/Intl;", "nativeEcho"),
+            (module.as_str(), "Lstd/core/nested/Intl;", "nativeEcho"),
+            (fixture, "std.core.Intl.ETSGLOBAL", "nativeEcho"),
         ] {
             std::fs::write(
                 dir.path().join("native.cpp"),
@@ -2721,6 +3035,364 @@ int other(ani_env *env) {{ ani_namespace *ns; env->FindNamespace("other", &ns); 
             let output = pipeline.run(dir.path()).unwrap();
             assert!(output.cxx.is_some() && output.ecma.is_some());
             assert_eq!(output.ani.bridges.len(), expected, "{:#?}", output.ani);
+        }
+    }
+
+    #[test]
+    fn ani_binds_constructors_and_keeps_known_entries_in_a_partial_table() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            "export class Service { native constructor(); native nativeEcho(): int; }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("owner.h"),
+            "namespace bindings { constexpr const char *owner = \"demo.Service\"; }",
+        )
+        .unwrap();
+        let cpp = include_str!("../../../tests/fixtures/ani_bridge/native.cpp")
+            .replace("ani_namespace", "ani_class")
+            .replace("FindNamespace", "FindClass")
+            .replace("Namespace_BindNativeFunctions", "Class_BindNativeMethods")
+            .replace("struct NativeTable {\n    ani_native_function item;", "struct NativeTable {\n    ani_native_function item, other;")
+            .replace("int RegisterDemo", "#include \"owner.h\"\nint RegisterDemo")
+            .replace("\"demo\"", "bindings::owner")
+            .replace("\"nativeEcho\", \"i:i\"", "\"<ctor>\", \":\"")
+            .replace("reinterpret_cast<void *>(Echo)},", "reinterpret_cast<void *>(Echo)},\n        ani_native_function{\"nativeEcho\", nullptr, reinterpret_cast<void *>(unsupported())},");
+        std::fs::write(dir.path().join("native.cpp"), cpp).unwrap();
+        let run = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        })
+        .run(dir.path())
+        .unwrap();
+        let [bridge] = run.ani.bridges.as_slice() else {
+            panic!("{:?}", run.ani);
+        };
+        assert_eq!(
+            run.programs
+                .ecma
+                .unwrap()
+                .facts
+                .function(bridge.arkts)
+                .unwrap()
+                .kind,
+            trace_ecma::EcmaFunctionKind::Constructor
+        );
+        assert!(run
+            .ani
+            .diagnostics
+            .iter()
+            .any(|message| message.contains("unsupported ANI implementation expression")));
+    }
+
+    #[test]
+    fn ani_signatures_distinguish_overloads_with_different_arity() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            r#"
+            export namespace demo {
+                export native function nativeEcho(value: int): int;
+                export native function nativeEcho(value: int, other: double): int;
+            }
+        "#,
+        )
+        .unwrap();
+        let cpp = include_str!("../../../tests/fixtures/ani_bridge/native.cpp")
+            .replace(
+                "ani_native_function item;",
+                "ani_native_function item, other;",
+            )
+            .replace("static int Echo", "template <typename T> static int Echo")
+            .replace(
+                "int RegisterDemo",
+                "static int Other(ani_env *, int a, double) { return a; }\n\
+                 namespace { constexpr char other_signature[] = \"id\" \":i\"; }\n\
+                 int RegisterDemo",
+            )
+            .replace(
+                "reinterpret_cast<void *>(Echo)},",
+                r#"reinterpret_cast<void *>(Echo<int>)},
+                ani_native_function{"nativeEcho", other_signature, reinterpret_cast<void *>(Other)},"#,
+            );
+        let path = dir.path().join("native.cpp");
+        std::fs::write(&path, &cpp).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        let run = pipeline.run(dir.path()).unwrap();
+        assert_eq!(run.ani.bridges.len(), 2, "{:?}", run.ani);
+        let cxx = run.programs.cxx.unwrap();
+        let ecma = run.programs.ecma.unwrap();
+        for bridge in &run.ani.bridges {
+            let actual = ecma.program.symbols.function(bridge.arkts).params.len();
+            let native = cxx.program.symbols.function(bridge.cxx);
+            assert_eq!(native.name, if actual == 1 { "Echo" } else { "Other" });
+        }
+        assert!(run
+            .ani
+            .bridges
+            .iter()
+            .any(|bridge| bridge.signature.as_deref() == Some("id:i")));
+
+        let shadowed = cpp.replace(
+            "NativeTable functions",
+            "const char *other_signature = nullptr;\nNativeTable functions",
+        );
+        for source in [shadowed, cpp.replace("\"i:i\"", "\"A{ii}:i\"")] {
+            std::fs::write(&path, source).unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert!(run.ani.bridges.is_empty(), "{:?}", run.ani);
+        }
+    }
+
+    #[test]
+    fn ani_header_macro_uses_the_owner_in_the_invoking_function() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("find.h"),
+            "#define FIND_OWNER(env, owner, ns) env->FindNamespace(owner, &ns)\n",
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp").replace(
+            r#"if (env->FindNamespace("demo", &ns)"#,
+            r#"const char *owner = "demo";
+    if (FIND_OWNER(env, owner, ns)"#,
+        );
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for (before, expected) in [("", 1), (r#"owner = "other";"#, 0)] {
+            let source =
+                fixture.replace("if (FIND_OWNER", &format!("{before}\n    if (FIND_OWNER"));
+            std::fs::write(
+                dir.path().join("native.cpp"),
+                format!("#include \"find.h\"\n{source}"),
+            )
+            .unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert_eq!(run.ani.bridges.len(), expected, "{:?}", run.ani);
+        }
+    }
+
+    #[test]
+    fn ani_header_macro_recovers_the_owner_declared_in_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp")
+            .replace(r#"env->FindNamespace("demo", &ns)"#, "FIND_OWNER(env, ns)");
+        std::fs::write(
+            dir.path().join("native.cpp"),
+            format!("#include \"find.h\"\n{fixture}"),
+        )
+        .unwrap();
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for qualifier in ["constexpr", "const"] {
+            std::fs::write(
+                dir.path().join("find.h"),
+                format!("{qualifier} char owner[] = \"demo\";\n#define FIND_OWNER(env, ns) env->FindNamespace(owner, &ns)\n"),
+            )
+            .unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert_eq!(run.ani.bridges.len(), 1, "{qualifier}: {:?}", run.ani);
+            assert_eq!(run.ani.bridges[0].owner, "demo");
+        }
+    }
+
+    #[test]
+    fn ani_owner_constants_follow_the_indexed_declaration() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp");
+        let native = dir.path().join("native.cpp");
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        let qualified = fixture.replace("\"demo\"", "A::owner");
+        for constants in [
+            "namespace A { constexpr char owner[] = \"demo\"; } namespace B { constexpr char owner[] = \"other\"; }\n",
+            "namespace A { inline constexpr auto owner = \"demo\"; } namespace B { inline constexpr auto owner = \"other\"; }\n",
+            "namespace A { inline const char owner[] = \"demo\"; } namespace B { inline const char owner[] = \"other\"; }\n",
+        ] {
+            std::fs::write(dir.path().join("owners.h"), constants).unwrap();
+            for prefix in [constants, "#include \"owners.h\"\n"] {
+                std::fs::write(&native, format!("{prefix}{qualified}")).unwrap();
+                let run = pipeline.run(dir.path()).unwrap();
+                assert_eq!(run.ani.bridges.len(), 1, "{prefix}: {:?}", run.ani);
+                assert_eq!(run.ani.bridges[0].owner, "demo");
+            }
+        }
+        let mutable = fixture.replace("\"demo\"", "owner").replace(
+            "    if (env->FindNamespace",
+            "    change(owner);\n    if (env->FindNamespace",
+        );
+        std::fs::write(&native, format!("static char owner[] = \"demo\";\nvoid change(char *p) {{ p[0] = 'x'; }}\n{mutable}")).unwrap();
+        assert!(pipeline.run(dir.path()).unwrap().ani.bridges.is_empty());
+        let literal_owner = fixture.replace("\"demo\"", "owner");
+        for (local, expected) in [
+            (r#"auto owner = "demo";"#, 1),
+            (r#"auto owner = "demo"; owner = "other";"#, 0),
+            (r#"char owner[] = "demo";"#, 0),
+        ] {
+            let source = literal_owner.replace(
+                "    if (env->FindNamespace",
+                &format!("    {local}\n    if (env->FindNamespace"),
+            );
+            std::fs::write(&native, source).unwrap();
+            assert_eq!(
+                pipeline.run(dir.path()).unwrap().ani.bridges.len(),
+                expected,
+                "{local}"
+            );
+        }
+        for (extra, expected) in [
+            ("", 1),
+            ("void shadow() { int owner = 0; owner = 1; }", 1),
+            ("void shadow(const char *&owner) { owner = \"other\"; }", 1),
+            ("void shadow(const char *(&owner)) { owner = \"other\"; }", 1),
+            ("void shadow(int owner) { ++owner; }", 1),
+            ("void shadow() { for (int owner = 0; owner < 2; ++owner) {} }", 1),
+            ("struct Box { int owner; void change() { owner = 1; } };", 1),
+            (
+                "struct Box { int owner; }; void change(Box &box) { box.owner = 1; }",
+                1,
+            ),
+            ("namespace Other { static const char *owner = \"other\"; } void change() { ::Other::owner = \"changed\"; }", 1),
+            (r#"namespace Other { static const char *owner = "other"; } void change() { Other::owner = "changed"; }"#, 1),
+            (r#"namespace N { namespace Other { static const char *owner = "other"; } void change() { Other::owner = "changed"; } }"#, 1),
+            ("struct Config { const char *&name; Config() : name(owner) {} };", 0),
+            ("struct Config { const char *&owner; Config() : owner(::owner) {} };", 0),
+            ("struct Config { const char *&name = owner; };", 0),
+            ("struct Config { const char *&name; }; Config c{owner};", 0),
+            ("void set(const char *&name = owner) {} void change() { set(); }", 0),
+            ("void change() { owner = \"other\"; }", 0),
+            ("void change() { ++owner; }", 0),
+            ("void change() { { int owner = 0; owner = 1; } ++owner; }", 0),
+            ("void change(int owner) { ++::owner; }", 0),
+            (
+                "void change() { const char *&ref = owner; ref = \"other\"; }",
+                0,
+            ),
+            (
+                "void change() { void inspect(int owner); owner = \"other\"; }",
+                0,
+            ),
+        ] {
+            std::fs::write(
+                &native,
+                format!("static const char *owner = \"demo\";\n{extra}\n{literal_owner}"),
+            )
+            .unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert_eq!(run.ani.bridges.len(), expected, "{extra}: {:?}", run.ani);
+        }
+        let escaped = literal_owner.replace(
+            "    if (env->FindNamespace",
+            "    getOwner() = \"other\";\n    if (env->FindNamespace",
+        );
+        std::fs::write(native, format!("static const char *owner = \"demo\";\nconst char *&getOwner() {{ return owner; }}\n{escaped}")).unwrap();
+        assert!(pipeline.run(dir.path()).unwrap().ani.bridges.is_empty());
+    }
+
+    #[test]
+    fn ani_file_static_owner_arguments_require_a_proven_value_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.ets"),
+            include_str!("../../../tests/fixtures/ani_bridge/demo.ets"),
+        )
+        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_bridge/native.cpp")
+            .replace("\"demo\"", "owner");
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for (before_lookup, bridges) in [
+            ("inspect(owner);", 1),
+            ("mutate(owner);", 0),
+            ("void (*change)(const char *&) = mutate; change(owner);", 0),
+            ("unindexed(owner);", 0),
+        ] {
+            let source = fixture.replace(
+                "    if (env->FindNamespace",
+                &format!("    {before_lookup}\n    if (env->FindNamespace"),
+            );
+            std::fs::write(
+                dir.path().join("native.cpp"),
+                format!("static const char *owner = \"demo\";\nvoid inspect(const char *);\nvoid mutate(const char *&p) {{ p = \"other\"; }}\n{source}"),
+            )
+            .unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert_eq!(
+                run.ani.bridges.len(),
+                bridges,
+                "{before_lookup}: {:?}",
+                run.ani
+            );
+        }
+    }
+
+    #[test]
+    fn ani_prefers_same_signature_implementation_in_the_registrar_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = include_str!("../../../tests/fixtures/ani_bridge/demo.ets");
+        let native = include_str!("../../../tests/fixtures/ani_bridge/native.cpp")
+            .replace("static int Echo", "int Echo");
+        for (file, namespace) in [("first", "demo"), ("second", "other")] {
+            std::fs::write(
+                dir.path().join(format!("{file}.ets")),
+                managed.replace("demo", namespace),
+            )
+            .unwrap();
+        }
+        let second = native
+            .replace("RegisterDemo", "RegisterOther")
+            .replace("\"demo\"", "\"other\"");
+        std::fs::write(dir.path().join("first.cpp"), &native).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        for (variant, expected) in [
+            (&second, 2),
+            (
+                &second.replace(
+                    "Echo(ani_env *, int value)",
+                    "Echo(ani_env *, double value)",
+                ),
+                0,
+            ),
+        ] {
+            std::fs::write(dir.path().join("second.cpp"), variant).unwrap();
+            let run = pipeline.run(dir.path()).unwrap();
+            assert_eq!(run.ani.bridges.len(), expected, "{:?}", run.ani);
+            let native = &run.programs.cxx.unwrap().program.symbols;
+            for bridge in &run.ani.bridges {
+                let implementation = native.function(bridge.cxx);
+                assert_eq!(implementation.file, bridge.registration.file);
+            }
         }
     }
 
