@@ -3785,7 +3785,12 @@ impl SymbolTable {
                 // A shared body is visible in every contributing unit and the
                 // files those units include (docs/ANALYSIS.md).
                 if let Some(tus) = self.shared_header_tus.get(&id) {
-                    return f.file == file || self.any_unit_sees(tus, file);
+                    // A header lowered as a unit of its own contributes that
+                    // header instead of includers; every file that includes it
+                    // sees the body (docs/ANALYSIS.md).
+                    return f.file == file
+                        || self.any_unit_sees(tus, file)
+                        || (tus.contains(&f.file) && self.file_sees(file, f.file));
                 }
                 // A body lowered in a unit other than its own file is that
                 // unit's copy. One lowered with its header is the header's:

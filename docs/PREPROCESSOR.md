@@ -911,6 +911,23 @@ included, under dependency ownership. If the prelude run hits a resource
 limit or fails, indexing warns and falls back to ordinary `--system-includes`;
 a failure to lower an already published prelude stops the analysis instead.
 
+`--canonical-project-headers` adds a shared-project variant on top of that
+prelude. Warm builds a multi-variant cache with the default cap (8) and exact
+fingerprint matching (approximate fallback disabled during warm), while the
+frozen TU replay pass selects the least-mismatched compatible stored variant
+(ties by stored order; incompatible entries are excluded and a miss expands
+inline). Journal lookups record that fallback policy and selected rank so
+speculative discovery is rejected when an unseen variant would change the
+choice. Every replayed project-header variant is lowered and merged into the
+final program once, then compacted for replays. Translation units lower
+without a per-TU project-header preamble, so project-header declarations remain
+global but are not replayed into each unit. A translation-unit preprocessing
+failure is reported on that unit like the default path. Project headers
+reached only through a macro-spelled include are not in the raw-scan warm set:
+because the replay pass freezes the expansion cache, they remain inline in the
+consuming unit instead of receiving a shared header unit. Header warming uses
+one in-flight unit per worker.
+
 This is a precision-for-speed tradeoff. One standard-library configuration
 serves every unit; standard macros are visible from the first line of each
 unit, not only after its first standard include; and standard declarations
@@ -1046,7 +1063,8 @@ cache as units 0..*n*−1 left it and on the run itself, never on when it ran or
 thread timing can make a run fail and repeat but cannot change what is committed.
 
 **Scheduling**, which affects only speed (`trace-cxx/src/expansion_discovery.rs`). Workers take
-units up to four per worker past the commit point. Each run is shown the stored variants plus the
+units up to four per worker past the commit point; header warming uses one in-flight unit per
+worker to bound the large per-run journal. Each run is shown the stored variants plus the
 kept-back entries of the finished, uncommitted runs ahead of it
 (`PreprocessOptions::expansion_journals_ahead`), so a unit that only replays an earlier unit's new
 variant need not wait for that unit to commit. A run is discarded, and its unit queued again, as soon

@@ -1946,13 +1946,30 @@ impl PreprocessorState {
             fallbacks: &self.fallback_macros,
             hashes: &mut self.macro_hashes,
         };
+        let fallback = self.opts.canonical_project_headers;
         if let Some(journal) = self.journal.as_mut() {
             let ahead = &self.opts.expansion_journals_ahead;
-            return journal.lookup(&key, cache, ahead, |deps| env.satisfies(deps));
+            return journal.lookup(&key, cache, ahead, fallback, |deps| {
+                fallback_variant_rank(&mut env, deps, fallback)
+            });
         }
         let guard = cache.read().ok()?;
         let variants = guard.get(&key)?;
-        let at = variants.iter().position(|e| env.satisfies(&e.deps))?;
+        let mut best = usize::MAX;
+        let mut at = None;
+        for (i, variant) in variants.iter().enumerate() {
+            let score = fallback_variant_rank(&mut env, &variant.deps, fallback);
+            if score == 0 {
+                best = 0;
+                at = Some(i);
+                break;
+            }
+            if score < best {
+                best = score;
+                at = Some(i);
+            }
+        }
+        let at = at.filter(|_| best != usize::MAX)?;
         Some((at, variants[at].clone()))
     }
 
@@ -5811,6 +5828,42 @@ impl MacroEnv<'_> {
         Some(h)
     }
 
+    /// Number of fingerprint requirements this environment fails. Used only
+    /// by the explicit canonical-project fallback; zero means an exact match.
+    fn mismatch_score(&mut self, deps: &crate::MacroFingerprint) -> usize {
+        let mut score = 0;
+        for (name, hash) in &deps.defined {
+            if self.binding_hash(name) != Some(*hash) {
+                score += 1;
+            }
+        }
+        for (path, sig) in &deps.required_headers {
+            if self.headers.get(path).copied() != Some(*sig) {
+                score += 1;
+            }
+        }
+        if deps
+            .header_context_size
+            .is_some_and(|size| size != self.headers.len())
+        {
+            score += 1;
+        }
+        if deps.undefined.len() <= self.macros.len() {
+            score += deps
+                .undefined
+                .iter()
+                .filter(|name| self.macros.contains_key(name.as_ref()))
+                .count();
+        } else {
+            score += self
+                .macros
+                .keys()
+                .filter(|name| deps.undefined.contains(name.as_ref()))
+                .count();
+        }
+        score
+    }
+
     /// Does `deps` describe this environment?
     fn satisfies(&mut self, deps: &crate::MacroFingerprint) -> bool {
         let macros = self.macros;
@@ -5832,6 +5885,25 @@ impl MacroEnv<'_> {
             |path| headers.get(path).copied(),
             || headers.len(),
         )
+    }
+}
+
+/// Rank a stored variant for exact matching or the explicit canonical-project
+/// fallback. `incompatible` is a hard rejection, never an ordinary mismatch:
+/// such an entry must not serve any consumer (see `publish_variant`), so the
+/// fallback returns `usize::MAX` for it and expands the header inline if no
+/// usable variant remains.
+fn fallback_variant_rank(
+    env: &mut MacroEnv<'_>,
+    deps: &crate::MacroFingerprint,
+    fallback: bool,
+) -> usize {
+    if env.satisfies(deps) {
+        0
+    } else if fallback && !deps.incompatible {
+        1 + env.mismatch_score(deps)
+    } else {
+        usize::MAX
     }
 }
 
@@ -8602,6 +8674,44 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
             result.output.contains("CUSTOM_CONTAINER"),
             "an #ifndef-guarded real definition must beat the builtin fallback: {}",
             result.output
+        );
+    }
+
+    #[test]
+    fn canonical_fallback_rejects_incompatible_variants() {
+        let macros = MacroTable::default();
+        let headers = FxHashMap::default();
+        let fallbacks = FxHashSet::default();
+        let mut hashes = FxHashMap::default();
+        let mut env = MacroEnv {
+            macros: &macros,
+            headers: &headers,
+            fallbacks: &fallbacks,
+            hashes: &mut hashes,
+        };
+        let incompatible = crate::MacroFingerprint {
+            incompatible: true,
+            ..Default::default()
+        };
+        let mismatched = crate::MacroFingerprint {
+            defined: vec![
+                (std::sync::Arc::from("A"), 1),
+                (std::sync::Arc::from("B"), 2),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            fallback_variant_rank(&mut env, &incompatible, true),
+            usize::MAX
+        );
+        assert_eq!(
+            fallback_variant_rank(&mut env, &incompatible, false),
+            usize::MAX
+        );
+        assert_eq!(fallback_variant_rank(&mut env, &mismatched, true), 3);
+        assert_eq!(
+            fallback_variant_rank(&mut env, &mismatched, false),
+            usize::MAX
         );
     }
 

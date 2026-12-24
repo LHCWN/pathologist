@@ -115,16 +115,6 @@ pub struct AbstractLocation {
     pub desc: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn constraint_size() {
-        assert_eq!(std::mem::size_of::<Constraint>(), 24);
-    }
-}
-
 /// The index of a constraint in `Pag::constraints`: which load or store a
 /// [`crate::MemoryAccess`] belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -134,5 +124,15 @@ impl ConstraintId {
     #[inline]
     pub fn index(self) -> usize {
         self.0 as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constraint_size() {
+        assert_eq!(std::mem::size_of::<Constraint>(), 24);
     }
 }
