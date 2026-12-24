@@ -523,16 +523,16 @@ impl FnModelSet {
         self.by_name.insert(model.name.clone(), model);
     }
 
+    #[allow(
+        dead_code,
+        reason = "public model lookup used by integration tests and embedders"
+    )]
     pub fn get(&self, name: &str) -> Option<&FnModel> {
         self.by_name.get(name)
     }
 
     pub fn len(&self) -> usize {
         self.by_name.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &FnModel> {
@@ -558,6 +558,13 @@ impl FnModelSet {
     /// file). Entries override same-name models already in `self`.
     pub fn merge_toml_str(&mut self, s: &str) -> Result<(), String> {
         let cfg: ModelsConfig = toml::from_str(s).map_err(|e| e.to_string())?;
+        if let Some(version) = cfg.version {
+            if version != 1 {
+                return Err(format!(
+                    "unsupported models config version {version}; expected 1"
+                ));
+            }
+        }
         for container in cfg.container {
             Arc::make_mut(&mut self.containers).register(container)?;
         }
@@ -590,6 +597,10 @@ impl FnModelSet {
     }
 
     /// Parse a TOML configuration into a fresh set on top of the built-ins.
+    #[allow(
+        dead_code,
+        reason = "public TOML model configuration API used by integration tests and embedders"
+    )]
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
         let mut set = Self::builtin();
         set.merge_toml_str(s)?;
@@ -881,7 +892,6 @@ impl<'m> ModelLookup<'m> {
 #[derive(serde::Deserialize)]
 struct ModelsConfig {
     #[serde(default)]
-    #[allow(dead_code)]
     version: Option<u64>,
     #[serde(rename = "model", default)]
     model: Vec<RawModel>,
@@ -1288,6 +1298,14 @@ effects = [ { kind = "dlsym", param = 1 } ]
             m.get("memcpy").unwrap().effects,
             vec![Effect::MemCopy { dst: 0, src: 1 }]
         );
+    }
+
+    #[test]
+    fn toml_config_version_must_be_supported() {
+        assert!(FnModelSet::from_toml_str("version = 1\n").is_ok());
+        assert!(FnModelSet::from_toml_str("").is_ok());
+        let error = FnModelSet::from_toml_str("version = 2\n").unwrap_err();
+        assert!(error.contains("version 2"), "{error}");
     }
 
     #[test]

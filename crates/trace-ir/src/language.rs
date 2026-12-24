@@ -22,13 +22,6 @@ pub enum Language {
 }
 
 impl Language {
-    pub fn is_ecma(self) -> bool {
-        matches!(
-            self,
-            Language::JavaScript | Language::TypeScript | Language::ArkTs
-        )
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Language::C => "c",

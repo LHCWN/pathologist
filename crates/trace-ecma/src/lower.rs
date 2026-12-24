@@ -447,14 +447,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn register_metadata(&mut self, unit_index: usize) {
-        let module_key = self.units[unit_index].module_key.clone();
+        let module_key = self.units[unit_index].module_key.as_str();
         let file = self.units[unit_index].file;
-        let module = self.facts.module_by_key[&module_key];
+        let module = self.facts.module_by_key[module_key];
         let interfaces = self.units[unit_index].decls.interfaces.clone();
         for interface in interfaces {
             self.facts.interfaces.push(EcmaInterface {
                 module,
-                symbol_key: internal_name(&module_key, &interface.path),
+                symbol_key: internal_name(module_key, &interface.path),
                 name: interface.name.clone(),
                 qualified_name: interface.path.clone(),
                 extends: interface.extends.clone(),
@@ -465,7 +465,7 @@ impl<'a> Lowerer<'a> {
         for enum_decl in enums {
             self.facts.enums.push(EcmaEnum {
                 module,
-                symbol_key: internal_name(&module_key, &enum_decl.path),
+                symbol_key: internal_name(module_key, &enum_decl.path),
                 name: enum_decl.name.clone(),
                 qualified_name: enum_decl.path.clone(),
                 span: to_span(file, enum_decl.span),
@@ -475,7 +475,7 @@ impl<'a> Lowerer<'a> {
         for alias in aliases {
             self.facts.aliases.push(EcmaTypeAlias {
                 module,
-                symbol_key: internal_name(&module_key, &alias.path),
+                symbol_key: internal_name(module_key, &alias.path),
                 name: alias.name.clone(),
                 qualified_name: alias.path.clone(),
                 span: to_span(file, alias.span),
@@ -484,9 +484,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn register_module_init(&mut self, unit_index: usize) {
-        let module_key = self.units[unit_index].module_key.clone();
+        let module_key = self.units[unit_index].module_key.as_str();
         let file = self.units[unit_index].file;
-        let name = internal_name(&module_key, "<module>");
+        let name = internal_name(module_key, "<module>");
         let span = Span::new(file, 1, 1);
         let id = self.program.symbols.alloc_fn_id();
         let fn_id = make_function(
@@ -505,8 +505,8 @@ impl<'a> Lowerer<'a> {
         self.module_inits.push(fn_id);
         self.facts.add_function(EcmaFunctionInfo {
             fn_id,
-            module: self.facts.module_by_key[&module_key],
-            symbol_key: internal_name(&module_key, "<module>"),
+            module: self.facts.module_by_key[module_key],
+            symbol_key: internal_name(module_key, "<module>"),
             name: "<module>".into(),
             qualified_name: "<module>".into(),
             kind: EcmaFunctionKind::ModuleInit,
@@ -2397,7 +2397,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn new_closure(&mut self, node: Node<'_>) -> FnId {
-        let module_key = self.units[self.current_unit].module_key.clone();
+        let module_key = self.units[self.current_unit].module_key.as_str();
         let file = self.units[self.current_unit].file;
         let span = self.span(node);
         let start = node.start_position();
@@ -2409,7 +2409,7 @@ impl<'a> Lowerer<'a> {
             char_column(&unit.source, &unit.line_starts, start.row, start.column)
         );
         let params = Vec::new();
-        let internal = internal_name(&module_key, &path);
+        let internal = internal_name(module_key, &path);
         let id = self.program.symbols.alloc_fn_id();
         let registered = make_function(
             self.program,
@@ -2424,12 +2424,12 @@ impl<'a> Lowerer<'a> {
             false,
             false,
         );
-        let module = self.facts.module_by_key[&module_key];
+        let module = self.facts.module_by_key[module_key];
         let (is_async, is_generator) = collect::callable_flags(node);
         self.facts.add_function(EcmaFunctionInfo {
             fn_id: registered,
             module,
-            symbol_key: internal_name(&module_key, &path),
+            symbol_key: internal_name(module_key, &path),
             name: "$closure".into(),
             qualified_name: path,
             kind: EcmaFunctionKind::Closure,
@@ -3181,7 +3181,7 @@ impl<'a> Lowerer<'a> {
         if let Some(&id) = self.externals.get(name) {
             return id;
         }
-        let module_key = self.units[unit].module_key.clone();
+        let module_key = self.units[unit].module_key.as_str();
         let file = self.units[unit].file;
 
         let internal = format!("ecma:external#{name}");
@@ -3199,7 +3199,7 @@ impl<'a> Lowerer<'a> {
             false,
             false,
         );
-        let module = self.facts.module_by_key[&module_key];
+        let module = self.facts.module_by_key[module_key];
         self.facts.add_function(EcmaFunctionInfo {
             fn_id: id,
             module,

@@ -2290,8 +2290,7 @@ impl PreprocessorState {
         let pushing_frame = cache_header && !self.opts.frozen_expansion_cache;
 
         let content: Arc<str> = if let Some(cache) = &self.opts.source_cache {
-            let key = canonical.clone();
-            if let Some(s) = cache.text(&key) {
+            if let Some(s) = cache.text(&canonical) {
                 Arc::clone(s)
             } else {
                 fs::read_to_string(path)
@@ -3036,7 +3035,7 @@ impl PreprocessorState {
         }
 
         let directive = match &tokens[i].kind {
-            TokenKind::Identifier(s) => s.clone(),
+            TokenKind::Identifier(s) => s.as_str(),
             // Inside a skipped group only the nesting matters (C11
             // 6.10.1p6): a line marker (`# 1 "x.c"`) or a `#!` line there
             // must not abort the file, which would also record the arm as
@@ -3053,7 +3052,7 @@ impl PreprocessorState {
         let record_line = tokens[start].line;
         i += 1;
 
-        match directive.as_str() {
+        match directive {
             "include" if self.is_active() => {
                 i = self.handle_include(tokens, i)?;
             }
@@ -3373,11 +3372,11 @@ impl PreprocessorState {
                         i += 1;
                         continue;
                     }
-                    let origin = tokens[i].clone();
+                    let origin = &tokens[i];
                     i += 1;
                     let def_arc = macro_def.unwrap();
                     let nested = self.parse_macro_args(tokens, &mut i).and_then(|args| {
-                        let expanded = self.expand_invocation(name, &origin, &def_arc, &args)?;
+                        let expanded = self.expand_invocation(name, origin, &def_arc, &args)?;
                         self.expand_operand_tokens(&expanded)
                     });
                     self.pop_expansion();
@@ -4765,7 +4764,7 @@ fn expand_gmock_method(macro_name: &str, origin: &Token, args: &MacroArgs) -> Ve
             // comma-containing type is one argument to gMock's variadic
             // machinery but several to a fixed parameter list.
             let signature = args.variadic_tokens(name_idx + 1);
-            let signature = trim_newlines(&signature).to_vec();
+            let signature = trim_newlines(&signature);
             let (ret, params) = match trailing_paren_group(&signature) {
                 // The trailing group of `void (*())(int)` is the returned
                 // pointer's parameter list, not the method's; neither the
@@ -4788,7 +4787,7 @@ fn expand_gmock_method(macro_name: &str, origin: &Token, args: &MacroArgs) -> Ve
                 // list. `int(int) const`, which gMock rejects too, would
                 // otherwise be spelled whole in front of the member name.
                 None if has_top_level_paren(&signature) => return Vec::new(),
-                None => (signature.clone(), empty_params()),
+                None => (signature.to_vec(), empty_params()),
             };
             let quals = if macro_name.starts_with("MOCK_CONST_") {
                 vec![synth("const")]

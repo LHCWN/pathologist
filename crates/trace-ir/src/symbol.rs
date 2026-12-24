@@ -1486,6 +1486,10 @@ impl ExplicitParams<'_> {
         self.len
     }
 
+    #[allow(
+        dead_code,
+        reason = "public parameter view API used by integration tests and embedders"
+    )]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -2145,15 +2149,6 @@ impl SymbolTable {
         id
     }
 
-    /// Override a file's language after interning.
-    pub fn set_file_language(&mut self, id: FileId, language: Language) {
-        if let Some(file) = self.files.get_mut(id.0 as usize) {
-            if file.id == id {
-                file.language = language;
-            }
-        }
-    }
-
     pub fn file_by_path(&self, path: &Path) -> Option<FileId> {
         self.file_by_path.get(path).copied()
     }
@@ -2164,13 +2159,6 @@ impl SymbolTable {
         if tu != header && self.headers_of.entry(tu).or_default().insert(header) {
             self.includers_of.entry(header).or_default().insert(tu);
         }
-    }
-
-    pub fn included_headers(
-        &self,
-        tu: crate::FileId,
-    ) -> Option<&std::collections::BTreeSet<crate::FileId>> {
-        self.headers_of.get(&tu)
     }
 
     /// Register a header every file sees, as one a canonical standard prelude
@@ -4071,6 +4059,10 @@ impl SymbolTable {
     /// for a direct site, or over every candidate for a site recovered by
     /// name. The solver wires exactly these, so anything that has to agree
     /// with its wiring asks here.
+    #[allow(
+        dead_code,
+        reason = "public symbol-level call resolution API used by integration tests and embedders"
+    )]
     pub fn callees_of(&self, cs: &CallSite) -> Vec<FnId> {
         self.callees_of_with_types(cs, None)
     }
@@ -4874,6 +4866,10 @@ impl SymbolTable {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "public symbol-table invariant helper used by integration tests"
+    )]
     pub fn function_ids_unique(&self) -> bool {
         let mut seen = std::collections::HashSet::new();
         self.functions.iter().all(|f| seen.insert(f.id))

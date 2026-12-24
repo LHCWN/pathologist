@@ -180,10 +180,11 @@ fn site_keys(
 fn require_reads(conn: &Connection, path: &Path, reads: &[(&str, &str)]) -> Result<()> {
     for (table, query) in reads {
         conn.prepare(query).map_err(|error| {
-            anyhow::anyhow!(
+            let message = format!(
                 "missing snapshot linking capability in {} ({table}): {error}; re-analyze the input with the current trace version",
                 path.display()
-            )
+            );
+            anyhow::Error::new(error).context(message)
         })?;
     }
     Ok(())
@@ -927,13 +928,14 @@ pub(super) fn link_native_snapshots<P: AsRef<Path>>(
     }
 
     if output.exists() {
-        if let Ok(out_canon) = output.canonicalize() {
-            if seen_inputs.contains(&out_canon) {
-                bail!(
-                    "output database '{}' matches an input database; cannot overwrite an active input database",
-                    output.display()
-                );
-            }
+        let out_canon = output
+            .canonicalize()
+            .with_context(|| format!("failed to access output database {}", output.display()))?;
+        if seen_inputs.contains(&out_canon) {
+            bail!(
+                "output database '{}' matches an input database; cannot overwrite an active input database",
+                output.display()
+            );
         }
     }
 

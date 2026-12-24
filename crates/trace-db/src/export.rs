@@ -32,6 +32,10 @@ pub struct ExportOptions {
 }
 
 impl ExportOptions {
+    #[allow(
+        dead_code,
+        reason = "public minimal export constructor used by integration tests and embedders"
+    )]
     pub fn minimal(output: PathBuf) -> Self {
         Self {
             output,

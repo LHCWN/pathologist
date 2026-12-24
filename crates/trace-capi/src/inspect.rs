@@ -138,11 +138,11 @@ pub unsafe extern "C" fn trace_db_find_functions(
     }
     let conn = &(*db).conn;
     let res = guard(|| {
-        let file = cstr(file)?.to_owned();
+        let file = cstr(file)?;
         if file.is_empty() {
             return Err(ApiError::InvalidArg("file must not be empty".to_string()));
         }
-        let fns = trace_db::find_functions_at(conn, &file, line).map_err(ApiError::from)?;
+        let fns = trace_db::find_functions_at(conn, file, line).map_err(ApiError::from)?;
         let mut arena = Arena::new();
         let items = fns
             .into_iter()
@@ -256,7 +256,7 @@ pub unsafe extern "C" fn trace_db_find_symbols(
     }
     let conn = &(*db).conn;
     let res = guard(|| {
-        let file = cstr(file)?.to_owned();
+        let file = cstr(file)?;
         if file.is_empty() {
             return Err(ApiError::InvalidArg("file must not be empty".to_string()));
         }
@@ -265,7 +265,7 @@ pub unsafe extern "C" fn trace_db_find_symbols(
                 "line and column must be >= 1 (positions are 1-based)".to_string(),
             ));
         }
-        let syms = trace_db::find_symbols_at(conn, &file, line, col).map_err(ApiError::from)?;
+        let syms = trace_db::find_symbols_at(conn, file, line, col).map_err(ApiError::from)?;
         let mut arena = Arena::new();
         let items = syms
             .into_iter()

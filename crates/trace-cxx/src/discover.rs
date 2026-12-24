@@ -2,15 +2,6 @@ use std::path::{Path, PathBuf};
 use trace_preproc::Language;
 use walkdir::WalkDir;
 
-pub fn discover_c_files(root: &Path) -> Vec<PathBuf> {
-    discover_source_files(root).0
-}
-
-/// `.h` files under the analyzed tree (for struct layouts), not external include dirs.
-pub fn discover_header_files(root: &Path) -> Vec<PathBuf> {
-    discover_source_files(root).1
-}
-
 /// Translation-unit source extensions: C plus the C++ spellings.
 pub const TU_EXTENSIONS: &[&str] = &["c", "cpp", "cc", "cxx", "c++", "C"];
 /// Header extensions pulled in via `#include` (and macro-warmed).
@@ -92,12 +83,16 @@ mod tests {
         std::fs::write(&header, "struct S {};\n").unwrap();
         std::fs::write(&idl, "interface IFoo {};\n").unwrap();
 
-        assert_eq!(discover_c_files(dir.path()), vec![source.clone()]);
-        assert_eq!(discover_header_files(dir.path()), vec![header]);
+        assert_eq!(
+            discover_source_files(dir.path()),
+            (vec![source.clone()], vec![header])
+        );
         // A single-file root keeps the same classification.
-        assert_eq!(discover_c_files(&source), vec![source.clone()]);
-        assert!(discover_header_files(&source).is_empty());
-        assert!(discover_c_files(&idl).is_empty());
+        assert_eq!(
+            discover_source_files(&source),
+            (vec![source.clone()], Vec::new())
+        );
+        assert_eq!(discover_source_files(&idl), (Vec::new(), Vec::new()));
     }
 
     #[test]

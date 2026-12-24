@@ -1576,14 +1576,14 @@ fn solve(
                     if abstract_loc.kind != LocKind::StringLit {
                         continue;
                     }
-                    let name = abstract_loc.desc.clone();
+                    let name = abstract_loc.desc.as_str();
                     let target = pag.node_target(program, dst);
                     // A dlsym name is a linkage name, so the global namespace
                     // bucket holds every entry it can name — including the
                     // `::name` spelling. Scanning the whole function table
                     // instead cost one pass over the program per string
                     // literal reaching a dlsym site.
-                    for id in program.symbols.functions_in_namespace("", &name) {
+                    for id in program.symbols.functions_in_namespace("", name) {
                         if program.symbols.function(id).target == target {
                             if let Some(&fn_loc) = pag.fn_locations.get(&id) {
                                 add_pts(&mut st, dst, fn_loc);
@@ -1841,8 +1841,8 @@ fn solve(
     }
     if std::env::var("TRACE_DEBUG_IPC").is_ok() {
         for bridge in &pag.ipc_bridges {
-            let caller = program.symbols.function(bridge.proxy_method).name.clone();
-            let callee = program.symbols.function(bridge.stub_handler).name.clone();
+            let caller = &program.symbols.function(bridge.proxy_method).name;
+            let callee = &program.symbols.function(bridge.stub_handler).name;
             eprintln!("[ipc] bridge: {caller}  -->  {callee}");
         }
         eprintln!("[ipc] total bridges: {}", pag.ipc_bridges.len());

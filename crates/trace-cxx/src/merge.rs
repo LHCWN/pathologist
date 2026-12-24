@@ -2536,7 +2536,7 @@ mod tests {
             vec![("inner".into(), tag("Inner", Vec::new()))],
         ));
         header.intern(tag("Inner", vec![int_field("x")]));
-        header.register_alias("OuterAlias", tag("Outer", Vec::new()));
+        header.register_alias("OuterAlias", &tag("Outer", Vec::new()));
         let alias_spelling = Arc::<str>::from("Outer");
         header.set_alias_type_spelling("OuterAlias", &alias_spelling);
         let specialization = "std::vector<Outer*>";

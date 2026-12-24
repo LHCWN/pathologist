@@ -57,6 +57,10 @@ pub type MacroTable = IndexMap<Arc<str>, Arc<MacroDef>>;
 pub type SharedMacroTable = Arc<RwLock<MacroTable>>;
 
 #[must_use]
+#[allow(
+    dead_code,
+    reason = "public shared macro table API used by preprocessor tests and embedders"
+)]
 pub fn new_shared_macro_table() -> SharedMacroTable {
     Arc::new(RwLock::new(MacroTable::new()))
 }
@@ -87,6 +91,10 @@ pub fn predefined_macros(language: Language) -> &'static [(&'static str, &'stati
 /// command-line `-D` definitions, in that order, their bodies lexed as
 /// `language` (see [`Language`] for what differs).
 #[must_use]
+#[allow(
+    dead_code,
+    reason = "public macro-table seeding API used by preprocessor tests and embedders"
+)]
 pub fn macro_table_from_defines(
     defines: &indexmap::IndexMap<String, String>,
     language: Language,

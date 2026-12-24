@@ -577,6 +577,10 @@ pub fn build_program_with_jobs(
 
 /// Build a complete program for analysis, releasing merge-only indexes before
 /// finalization. Use `build_program_with_jobs` when more units will be merged.
+#[allow(
+    dead_code,
+    reason = "public analysis builder with configurable jobs used by tests and embedders"
+)]
 pub fn build_program_for_analysis_with_jobs(
     root: &Path,
     opts: &PreprocessOptions,
@@ -722,8 +726,7 @@ fn build_program_inner(
         let directory = trace_ir::canonicalize(directory);
         let system_paths = database
             .shared_system_paths()
-            .unwrap_or(&opts.system_include_paths)
-            .to_vec();
+            .unwrap_or(opts.system_include_paths.as_slice());
         let mut probe = crate::compiler_includes::CompilerIncludes::default();
         if opts.compiler_predefines || opts.compiler.is_some() {
             // Probe only languages that project units/headers can use, so a
@@ -801,7 +804,7 @@ fn build_program_inner(
                 &mut project_compiler_warnings,
             ))
         } else {
-            probe.for_project(&directory, &system_paths)
+            probe.for_project(&directory, system_paths)
         }
     } else {
         None
@@ -1911,7 +1914,7 @@ fn build_program_inner(
         });
         header_ir_map.plan(keys);
     }
-    let header_ir = Arc::new(header_ir_map);
+    let header_ir = header_ir_map;
     crate::memory::reclaim_unused_pages();
     index_progress(format!(
         "pch-done: {:.1}s ({} units)",
@@ -5266,7 +5269,7 @@ fn register_typedef_alias(
             let name = format!("{cls}::{alias}");
             program.types.register_alias_with_reference_kind(
                 &name,
-                desc,
+                &desc,
                 reference,
                 rvalue_reference,
             );
@@ -5285,12 +5288,9 @@ fn register_typedef_alias(
     }
     if ctx.is_cpp && ctx.ns_stack.iter().any(Option::is_some) {
         let qual = ctx.qualify(&alias);
-        program.types.register_alias_with_reference_kind(
-            &qual,
-            desc.clone(),
-            reference,
-            rvalue_reference,
-        );
+        program
+            .types
+            .register_alias_with_reference_kind(&qual, &desc, reference, rvalue_reference);
         program.types.register_alias_qualification(&qual, cv);
         if let Some(spelling) = &type_spelling {
             program.types.set_alias_type_spelling(&qual, spelling);
@@ -5310,7 +5310,7 @@ fn register_typedef_alias(
     }
     program
         .types
-        .register_alias_with_reference_kind(&alias, desc, reference, rvalue_reference);
+        .register_alias_with_reference_kind(&alias, &desc, reference, rvalue_reference);
     if ctx.is_cpp {
         program.types.register_alias_qualification(&alias, cv);
     }
@@ -6382,7 +6382,7 @@ fn lower_struct_specifier(
         // The C++ spelling of a struct that keeps its C tag still names it.
         program.types.register_alias(
             &tag.spelling,
-            TypeDesc::Struct {
+            &TypeDesc::Struct {
                 name: reg_name.clone(),
                 fields: Vec::new(),
             },
@@ -6403,16 +6403,16 @@ fn lower_struct_specifier(
         } else {
             program.types.declare_struct(&reg_name);
         }
-        let derived = reg_name.clone();
+        let derived = reg_name.as_str();
         let anonymous_in =
             (has_body && ctx.in_anonymous_namespace()).then(|| node_span(program, ctx, node).file);
         if let Some(file) = anonymous_in {
-            program.mark_class_anonymous(&derived, file);
+            program.mark_class_anonymous(derived, file);
         }
         if class_specifier_is_final(source, node) {
             match anonymous_in {
-                Some(file) => program.mark_anonymous_class_final(&derived, file),
-                None => program.mark_class_final(&derived),
+                Some(file) => program.mark_anonymous_class_final(derived, file),
+                None => program.mark_class_final(derived),
             }
         }
         // Only the primary template records its parameters: a partial or
@@ -6431,7 +6431,7 @@ fn lower_struct_specifier(
             && source[node.end_byte()..].trim_start().starts_with(';');
         let in_template = ctx.template_depth.get() > 0;
         let modeled_template =
-            in_template && is_primary_template && ctx.container_models.get(&derived).is_some();
+            in_template && is_primary_template && ctx.container_models.get(derived).is_some();
         let path: Vec<Node> =
             if in_template && (has_bases || is_forward_declaration || modeled_template) {
                 ancestors(ctx, node).collect()
@@ -6457,9 +6457,7 @@ fn lower_struct_specifier(
             .and_then(|t| t.cached_field("parameters"));
         if in_template && is_primary_template {
             if let Some(params) = params.or_else(|| enclosing_template_parameters(node)) {
-                container_elements::record_template_defaults(
-                    program, ctx, source, &derived, params,
-                );
+                container_elements::record_template_defaults(program, ctx, source, derived, params);
             }
         }
         let mut own_template = params
@@ -6524,7 +6522,7 @@ fn lower_struct_specifier(
                             .cloned()
                             .unwrap_or_else(|| ctx.namespace_scope());
                         program.add_template_base(
-                            &derived,
+                            derived,
                             qualified,
                             &declaration_scope,
                             is_dependent,
@@ -6552,9 +6550,9 @@ fn lower_struct_specifier(
                         }
                     }
                     if let Some(file) = anonymous_in {
-                        program.add_anonymous_base(&derived, file, &resolved_base);
+                        program.add_anonymous_base(derived, file, &resolved_base);
                     }
-                    program.add_inheritance(&derived, &resolved_base);
+                    program.add_inheritance(derived, &resolved_base);
                 }
             }
         }
@@ -6564,7 +6562,7 @@ fn lower_struct_specifier(
             let anonymous_in = ctx
                 .in_anonymous_namespace()
                 .then(|| node_span(program, ctx, node).file);
-            program.add_class_template_fact(&derived, anonymous_in, &own_template);
+            program.add_class_template_fact(derived, anonymous_in, &own_template);
         }
         // What a concrete templated base reaches through its parameters is a
         // base too, and member lookups in the rest of this unit see it. The
@@ -6575,7 +6573,7 @@ fn lower_struct_specifier(
             for (spelling, declaration_scope) in concrete_template_bases {
                 crate::template_bases::add_parameter_bases(
                     program,
-                    &derived,
+                    derived,
                     &spelling,
                     &declaration_scope,
                     (file, unit),
@@ -24086,7 +24084,7 @@ fn lower_designated_subobjects(
                         let name = node_text(source, &name_node);
                         let cls = match selected.desc.as_ref() {
                             TypeDesc::Struct { name, .. } | TypeDesc::Union { name, .. } => {
-                                name.clone()
+                                name.as_str()
                             }
                             _ => {
                                 valid = false;
@@ -24096,7 +24094,7 @@ fn lower_designated_subobjects(
                         let fields = if at_root {
                             elements.clone()
                         } else {
-                            initializer_subobjects(program, ctx, &selected, &cls, span)
+                            initializer_subobjects(program, ctx, &selected, cls, span)
                         };
                         if let Some(index) = fields
                             .iter()
@@ -24114,7 +24112,7 @@ fn lower_designated_subobjects(
                         } else {
                             // A union's positional list contains only its first
                             // member; a designator may name any declared member.
-                            let tid = program.types.class_type_id(&cls).unwrap_or_else(|| {
+                            let tid = program.types.class_type_id(cls).unwrap_or_else(|| {
                                 program.types.intern(selected.desc.as_ref().clone())
                             });
                             let Some(fid) = program.types.field_id_by_name(tid, name) else {
@@ -24125,7 +24123,7 @@ fn lower_designated_subobjects(
                             let layout = program.types.get(tid).layout.fields[&fid].clone();
                             let location = node_span(program, ctx, designator);
                             selected = initializer_field(
-                                program, ctx, &selected, &cls, fid, &layout, location,
+                                program, ctx, &selected, cls, fid, &layout, location,
                             );
                         }
                         at_root = false;
@@ -28528,7 +28526,7 @@ fn record_initializer_element_origins(
 /// Declared field names of the struct type behind `base`, in order.
 fn positional_struct_fields(program: &Program, base: VarId) -> Vec<Option<String>> {
     let ty = program.symbols.variable(base).type_id;
-    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref().clone() else {
+    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref() else {
         return Vec::new();
     };
     if name.is_empty() {
@@ -28536,7 +28534,7 @@ fn positional_struct_fields(program: &Program, base: VarId) -> Vec<Option<String
     }
     let Some(tid) = program
         .types
-        .type_id_by_tag(&name, trace_ir::TypeKind::Struct)
+        .type_id_by_tag(name, trace_ir::TypeKind::Struct)
     else {
         return Vec::new();
     };
@@ -28552,12 +28550,12 @@ fn positional_struct_fields(program: &Program, base: VarId) -> Vec<Option<String
 
 fn field_id_for(program: &Program, base: VarId, fname: &str) -> Option<trace_ir::FieldId> {
     let ty = program.symbols.variable(base).type_id;
-    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref().clone() else {
+    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref() else {
         return None;
     };
     let tid = program
         .types
-        .type_id_by_tag(&name, trace_ir::TypeKind::Struct)?;
+        .type_id_by_tag(name, trace_ir::TypeKind::Struct)?;
     program.types.field_id_by_name(tid, fname)
 }
 
