@@ -66,10 +66,6 @@ fn parameter_shape(t: &TypeDesc, guesses: &[String], types: &mut TypeTable) -> T
 /// No PAG or solver: the same class/method and IPC rules over a compact
 /// declaration view. Callers apply their symbol/image ownership rules to the
 /// returned ordinary member candidates; IPC bridges deliberately cross images.
-pub fn link_graph_facts(facts: &LinkingFacts) -> (Vec<LinkedMember>, Vec<IpcBridge>) {
-    link_graph_facts_in_targets(facts, &FxHashMap::default())
-}
-
 /// Reconstruct each provider image before applying final dispatch boundaries.
 /// Targetless providers remain distinct through their source-analysis views.
 pub fn link_graph_facts_in_targets(
@@ -88,7 +84,7 @@ pub fn link_graph_facts_in_targets(
         }
     }
     for (name, desc) in &facts.aliases {
-        p.types.register_alias(name, desc.clone());
+        p.types.register_alias(name, desc);
     }
     for (derived, base) in &facts.bases {
         p.add_inheritance(derived, base);
@@ -404,7 +400,7 @@ mod tests {
     }
 
     fn targets(facts: &LinkingFacts) -> BTreeSet<(CallSiteId, FnId)> {
-        link_graph_facts(facts)
+        link_graph_facts_in_targets(facts, &FxHashMap::default())
             .0
             .into_iter()
             .map(|m| (m.site, m.callee))

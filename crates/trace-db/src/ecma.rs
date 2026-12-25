@@ -275,7 +275,7 @@ pub fn export_ecma_with_bridge_facts(
                 opts.trace_version,
                 ECMA_SCHEMA_VERSION,
                 program.root.display().to_string(),
-                chrono_lite_now(),
+                crate::unix_timestamp_secs(),
                 serde_json::json!({
                     "languages": ["ecma"],
                     "solver_partial": !analysis.solve.converged,
@@ -790,14 +790,6 @@ fn severity(severity: DiagnosticSeverity) -> &'static str {
     }
 }
 
-fn chrono_lite_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}", duration.as_secs())
-}
-
 /// Options for exporting a multi-language bundle.
 pub struct BundleExportOptions<'a> {
     pub output_dir: &'a Path,
@@ -1235,7 +1227,7 @@ fn export_meta<'a>(
                 trace_version,
                 META_SCHEMA_VERSION,
                 target_root.display().to_string(),
-                chrono_lite_now(),
+                crate::unix_timestamp_secs(),
                 serde_json::json!({
                     "bundle": true,
                     "bridge_passes": links.passes,

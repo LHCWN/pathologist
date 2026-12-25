@@ -8880,7 +8880,12 @@ void f(int x) {}
             let func = program.symbols.function(id);
             func.is_defined
                 && func.params.len() == 1
-                && program.symbols.variable(func.params[0]).type_id == program.types.double()
+                && program
+                    .types
+                    .get(program.symbols.variable(func.params[0]).type_id)
+                    .desc
+                    .as_ref()
+                    == &TypeDesc::Double
         })
         .collect();
     assert_eq!(f_double_defs.len(), 1, "f(double) definition must exist");

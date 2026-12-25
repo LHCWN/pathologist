@@ -198,11 +198,6 @@ fn pos_at(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<FlowSite>> {
     )
 }
 
-/// The last component of a qualified name.
-fn short(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
-}
-
 /// Variable kinds whose storage outlives any one invocation.
 fn is_static_storage(var_kind: &str) -> bool {
     matches!(var_kind, "global" | "file_static" | "fn_static")
@@ -1680,7 +1675,7 @@ pub fn resolve_slice_start(
             );
         }
         Ok(Some(SliceStart {
-            name: short(&first.name).to_string(),
+            name: trace_ir::last_qualified_segment(&first.name).to_string(),
             kind: "variable".into(),
             at: FlowSite {
                 path: first.path.clone(),
@@ -1705,8 +1700,11 @@ pub fn resolve_slice_start(
         .and_then(|p| vars.remove(p.as_str()))
         .unwrap_or_default();
     if ident.is_none() {
-        let candidates: BTreeSet<&str> =
-            cells.keys().chain(vars.keys()).map(|n| short(n)).collect();
+        let candidates: BTreeSet<&str> = cells
+            .keys()
+            .chain(vars.keys())
+            .map(|n| trace_ir::last_qualified_segment(n))
+            .collect();
         if candidates.len() > 1 {
             bail!(
                 "several values move on {file}:{line} and no identifier at column {col} \
@@ -1760,7 +1758,10 @@ pub fn resolve_slice_start(
             .collect();
         let nodes = super::flow_nodes_of_variables(conn, &var_ids, false)?;
         Ok(Some(SliceStart {
-            name: ident.map_or_else(|| short(full).to_string(), str::to_string),
+            name: ident.map_or_else(
+                || trace_ir::last_qualified_segment(full).to_string(),
+                str::to_string,
+            ),
             kind: "variable".into(),
             at: site,
             nodes,

@@ -431,7 +431,9 @@ entries:
 ### Configuration format
 
 TOML, one `[[model]]` table per function; loaded via `--models <FILE>` (repeatable;
-later files override earlier entries and built-ins):
+later files override earlier entries and built-ins). The optional `version`
+field must be `1` when present; omitting it means version 1, and any other
+value is rejected when the file is loaded:
 
 ```toml
 version = 1

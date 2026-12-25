@@ -2,6 +2,34 @@
 
 All notable changes to `trace` are documented in this file.
 
+## 0.3.1 - 2026-12-26
+
+### Changed
+
+- Model configuration files now validate their optional `version` field:
+  `version = 1` (or omitting it) is accepted, while any other version is
+  rejected instead of being silently ignored.
+  [Model configuration](docs/MODELS.md#configuration-format)
+- Native snapshot linking preserves the underlying database error as the cause
+  of missing-capability errors.
+
+### Breaking changes
+
+- Removed unused public Rust APIs from the workspace crates, including
+  `trace_analysis::CallGraph` and `link_graph_facts`,
+  `trace_analysis::Pag::{field_loc_for_parent, field_slot_arity}`,
+  `trace_cxx::IncludeGraph::{files_needing_includes, index_waves}`,
+  `trace_cxx::discover::{discover_c_files, discover_header_files}`,
+  `trace_cxx::parse::SourceLang::from_path`, `trace_db::inspect::CallChain::depth`,
+  `trace_ecma::{EcmaOutput::into_parts, EcmaFacts::module_id}`,
+  `trace_ir::Language::is_ecma`, `trace_ir::TypeFields::new`,
+  `trace_ir::TypeTable::{double, register_alias_with_reference}`, obsolete
+  integer-enum aliases, and several
+  `LineMap`, `SymbolTable`, `TypeTable`, `Lexer`, and `SourceCache` helpers.
+- `trace_ir::TypeTable::register_alias` and
+  `register_alias_with_reference_kind` now borrow `TypeDesc` instead of taking
+  it by value.
+
 ## 0.3.0 - 2026-12-21
 
 ### Added

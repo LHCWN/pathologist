@@ -2307,8 +2307,7 @@ impl PreprocessorState {
         let pushing_frame = cache_header && !self.opts.frozen_expansion_cache;
 
         let content: Arc<str> = if let Some(cache) = &self.opts.source_cache {
-            let key = canonical.clone();
-            if let Some(s) = cache.text(&key) {
+            if let Some(s) = cache.text(&canonical) {
                 Arc::clone(s)
             } else {
                 fs::read_to_string(path)
@@ -3053,7 +3052,7 @@ impl PreprocessorState {
         }
 
         let directive = match &tokens[i].kind {
-            TokenKind::Identifier(s) => s.clone(),
+            TokenKind::Identifier(s) => s.as_str(),
             // Inside a skipped group only the nesting matters (C11
             // 6.10.1p6): a line marker (`# 1 "x.c"`) or a `#!` line there
             // must not abort the file, which would also record the arm as
@@ -3070,7 +3069,7 @@ impl PreprocessorState {
         let record_line = tokens[start].line;
         i += 1;
 
-        match directive.as_str() {
+        match directive {
             "include" if self.is_active() => {
                 i = self.handle_include(tokens, i)?;
             }
@@ -3390,11 +3389,11 @@ impl PreprocessorState {
                         i += 1;
                         continue;
                     }
-                    let origin = tokens[i].clone();
+                    let origin = &tokens[i];
                     i += 1;
                     let def_arc = macro_def.unwrap();
                     let nested = self.parse_macro_args(tokens, &mut i).and_then(|args| {
-                        let expanded = self.expand_invocation(name, &origin, &def_arc, &args)?;
+                        let expanded = self.expand_invocation(name, origin, &def_arc, &args)?;
                         self.expand_operand_tokens(&expanded)
                     });
                     self.pop_expansion();
@@ -4702,118 +4701,117 @@ fn expand_gmock_method(macro_name: &str, origin: &Token, args: &MacroArgs) -> Ve
         Token::new(kind, origin.line, origin.col).with_macro_hide(origin, macro_name)
     };
     let empty_params = || vec![synth("("), synth(")")];
-    let (ret, name, params, quals): (Vec<Token>, &[Token], Vec<Token>, Vec<Token>) =
-        if macro_name == "MOCK_METHOD" {
-            let (Some(ret), Some(name), Some(params)) = (
-                args.args.first().map(|a| trim_newlines(a)),
-                args.args.get(1).map(|a| trim_newlines(a)),
-                args.args.get(2).map(|a| trim_newlines(a)),
-            ) else {
-                return Vec::new();
-            };
-            // gMock spells the parameters as one parenthesized group. If they
-            // are not, the invocation is malformed (most likely an
-            // unparenthesized comma-containing type, which gMock rejects too)
-            // and any expansion of it would be a broken declaration.
-            if trailing_paren_group(params) != Some(0) {
-                return Vec::new();
-            }
-            // gMock spells the spec list as one parenthesized group, and
-            // only its top-level items are specifiers: an identifier nested
-            // in one of their argument lists belongs to an expression, not to
-            // the declaration — the `const` of
-            // `noexcept(is_nothrow<const T&>::value)` is part of the type it
-            // asks about, and `Calltype(final)` names a calling convention.
-            let spec = strip_outer_parens(trim_newlines(
-                args.args.get(3).map(Vec::as_slice).unwrap_or_default(),
-            ));
-            // Of the spec list only what C++ accepts on a declaration
-            // survives, spelled in the order C++ wants it: cv-qualifier,
-            // ref-qualifier, exception specification, virt-specifiers.
-            // `Calltype(...)` has no declaration spelling and is dropped.
-            let has = |q: &str| top_level_ident(spec, q).is_some();
-            let mut quals: Vec<Token> = Vec::new();
-            if has("const") {
-                quals.push(synth("const"));
-            }
-            // `ref(&)` / `ref(&&)` carry the ref-qualifier the mocked method
-            // is declared with; overload and override matching need it.
-            if let Some(inner) = spec_group(spec, "ref") {
-                quals.extend(inner.iter().cloned());
-            }
-            if has("noexcept") {
-                quals.push(synth("noexcept"));
-                // `noexcept(expr)` is not the same declaration as `noexcept`.
-                if let Some(inner) = spec_group(spec, "noexcept") {
-                    quals.push(synth("("));
-                    quals.extend(inner.iter().cloned());
-                    quals.push(synth(")"));
-                }
-            }
-            for q in ["override", "final"] {
-                if has(q) {
-                    quals.push(synth(q));
-                }
-            }
-            let ret = trim_newlines(strip_outer_parens(ret));
-            // One pair of parentheses is gMock's comma protection; a comma
-            // still left outside every `<…>` means the argument never was a
-            // single type, which gMock rejects too.
-            if has_top_level_comma(ret) {
-                return Vec::new();
-            }
-            let ret = if is_parenthesized_declarator(ret) {
-                vec![synth("void")]
-            } else {
-                ret.to_vec()
-            };
-            (ret, name, strip_param_parens(params), quals)
-        } else {
-            // `MOCK_METHODn_WITH_CALLTYPE(calltype, name, signature)` puts the
-            // calling convention first; it has no bearing on the declaration.
-            let name_idx = usize::from(macro_name.ends_with("_WITH_CALLTYPE"));
-            let Some(name) = args.args.get(name_idx).map(|a| trim_newlines(a)) else {
-                return Vec::new();
-            };
-            if args.args.len() <= name_idx + 1 {
-                return Vec::new();
-            }
-            // Rejoin any argument the macro call split: a signature naming a
-            // comma-containing type is one argument to gMock's variadic
-            // machinery but several to a fixed parameter list.
-            let signature = args.variadic_tokens(name_idx + 1);
-            let signature = trim_newlines(&signature).to_vec();
-            let (ret, params) = match trailing_paren_group(&signature) {
-                // The trailing group of `void (*())(int)` is the returned
-                // pointer's parameter list, not the method's; neither the
-                // type nor the arity survives, so keep just the member.
-                Some(open) if is_parenthesized_declarator(&signature[..open]) => {
-                    (vec![synth("void")], empty_params())
-                }
-                Some(open) => (
-                    trim_newlines(&signature[..open]).to_vec(),
-                    signature[open..].to_vec(),
-                ),
-                // No parameter list to split at: a bare return type keeps
-                // the member, but one that is a parenthesized declarator
-                // (`int (&())[4]`) cannot wrap the name any more than in the
-                // modern form.
-                None if is_parenthesized_declarator(&signature) => {
-                    (vec![synth("void")], empty_params())
-                }
-                // A group that is not the trailing one is not a parameter
-                // list. `int(int) const`, which gMock rejects too, would
-                // otherwise be spelled whole in front of the member name.
-                None if has_top_level_paren(&signature) => return Vec::new(),
-                None => (signature.clone(), empty_params()),
-            };
-            let quals = if macro_name.starts_with("MOCK_CONST_") {
-                vec![synth("const")]
-            } else {
-                Vec::new()
-            };
-            (ret, name, params, quals)
+    let (ret, name, params, quals): (Vec<Token>, &[Token], Vec<Token>, Vec<Token>) = if macro_name
+        == "MOCK_METHOD"
+    {
+        let (Some(ret), Some(name), Some(params)) = (
+            args.args.first().map(|a| trim_newlines(a)),
+            args.args.get(1).map(|a| trim_newlines(a)),
+            args.args.get(2).map(|a| trim_newlines(a)),
+        ) else {
+            return Vec::new();
         };
+        // gMock spells the parameters as one parenthesized group. If they
+        // are not, the invocation is malformed (most likely an
+        // unparenthesized comma-containing type, which gMock rejects too)
+        // and any expansion of it would be a broken declaration.
+        if trailing_paren_group(params) != Some(0) {
+            return Vec::new();
+        }
+        // gMock spells the spec list as one parenthesized group, and
+        // only its top-level items are specifiers: an identifier nested
+        // in one of their argument lists belongs to an expression, not to
+        // the declaration — the `const` of
+        // `noexcept(is_nothrow<const T&>::value)` is part of the type it
+        // asks about, and `Calltype(final)` names a calling convention.
+        let spec = strip_outer_parens(trim_newlines(
+            args.args.get(3).map(Vec::as_slice).unwrap_or_default(),
+        ));
+        // Of the spec list only what C++ accepts on a declaration
+        // survives, spelled in the order C++ wants it: cv-qualifier,
+        // ref-qualifier, exception specification, virt-specifiers.
+        // `Calltype(...)` has no declaration spelling and is dropped.
+        let has = |q: &str| top_level_ident(spec, q).is_some();
+        let mut quals: Vec<Token> = Vec::new();
+        if has("const") {
+            quals.push(synth("const"));
+        }
+        // `ref(&)` / `ref(&&)` carry the ref-qualifier the mocked method
+        // is declared with; overload and override matching need it.
+        if let Some(inner) = spec_group(spec, "ref") {
+            quals.extend(inner.iter().cloned());
+        }
+        if has("noexcept") {
+            quals.push(synth("noexcept"));
+            // `noexcept(expr)` is not the same declaration as `noexcept`.
+            if let Some(inner) = spec_group(spec, "noexcept") {
+                quals.push(synth("("));
+                quals.extend(inner.iter().cloned());
+                quals.push(synth(")"));
+            }
+        }
+        for q in ["override", "final"] {
+            if has(q) {
+                quals.push(synth(q));
+            }
+        }
+        let ret = trim_newlines(strip_outer_parens(ret));
+        // One pair of parentheses is gMock's comma protection; a comma
+        // still left outside every `<…>` means the argument never was a
+        // single type, which gMock rejects too.
+        if has_top_level_comma(ret) {
+            return Vec::new();
+        }
+        let ret = if is_parenthesized_declarator(ret) {
+            vec![synth("void")]
+        } else {
+            ret.to_vec()
+        };
+        (ret, name, strip_param_parens(params), quals)
+    } else {
+        // `MOCK_METHODn_WITH_CALLTYPE(calltype, name, signature)` puts the
+        // calling convention first; it has no bearing on the declaration.
+        let name_idx = usize::from(macro_name.ends_with("_WITH_CALLTYPE"));
+        let Some(name) = args.args.get(name_idx).map(|a| trim_newlines(a)) else {
+            return Vec::new();
+        };
+        if args.args.len() <= name_idx + 1 {
+            return Vec::new();
+        }
+        // Rejoin any argument the macro call split: a signature naming a
+        // comma-containing type is one argument to gMock's variadic
+        // machinery but several to a fixed parameter list.
+        let signature = args.variadic_tokens(name_idx + 1);
+        let signature = trim_newlines(&signature);
+        let (ret, params) = match trailing_paren_group(signature) {
+            // The trailing group of `void (*())(int)` is the returned
+            // pointer's parameter list, not the method's; neither the
+            // type nor the arity survives, so keep just the member.
+            Some(open) if is_parenthesized_declarator(&signature[..open]) => {
+                (vec![synth("void")], empty_params())
+            }
+            Some(open) => (
+                trim_newlines(&signature[..open]).to_vec(),
+                signature[open..].to_vec(),
+            ),
+            // No parameter list to split at: a bare return type keeps
+            // the member, but one that is a parenthesized declarator
+            // (`int (&())[4]`) cannot wrap the name any more than in the
+            // modern form.
+            None if is_parenthesized_declarator(signature) => (vec![synth("void")], empty_params()),
+            // A group that is not the trailing one is not a parameter
+            // list. `int(int) const`, which gMock rejects too, would
+            // otherwise be spelled whole in front of the member name.
+            None if has_top_level_paren(signature) => return Vec::new(),
+            None => (signature.to_vec(), empty_params()),
+        };
+        let quals = if macro_name.starts_with("MOCK_CONST_") {
+            vec![synth("const")]
+        } else {
+            Vec::new()
+        };
+        (ret, name, params, quals)
+    };
     // A declaration needs both halves; `MOCK_METHOD0(Foo, )` and
     // `MOCK_METHOD(int, , ())` would otherwise emit `Foo();` and `int ();`.
     if ret.is_empty() || name.is_empty() {

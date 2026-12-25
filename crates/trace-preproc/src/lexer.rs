@@ -120,11 +120,6 @@ impl Token {
         matches!(&self.kind, TokenKind::Punct(s) if *s == punct)
     }
 
-    #[must_use]
-    pub fn is_ident(&self, name: &str) -> bool {
-        matches!(&self.kind, TokenKind::Identifier(s) if s == name)
-    }
-
     /// Where this token attributes to: its own position for source text,
     /// the outermost invocation for macro-expanded text.
     #[must_use]
