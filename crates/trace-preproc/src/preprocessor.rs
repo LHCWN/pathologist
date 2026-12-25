@@ -539,7 +539,7 @@ impl PreprocessorState {
             opts,
             language,
             cpp_standard: 201703,
-            macros: MacroTable::new(),
+            macros: MacroTable::default(),
             fallback_macros: FxHashSet::default(),
             include_stack: vec![file.clone()],
             included_files: FxHashSet::default(),
@@ -1946,13 +1946,30 @@ impl PreprocessorState {
             fallbacks: &self.fallback_macros,
             hashes: &mut self.macro_hashes,
         };
+        let fallback = self.opts.canonical_project_headers;
         if let Some(journal) = self.journal.as_mut() {
             let ahead = &self.opts.expansion_journals_ahead;
-            return journal.lookup(&key, cache, ahead, |deps| env.satisfies(deps));
+            return journal.lookup(&key, cache, ahead, fallback, |deps| {
+                fallback_variant_rank(&mut env, deps, fallback)
+            });
         }
         let guard = cache.read().ok()?;
         let variants = guard.get(&key)?;
-        let at = variants.iter().position(|e| env.satisfies(&e.deps))?;
+        let mut best = usize::MAX;
+        let mut at = None;
+        for (i, variant) in variants.iter().enumerate() {
+            let score = fallback_variant_rank(&mut env, &variant.deps, fallback);
+            if score == 0 {
+                best = 0;
+                at = Some(i);
+                break;
+            }
+            if score < best {
+                best = score;
+                at = Some(i);
+            }
+        }
+        let at = at.filter(|_| best != usize::MAX)?;
         Some((at, variants[at].clone()))
     }
 
@@ -5811,6 +5828,42 @@ impl MacroEnv<'_> {
         Some(h)
     }
 
+    /// Number of fingerprint requirements this environment fails. Used only
+    /// by the explicit canonical-project fallback; zero means an exact match.
+    fn mismatch_score(&mut self, deps: &crate::MacroFingerprint) -> usize {
+        let mut score = 0;
+        for (name, hash) in &deps.defined {
+            if self.binding_hash(name) != Some(*hash) {
+                score += 1;
+            }
+        }
+        for (path, sig) in &deps.required_headers {
+            if self.headers.get(path).copied() != Some(*sig) {
+                score += 1;
+            }
+        }
+        if deps
+            .header_context_size
+            .is_some_and(|size| size != self.headers.len())
+        {
+            score += 1;
+        }
+        if deps.undefined.len() <= self.macros.len() {
+            score += deps
+                .undefined
+                .iter()
+                .filter(|name| self.macros.contains_key(name.as_ref()))
+                .count();
+        } else {
+            score += self
+                .macros
+                .keys()
+                .filter(|name| deps.undefined.contains(name.as_ref()))
+                .count();
+        }
+        score
+    }
+
     /// Does `deps` describe this environment?
     fn satisfies(&mut self, deps: &crate::MacroFingerprint) -> bool {
         let macros = self.macros;
@@ -5832,6 +5885,25 @@ impl MacroEnv<'_> {
             |path| headers.get(path).copied(),
             || headers.len(),
         )
+    }
+}
+
+/// Rank a stored variant for exact matching or the explicit canonical-project
+/// fallback. `incompatible` is a hard rejection, never an ordinary mismatch:
+/// such an entry must not serve any consumer (see `publish_variant`), so the
+/// fallback returns `usize::MAX` for it and expands the header inline if no
+/// usable variant remains.
+fn fallback_variant_rank(
+    env: &mut MacroEnv<'_>,
+    deps: &crate::MacroFingerprint,
+    fallback: bool,
+) -> usize {
+    if env.satisfies(deps) {
+        0
+    } else if fallback && !deps.incompatible {
+        1 + env.mismatch_score(deps)
+    } else {
+        usize::MAX
     }
 }
 
@@ -8022,7 +8094,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
 
     #[test]
     fn unused_macro_applies_with_shared_table() {
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         let opts = PreprocessOptions::new().with_shared_macros(Arc::clone(&shared));
         let src = "void f(int &x __UNUSED) {}\n";
         let result = preprocess_string(src, Path::new("t.cpp"), &opts);
@@ -8606,6 +8678,44 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
     }
 
     #[test]
+    fn canonical_fallback_rejects_incompatible_variants() {
+        let macros = MacroTable::default();
+        let headers = FxHashMap::default();
+        let fallbacks = FxHashSet::default();
+        let mut hashes = FxHashMap::default();
+        let mut env = MacroEnv {
+            macros: &macros,
+            headers: &headers,
+            fallbacks: &fallbacks,
+            hashes: &mut hashes,
+        };
+        let incompatible = crate::MacroFingerprint {
+            incompatible: true,
+            ..Default::default()
+        };
+        let mismatched = crate::MacroFingerprint {
+            defined: vec![
+                (std::sync::Arc::from("A"), 1),
+                (std::sync::Arc::from("B"), 2),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            fallback_variant_rank(&mut env, &incompatible, true),
+            usize::MAX
+        );
+        assert_eq!(
+            fallback_variant_rank(&mut env, &incompatible, false),
+            usize::MAX
+        );
+        assert_eq!(fallback_variant_rank(&mut env, &mismatched, true), 3);
+        assert_eq!(
+            fallback_variant_rank(&mut env, &mismatched, false),
+            usize::MAX
+        );
+    }
+
+    #[test]
     fn builtin_fallback_invisible_to_conditionals() {
         let src = "#ifdef __user\nint user_visible;\n#endif\n\
                    #if defined(__init)\nint init_visible;\n#endif\n\
@@ -8621,7 +8731,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
 
     #[test]
     fn cli_define_overrides_builtin_with_shared_table() {
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         let opts = PreprocessOptions::new()
             .with_shared_macros(shared)
             .with_define("__init", "KEEP_ME");
@@ -8841,7 +8951,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         fs::write(dir.join("m.h"), "int m_decl;\n#define FROM_HDR 5\n").unwrap();
         let cache: ExpansionCache = Arc::new(RwLock::new(FxHashMap::default()));
         let src = "#include \"m.h\"\n";
-        let shared1 = Arc::new(RwLock::new(MacroTable::new()));
+        let shared1 = Arc::new(RwLock::new(MacroTable::default()));
         let opts1 = PreprocessOptions::new()
             .with_include(dir.to_path_buf())
             .with_include_expansion_cache(Arc::clone(&cache))
@@ -8850,7 +8960,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         let _ = preprocess_string(src, &dir.join("a.c"), &opts1);
         // The second run hits the cache; the replayed #define must reach the
         // shared table exactly as a live #define would.
-        let shared2 = Arc::new(RwLock::new(MacroTable::new()));
+        let shared2 = Arc::new(RwLock::new(MacroTable::default()));
         let opts2 = PreprocessOptions::new()
             .with_include(dir.to_path_buf())
             .with_include_expansion_cache(cache)
@@ -9532,7 +9642,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         )
         .unwrap();
 
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         let cache: ExpansionCache = Arc::new(RwLock::new(FxHashMap::default()));
 
         // Warm-style pass over the first twin: defines LIST_H, caches text.
@@ -9592,7 +9702,7 @@ enum { PRIVATE_MESSAGE_TYPE };\n";
         )
         .unwrap();
 
-        let shared = Arc::new(RwLock::new(MacroTable::new()));
+        let shared = Arc::new(RwLock::new(MacroTable::default()));
         {
             let mut t = shared.write().unwrap();
             use crate::macros::MacroDef;

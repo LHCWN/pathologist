@@ -408,7 +408,10 @@ impl Discovery<'_> {
             board: Mutex::new(Board {
                 cache: self.expansions,
                 n,
-                window: jobs * WINDOW_PER_WORKER,
+                window: match self.mode {
+                    DiscoveryMode::Warm { .. } => jobs.max(1),
+                    _ => jobs * WINDOW_PER_WORKER,
+                },
                 next: 0,
                 requeued: BTreeSet::new(),
                 failed: BTreeSet::new(),

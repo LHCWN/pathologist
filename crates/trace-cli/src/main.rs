@@ -103,6 +103,17 @@ enum Commands {
         /// configuration serves every unit (experimental).
         #[arg(long)]
         canonical_system_headers: bool,
+        /// Lower project headers once into the shared canonical header IR
+        /// without replaying them in each TU preamble (implies
+        /// --canonical-system-headers; experimental, trades TU-local header
+        /// resolution for large-tree speed and memory).
+        #[arg(long)]
+        canonical_project_headers: bool,
+        /// Include directly included project headers as a compact
+        /// declaration/type preamble while lowering TUs in canonical-project
+        /// mode (implies --canonical-project-headers; experimental).
+        #[arg(long)]
+        canonical_project_declarations: bool,
         /// Import allowlisted target compiler predefined macros (opt-in).
         #[arg(long)]
         compiler_predefines: bool,
@@ -524,6 +535,8 @@ fn main() -> Result<()> {
             require_local_inputs,
             system_includes,
             canonical_system_headers,
+            canonical_project_headers,
+            canonical_project_declarations,
             compiler_predefines,
             compiler,
             compiler_arg,
@@ -561,6 +574,8 @@ fn main() -> Result<()> {
             require_local_inputs,
             system_includes,
             canonical_system_headers,
+            canonical_project_headers,
+            canonical_project_declarations,
             compiler_predefines,
             compiler,
             compiler_arg,
@@ -676,6 +691,8 @@ fn run_analyze(
     require_local_inputs: bool,
     system_includes: bool,
     canonical_system_headers: bool,
+    canonical_project_headers: bool,
+    canonical_project_declarations: bool,
     compiler_predefines: bool,
     compiler: Option<PathBuf>,
     compiler_arg: Vec<String>,
@@ -835,8 +852,14 @@ fn run_analyze(
         }
     }
     opts.compilation_database = compile_commands;
-    opts.system_includes = system_includes || canonical_system_headers;
-    opts.canonical_system_headers = canonical_system_headers;
+    opts.system_includes = system_includes
+        || canonical_system_headers
+        || canonical_project_headers
+        || canonical_project_declarations;
+    opts.canonical_project_headers = canonical_project_headers || canonical_project_declarations;
+    opts.canonical_project_declarations = canonical_project_declarations;
+    opts.canonical_system_headers =
+        canonical_system_headers || canonical_project_headers || canonical_project_declarations;
     opts.compiler_predefines = compiler_predefines;
     opts.compiler = match compiler {
         Some(path) if path.is_relative() && path.components().count() > 1 => {
@@ -1678,6 +1701,42 @@ mod compiler_options_tests {
         // `run_analyze` turns on system-include discovery for the flag.
         assert!(canonical_system_headers && !system_includes);
         assert!(Cli::try_parse_from(["trace", "analyze", ".", "--compiler", "clang"]).is_err());
+    }
+
+    #[test]
+    fn canonical_project_headers_is_an_opt_in_analyze_flag() {
+        let cli =
+            Cli::try_parse_from(["trace", "analyze", ".", "--canonical-project-headers"]).unwrap();
+        let Commands::Analyze {
+            canonical_system_headers,
+            canonical_project_headers,
+            ..
+        } = cli.command
+        else {
+            panic!("analyze");
+        };
+        assert!(canonical_project_headers && !canonical_system_headers);
+    }
+
+    #[test]
+    fn canonical_project_declarations_is_an_opt_in_analyze_flag() {
+        let cli =
+            Cli::try_parse_from(["trace", "analyze", ".", "--canonical-project-declarations"])
+                .unwrap();
+        let Commands::Analyze {
+            canonical_system_headers,
+            canonical_project_headers,
+            canonical_project_declarations,
+            ..
+        } = cli.command
+        else {
+            panic!("analyze");
+        };
+        assert!(
+            canonical_project_declarations
+                && !canonical_project_headers
+                && !canonical_system_headers
+        );
     }
 
     #[test]

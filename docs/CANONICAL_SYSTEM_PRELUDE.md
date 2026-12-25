@@ -41,6 +41,157 @@ headers it cannot find were available once, in one configuration.
   configured indexing the flag is ignored with a warning; each command has its
   own macro configuration and cannot share one prelude.
 
+### Canonical project headers
+
+`--canonical-project-headers` implies `--canonical-system-headers` and is the
+opt-in shared-project mode for large, header-heavy bare trees. Standard
+headers follow the prelude above; project headers are warmed with the default
+multi-variant exact cache, and every variant replayed by frozen TUs is parsed
+and lowered once into the shared header IR, merged into the final program
+once, and compacted for replay. During frozen TU replay a miss selects the
+least-mismatched compatible stored variant (incompatible variants are excluded;
+if none remains the header expands inline); warm itself uses exact matching.
+A header reached only through a macro-spelled include is not in the raw-scan
+warm set and remains inline in the consuming unit.
+
+Translation units are lowered without a per-TU project-header preamble. They
+still see the canonical standard prelude and the final program contains the
+project-header declarations, but TU-local class typing and overload selection
+from project headers are deliberately not replayed in every unit. This avoids
+repeating the same header symbol/type merge in every TU and removes the
+corresponding duplicate header IR and flow constraints. Use
+`--canonical-system-headers` alone when TU-local project-header precision is
+required.
+
+On the complete `arkui_ace_engine` bare tree (8557 TUs, 6749 headers) this mode
+completes in about 430-456 s (last verification: index 376 s, analyze 18 s,
+export 74 s) at **6.10 GiB peak RSS** with 413 483 functions, 2 132 537 call
+edges and 1 871 299 arg-flow rows. The warm pass uses a separate multi-variant
+exact cache; every replayed header variant is lowered into the shared PCH IR.
+The same tree previously exceeded 1200 s and 17.5 GiB RSS during analysis with
+more than twice the function count from per-TU project-header replay. See
+[the evaluation report](EVAL_REPORT.md#canonical-project-headers-on-arkui-2026-12-24).
+
+#### Why ArkUI needed a different project-header mode
+
+ArkUI's bare tree (`arkui_ace_engine`) has 8557 translation units, 6749
+headers, 66 449 include edges and a much larger class/template/header surface
+than a typical service repository. With ordinary `--canonical-system-headers`
+every TU rebuilt and merged its own project-header preamble. On this tree warm
+discovery already peaked at about 12.4 GiB, and the full run reached 902 368
+indexed functions, 1 698 539 flow constraints and >1200 s without finishing
+analysis; the stopping point was >17.5 GiB RSS in `analyze`. The summed worker
+profile was dominated by project-header work: `preamble-build` 1066 s,
+`merge-symbols` 1071 s, `type-import` 606 s and `merge-full` 451 s. The large
+cost was not standard-library headers, which the canonical prelude already
+shared; it was repeatedly copying the same project-header declarations and
+flow into per-TU `Program`s and merging them back.
+
+`--canonical-project-headers` takes the pragmatic step that is available
+without refactoring the mutable `Program`/`SymbolTable`/`TypeTable` API:
+project headers are lowered and merged into the final program once, their
+header units are compacted after that merge, and TUs lower without a project
+preamble. This removes the repeated per-TU table build and the duplicate
+header flows/units. It intentionally gives up TU-local project-header typing
+and overload selection; the global declarations still resolve calls after
+merge. The trade is visible in the final IR: 413 483 functions and 1 255 014
+index flow constraints instead of 902 368 and 1 698 539.
+
+For comparison, `ability_ability_runtime` (3591 TUs, 3227 headers, 56.9 MB
+C/C++) indexes in 81.3 s, analyzes in 12.9 s, exports in 22.1 s, peaks at
+1.9 GiB RSS, and produces 90 277 functions, 455 250 call edges, 439 912
+arg-flow rows and a 303 MiB full-export database. ArkUI's final shared-project
+IR is still 4.6x larger in functions and 2.9x larger in flow constraints,
+which tracks its header-heavy class/template surface and 1.5x TU count.
+
+#### Attempts and rejected tradeoffs
+
+The implementation was reached after measuring several smaller changes on a
+300-TU header-covering subset and then on the full tree:
+
+- **Text-only header-expansion dedup** reduced canonical variants (for example
+  `tinybig` 84 -> 36, cover subset PCH 3190 -> 2362) and memory, with almost
+  unchanged output, but failed 3 `system_header_units` tests because
+  expansions with equal text can still differ in files/nested replay metadata.
+  A stricter text+LineMap equivalence check passed tests, but merged only
+  3809 -> 3732 PCH units on cover-300 with identical exported output and no
+  material wall or memory gain, so it was removed rather than keeping an extra
+  dedup/alias merge path.
+- **Bounded expansion variants / a 64-header cap** reduced TU text
+  (129 -> 47.7 MB) but increased header IR to 6015 units / 4.2M types and
+  raised memory to 6.48 GiB, with 3:26 index time and changed output.
+- **Nearest-variant / variant-0 fallback** cut inline TU text drastically
+  (129 -> 23.6 MB) and helped small trees (`tinybig` 18.6 -> 8.25 s), but
+  alone lost about 2.57% of unique relations on the cover subset.
+- **Force-publishing uncovered headers** removed refusals but caused a
+  catastrophic PCH phase (162.8 s, 10.13 GiB, 2621 headers) because the
+  refused entries were large nested fragments; it was discarded.
+- **Replayed-only / skip-inlined selection** reduced selected header units
+  (85k -> 46k) and RSS slightly, but left the repeated per-TU preamble build
+  and was insufficient.
+- **Journal fallback for warm replay** fixed the main warm-cache miss and
+  dropped full-tree preprocessing to about 20 s and parse-TU work to about
+  663 s, but TUs still carried large project preambles: full analysis remained
+  >1200 s and >17.5 GiB.
+- **Direct-include-only project preamble** recovered about 98% of cover-subset
+  edges and kept near-N0 function count, but its full run was still much
+  slower (index 533 s, 1.68M flow constraints, expensive finalization) than
+  empty project preamble. It is a candidate for a future hybrid mode if
+  duplicate header flow/locals are eliminated first.
+- **A true immutable header store** (shared read-only header tables with a
+  mutable per-TU overlay and delta-only merge) was not attempted because it
+  requires changing identity/allocation and lookup ownership across
+  `Program`, `SymbolTable` and `TypeTable`. The current mode is the fast,
+  explicit approximation that avoids the per-TU copy without that refactor.
+
+#### Future work
+
+Ideas that could recover precision or reduce the remaining 429-456 s / 6.10 GiB
+cost on ArkUI while retaining every replayed header variant:
+
+1. Build a genuinely immutable canonical header base with stable global IDs,
+   borrowed read-only lookup tables and a copy-on-write TU overlay. TU lowering
+   could then see project-header types and overloads while only source-local
+   entities enter its delta, preserving precision and avoiding per-TU header
+   merges. This is the most direct route to closing the gap with
+   `--canonical-system-headers` on large trees.
+2. Revisit direct-include preambles after making header-unit merging idempotent
+   and dropping duplicated header flows/locals; or combine direct declarations
+   with types-only transitive imports to recover class/member typing at lower
+   cost than today's direct mode.
+3. Make `finalize_program` scale better: `expand_virtual_overrides` clones all
+   call sites and recomputes CHA per site; cache dispatch families/class
+   closures, append overrides without a full call-site clone, and reduce
+   `MergeDedup`/release-state retention. This matters for both the remaining
+   finalize time and any future higher-precision mode.
+4. Reduce warm-pass journal memory. The `jobs` warm window bounds ArkUI's
+   warm peak to roughly 2.6 GiB, but journals still retain per-run pending
+   expansions, `seen` views and shared macro history. Incremental/lazy pending
+   entries or a lightweight warm-only journal could allow more parallelism at
+   lower memory.
+5. Handle macro-spelled project headers deterministically: run a late warm or
+   settle pass for headers discovered only through TU-expanded macros, then
+   lower them as shared header units instead of leaving them inline in every
+   consumer.
+6. Automatically choose or gradiate project-header sharing by tree shape
+   (header fanout / variant count / TU count), and consider persisting a
+   canonical header-store artifact across repeated analyses of the same tree.
+7. Preserve the high-precision default (`--canonical-system-headers` without
+   the project flag) for small projects and eval corpora; recapture canonical
+   eval baselines only if the shared-project mode becomes the desired default
+   for those corpora.
+8. Investigate overload/template edge fan-out before making declaration
+   preambles default. `--canonical-project-declarations` showed that direct
+   declarations recover some cover-subset precision at nearly empty-mode cost,
+   but on the full tree unresolved types can connect one call site to hundreds
+   of overloads (for example `Converter::Convert`). A future dedup experiment
+   should first distinguish exact `(call_site, callee_fn)` duplicates from
+   different overloads/instantiations, then consider grouping by template
+   origin or a coarsened summary view; collapsing by callee name would merge
+   distinct functions. Also tune remaining warm-pass allocation churn (arena
+   limits, trims, or fewer speculative variant retries) without increasing the
+   multi-variant cap.
+
 ### Preamble discovery
 
 Each language gets its own preamble. `canonical_prelude_sources` assigns every

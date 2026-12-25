@@ -1,5 +1,6 @@
 use crate::{Language, Token, TokenKind};
 use indexmap::IndexMap;
+use rustc_hash::FxBuildHasher;
 use std::sync::{Arc, RwLock};
 
 /// Immutable definition storage is shared by macro tables and cached directive logs.
@@ -53,12 +54,12 @@ pub struct MissingHeaderMacro {
     pub model: &'static str,
 }
 
-pub type MacroTable = IndexMap<Arc<str>, Arc<MacroDef>>;
+pub type MacroTable = IndexMap<Arc<str>, Arc<MacroDef>, FxBuildHasher>;
 pub type SharedMacroTable = Arc<RwLock<MacroTable>>;
 
 #[must_use]
 pub fn new_shared_macro_table() -> SharedMacroTable {
-    Arc::new(RwLock::new(MacroTable::new()))
+    Arc::new(RwLock::new(MacroTable::default()))
 }
 
 /// The macros the language itself predefines (C11 6.10.8.1, [cpp.predefined]),
@@ -91,7 +92,7 @@ pub fn macro_table_from_defines(
     defines: &indexmap::IndexMap<String, String>,
     language: Language,
 ) -> MacroTable {
-    let mut table = MacroTable::new();
+    let mut table = MacroTable::default();
     let predefined = predefined_macros(language)
         .iter()
         .map(|(name, val)| (name.to_string(), val.to_string()));

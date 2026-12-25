@@ -21411,3 +21411,90 @@ The ETS subtree took 77.97 → 77.70 s with peak RSS of
 1,141,332 → 1,135,164 KiB. The whole-tree verification took 440.84 s and
 peaked at 4,410,852 KiB. These are single observations. Command output,
 resource logs and the catalogs are in `target/napi-canonical-recovery/`.
+
+## Canonical project headers on ArkUI (2026-12-24)
+
+On `arkui_ace_engine` (8557 TUs, 6749 headers, 66449 include edges) with
+`--canonical-project-headers --jobs 9`, release `trace` completes in **375-392 s**.
+The final verification took **375.5 s** (index **273.1 s** = warm 51.7 s +
+preprocess 20.7 s + pch 38.5 s + merge 10.0 s + parse 73.0 s + finalization,
+analyze **24.0 s**, export **91.1 s**) at **8.53 GiB** peak RSS; the preceding
+runs took 379.3 s at 8.63 GiB and 391.5 s at 8.22 GiB. All produced **410 098
+functions**, **1 933 035** call edges and **1 586 186** arg-flow edges (1.1 GiB
+database) with identical function, call-edge and argument-flow table hashes. Before this mode, the same
+run was stopped during analysis after >1200 s at >17.5 GiB RSS with 902 368
+indexed functions and 1 698 539 flow constraints; its per-TU project preamble
+was rebuilt and merged for every TU (preamble-build 1066 s, merge-full 451 s
+summed across workers).
+
+The achievable IR scale is visible against `ability_ability_runtime` (3591 TUs,
+3227 headers, 56.9 MB C/C++): index 81.3 s, analyze 12.9 s, export 22.1 s, peak
+RSS 1.9 GiB, 90 277 functions, 455 250 call edges, 439 912 arg-flow edges and a
+303 MiB full-export database. ArkUI's remaining IR is still 4.5x larger in
+functions (410 098) and 2.6x in flow constraints (1 085 000 at index), tracking
+its much larger class/template/header surface and 1.5x TU count. The
+shared-project mode removes repeated per-TU project headers; it intentionally
+trades TU-local project-header typing for this scale.
+
+### Declaration preamble and allocator-memory follow-ups (2026-12-24)
+
+The opt-in `--canonical-project-declarations` experiment replayed directly
+included project headers as compact declaration/type units into TU lowerings
+without re-merging header flows/calls. On the 300-TU cover subset:
+
+| mode | wall | peak RSS | functions | call edges | arg-flow |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| empty `--canonical-project-headers` | 59.6 s | 3.17 GiB | 135 754 | 573 711 | 1 001 635 |
+| direct declarations | 65.7 s | 3.18 GiB | 136 044 | 614 746 | 1 050 158 |
+| full canonical preamble | 110.6 s | 3.9 GiB | 141 971 | 666 128 | 1 116 067 |
+
+(Before the warm-cap fix the same cover modes took 72.1 s / 8.03 GiB empty and
+71.5 s / 8.02 GiB direct declarations, with 562 899/996 153 and 601 267/1 040 152
+respectively; types-only was 69.5 s / 8.12 GiB, 570 499 / 1 003 487.) Direct
+declarations recover about 44% of the missing call edges and 42% of arg-flow
+relative to the full preamble at nearly empty-mode cost. On the full ArkUI
+tree, however, direct declarations raised indexed flow to 1 680 837 and
+analysis produced 3.9-5.5M call edges (versus ~2.13M in empty mode): unresolved
+argument/parameter types made call sites fan out across overload sets (e.g.
+`Converter::Convert` produced 1.39M edges across 519 overloads). The mode is
+therefore experimental and not the default. Replaying the whole compact
+declaration closure instead reproduced the old full-preamble IR (902 368
+functions, 1 698 539 flow) at 742 s index and heavy analysis, so it did not
+solve the large-tree cost.
+
+Future direction for overload/template fan-out: first measure exact
+`(call_site_id, callee_fn_id)` duplicates (likely already unique) separately
+from distinct overload/instantiation candidates; then test grouping by
+template origin or a separate coarsened export view. Deduplicating by callee
+name alone would conflate distinct overloads and classes and should not change
+raw graph semantics. The more direct fix remains preserving type/declaration
+context without copying it per TU (immutable header store/overlay).
+
+A follow-up separated the warm variant cap from the final canonical header
+choice. Warm now uses the default variant cap (8) with exact matching
+(`canonical_project_headers = false`); every project-header variant replayed by
+frozen TUs is lowered into the shared PCH IR (variant-0-only was rejected: it
+dropped definitions from alternate macro arms, e.g. an `#ifdef FEATURE` inline
+function called by the FEATURE variant), and frozen TU replay keeps approximate
+fallback (incompatible variants excluded). On cover-300, empty project mode
+dropped from 72.1 s / 8.03 GiB to **59.6 s / 3.17 GiB** with 573 711 call edges
+and 1 001 635 arg-flow; direct declarations took 65.7 s / 3.18 GiB and produced
+614 746 edges / 1 050 158 arg-flow (full preamble remains 666 128 / 1 116 067
+at 110.6 s / 3.9 GiB).
+
+On the full ArkUI tree the same warm change gave **429-456 s total** (last
+verification: index 376.2 s, analyze 18.2 s, export 74.2 s), **6.10 GiB peak
+RSS**, 413 483 functions, 2 132 537 call edges and 1 871 299 arg-flow rows,
+compared with the previous 375.5 s / 8.53 GiB, 410 098 functions, 1 933 035
+edges and 1 586 186 arg-flow. Warm peak fell to about 2.6 GiB and warm time to
+about 36 s; PCH lowered 9112 expansions of 5299 headers (more variants, fewer
+headers than before because some remain inline in TUs), and TU parse took
+184-194 s.
+
+The earlier cover-300 warm peak near 8 GiB was transient and partly retained by
+glibc arenas: live RSS fell to ~3.7 GiB after warm, and
+`MALLOC_ARENA_MAX=2` plus `MALLOC_MMAP_THRESHOLD_=131072` and
+`MALLOC_TRIM_THRESHOLD_=131072` reduced the old warm peak to 4.19 GiB. The
+structural warm-cap change removed most of that pressure without allocator
+tuning; remaining retry/allocation churn can still benefit from trimming or
+fewer speculative reruns.

@@ -378,6 +378,368 @@ fn canonical_mode_lowers_project_headers_like_default_indexing() {
     }
 }
 
+fn edge_names(
+    program: &trace_ir::Program,
+    analysis: &trace_analysis::AnalysisResult,
+) -> Vec<(String, String)> {
+    analysis
+        .call_edges
+        .iter()
+        .map(|edge| {
+            (
+                program.symbols.function(edge.caller).name.clone(),
+                program.symbols.function(edge.callee).name.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn canonical_project_headers_keep_replayed_header_variants() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let system = temp.path().join("system");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&system).unwrap();
+    fs::write(
+        root.join("cfg.h"),
+        r#"
+#ifdef FEATURE
+inline int alt_leaf(int v) { return v + 1; }
+inline int alternate(int v) { return alt_leaf(v); }
+#else
+inline int normal(int v) { return v; }
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("a_plain.h"), "#include \"cfg.h\"\n").unwrap();
+    fs::write(
+        root.join("b_feature.h"),
+        "#define FEATURE 1\n#include \"cfg.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("a.cpp"),
+        "#include \"a_plain.h\"\nint a() { return normal(1); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("b.cpp"),
+        "#include \"b_feature.h\"\nint b() { return alternate(1); }\n",
+    )
+    .unwrap();
+    let opts = PreprocessOptions::new()
+        .with_compiler_system_include(&system)
+        .with_canonical_project_headers(true);
+    let program = build_program_with_jobs(&root, &opts, 1).unwrap();
+    let (_pag, analysis) = analyze(&program);
+    let alternate = program
+        .symbols
+        .functions
+        .iter()
+        .find(|function| function.name == "alternate")
+        .expect("alternate header variant must be indexed");
+    assert!(alternate.is_defined, "alternate must keep its header body");
+    let edges = edge_names(&program, &analysis);
+    assert!(
+        edges
+            .iter()
+            .any(|(caller, callee)| caller == "alternate" && callee == "alt_leaf"),
+        "{edges:?}"
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|(caller, callee)| caller == "b" && callee == "alternate"),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn canonical_project_modes_keep_header_static_call_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let system = temp.path().join("system");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&system).unwrap();
+    fs::write(
+        root.join("s.h"),
+        "static int leaf(int v) { return v; }\nstatic int sh(int v) { return leaf(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("t.h"),
+        "#include \"s.h\"\ninline int via_static(int v) { return sh(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("a.cpp"),
+        "#include \"s.h\"\nint use_static() { return sh(2); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("b.cpp"),
+        "#include \"t.h\"\nint use_via_static() { return via_static(3); }\n",
+    )
+    .unwrap();
+    for (mode, opts) in [
+        (
+            "project headers",
+            PreprocessOptions::new()
+                .with_compiler_system_include(&system)
+                .with_canonical_project_headers(true),
+        ),
+        (
+            "project declarations",
+            PreprocessOptions::new()
+                .with_compiler_system_include(&system)
+                .with_canonical_project_declarations(true),
+        ),
+    ] {
+        let program = build_program_with_jobs(&root, &opts, 1).unwrap();
+        let (_pag, analysis) = analyze(&program);
+        for name in ["leaf", "sh"] {
+            let defined = program
+                .symbols
+                .functions
+                .iter()
+                .filter(|function| function.name == name && function.is_defined)
+                .count();
+            assert_eq!(defined, 1, "{mode}: {name} must have one defined copy");
+        }
+        let edges: Vec<_> = analysis
+            .call_edges
+            .iter()
+            .map(|edge| {
+                let callee = program.symbols.function(edge.callee);
+                (
+                    program.symbols.function(edge.caller).name.as_str(),
+                    callee.name.as_str(),
+                    edge.resolution,
+                    callee.is_defined,
+                )
+            })
+            .collect();
+        for (caller, callee) in [
+            ("use_static", "sh"),
+            ("sh", "leaf"),
+            ("via_static", "sh"),
+            ("use_via_static", "via_static"),
+        ] {
+            assert!(
+                edges
+                    .iter()
+                    .any(|&(caller_name, callee_name, resolution, defined)| {
+                        caller_name == caller
+                            && callee_name == callee
+                            && resolution == trace_analysis::ResolutionKind::Direct
+                            && defined
+                    }),
+                "{mode}: missing direct {caller} -> defined {callee}: {edges:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn canonical_project_modes_keep_replayed_static_callback_parameters() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let system = temp.path().join("system");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&system).unwrap();
+    fs::write(
+        root.join("cfg.h"),
+        r#"typedef void (*cb_t)(int);
+#ifdef FEATURE
+static void run(cb_t cb) { cb(1); }
+#else
+static void run(cb_t cb) { cb(2); }
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("vary.h"),
+        r#"typedef void (*vcb_t)(int);
+void note(int);
+#ifdef FEATURE
+static void renamed(vcb_t cb) { cb(3); }
+static void reordered(vcb_t a, vcb_t b) { a(4); }
+#else
+static void renamed(vcb_t) { note(3); }
+static void reordered(vcb_t b, vcb_t a) { b(5); }
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("feat.h"),
+        "#define FEATURE 1\n#include \"cfg.h\"\n#include \"vary.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("plain.h"),
+        "#include \"cfg.h\"\n#include \"vary.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("feat.cpp"),
+        "#include \"feat.h\"\nvoid note(int) {}\nvoid on_feat(int) {}\nvoid on_first(int) {}\n\
+         void on_second(int) {}\n\
+         void use_feat() { run(on_feat); renamed(on_feat); reordered(on_first, on_second); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("plain.cpp"),
+        "#include \"plain.h\"\nvoid on_plain(int) {}\nvoid use_plain() { run(on_plain); }\n",
+    )
+    .unwrap();
+    for (mode, opts) in [
+        (
+            "project headers",
+            PreprocessOptions::new()
+                .with_compiler_system_include(&system)
+                .with_canonical_project_headers(true),
+        ),
+        (
+            "project declarations",
+            PreprocessOptions::new()
+                .with_compiler_system_include(&system)
+                .with_canonical_project_declarations(true),
+        ),
+    ] {
+        let program = build_program_with_jobs(&root, &opts, 1).unwrap();
+        let (_pag, analysis) = analyze(&program);
+        let runs = program
+            .symbols
+            .functions
+            .iter()
+            .filter(|function| function.name == "run" && function.is_defined)
+            .count();
+        assert_eq!(runs, 1, "{mode}: run must have one merged defined copy");
+        let edges: Vec<_> = analysis
+            .call_edges
+            .iter()
+            .map(|edge| {
+                let callee = program.symbols.function(edge.callee);
+                let site = program.symbols.call_site_by_id(edge.call_site);
+                (
+                    program.symbols.function(edge.caller).name.as_str(),
+                    callee.name.as_str(),
+                    edge.resolution,
+                    callee.is_defined,
+                    site.map(|site| site.span.line),
+                )
+            })
+            .collect();
+        for (caller, callee) in [("use_feat", "run"), ("use_plain", "run")] {
+            assert!(
+                edges
+                    .iter()
+                    .any(|&(caller_name, callee_name, kind, defined, _)| {
+                        caller_name == caller
+                            && callee_name == callee
+                            && kind == trace_analysis::ResolutionKind::Direct
+                            && defined
+                    }),
+                "{mode}: missing direct {caller} -> defined {callee}: {edges:?}"
+            );
+        }
+        for line in [3, 5] {
+            for target in ["on_feat", "on_plain"] {
+                assert!(
+                    edges.iter().any(|&(caller, callee, kind, _, site_line)| {
+                        caller == "run"
+                            && callee == target
+                            && kind == trace_analysis::ResolutionKind::Indirect
+                            && site_line == Some(line)
+                    }),
+                    "{mode}: missing indirect callback target {target} at line {line}: {edges:?}"
+                );
+            }
+        }
+        assert!(
+            edges.iter().any(|&(caller, callee, kind, _, _)| {
+                caller == "renamed"
+                    && callee == "on_feat"
+                    && kind == trace_analysis::ResolutionKind::Indirect
+            }),
+            "{mode}: renamed/unnamed static parameter lost its callback: {edges:?}"
+        );
+        let reordered: Vec<_> = edges
+            .iter()
+            .copied()
+            .filter(|&(caller, _, kind, _, _)| {
+                caller == "reordered" && kind == trace_analysis::ResolutionKind::Indirect
+            })
+            .collect();
+        assert!(
+            reordered
+                .iter()
+                .all(|&(_, callee, _, _, _)| callee == "on_first"),
+            "{mode}: reordered parameters resolved the wrong callback: {reordered:?}"
+        );
+        let mut lines: Vec<_> = reordered
+            .iter()
+            .filter_map(|&(_, _, _, _, line)| line)
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        assert_eq!(
+            lines.len(),
+            2,
+            "{mode}: both static arms must keep their callback call: {reordered:?}"
+        );
+    }
+}
+
+#[test]
+fn canonical_project_headers_lower_shared_headers_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let system = temp.path().join("system");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&system).unwrap();
+    fs::write(
+        root.join("shared.h"),
+        "inline int helper() { return 2; }\ninline int caller() { return helper(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.cpp"),
+        "#include \"shared.h\"\nint use_main() { return caller(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("other.cpp"),
+        "#include \"shared.h\"\nint use_other() { return caller(); }\n",
+    )
+    .unwrap();
+    let opts = PreprocessOptions::new()
+        .with_compiler_system_include(&system)
+        .with_canonical_project_headers(true);
+    let mut baseline = None;
+    for jobs in [1, 3] {
+        let program = build_program_with_jobs(&root, &opts, jobs).unwrap();
+        let (pag, analysis) = analyze(&program);
+        let helper_count = program
+            .symbols
+            .functions
+            .iter()
+            .filter(|function| function.name == "helper")
+            .count();
+        assert_eq!(helper_count, 1, "jobs={jobs}");
+        let db = crate::common::export_program_full(&program, &pag, &analysis);
+        let rows = crate::common::analysis_rows(&db);
+        if let Some(expected) = &baseline {
+            assert_eq!(&rows, expected);
+        }
+        baseline = Some(rows);
+    }
+}
+
 /// A covered standard header's `static` function keeps internal linkage in
 /// every consumer, also through a nested include. Ordinary indexing binds the
 /// unit's header-static copy while lowering. Canonical mode has no standard

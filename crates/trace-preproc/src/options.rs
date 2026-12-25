@@ -654,6 +654,13 @@ pub struct PreprocessOptions {
     /// itself (`with_compiler_system_include`) without a `compiler`. An
     /// explicit imprecision trade for speed.
     pub canonical_system_headers: bool,
+    /// Lower project headers once into the canonical header IR and lower
+    /// translation units without replaying a per-TU project-header preamble.
+    /// Requires the canonical system prelude (set alongside it by the CLI).
+    pub canonical_project_headers: bool,
+    /// Include directly included project headers as a compact declaration/type
+    /// preamble while lowering translation units in canonical-project mode.
+    pub canonical_project_declarations: bool,
     /// Per-language standard preludes. Each run of a listed language starts
     /// from its macro state and skips the headers it read. Never shared
     /// across dialects.
@@ -829,6 +836,8 @@ impl Default for PreprocessOptions {
             compilation_database: None,
             system_includes: false,
             canonical_system_headers: false,
+            canonical_project_headers: false,
+            canonical_project_declarations: false,
             canonical_system_preludes: None,
             record_macro_ops: false,
             compiler_predefines: false,
@@ -901,6 +910,8 @@ impl PreprocessOptions {
             || self.compiler_predefines
             || self.system_includes
             || self.canonical_system_headers
+            || self.canonical_project_headers
+            || self.canonical_project_declarations
             || self.strict_include_search
     }
 
@@ -992,6 +1003,34 @@ impl PreprocessOptions {
     #[must_use]
     pub fn with_canonical_system_headers(mut self, enabled: bool) -> Self {
         self.canonical_system_headers = enabled;
+        self
+    }
+
+    /// Request the shared project-header mode used by
+    /// `--canonical-project-headers`. Enabling it also enables the canonical
+    /// system prelude and compiler system-include discovery.
+    #[must_use]
+    pub fn with_canonical_project_headers(mut self, enabled: bool) -> Self {
+        self.canonical_project_headers = enabled;
+        if enabled {
+            self.system_includes = true;
+            self.canonical_system_headers = true;
+        }
+        self
+    }
+
+    /// Include directly included project headers as a compact declaration/type
+    /// preamble during canonical-project TU lowering. Enabling it also enables
+    /// canonical project headers, the canonical system prelude and system
+    /// include discovery.
+    #[must_use]
+    pub fn with_canonical_project_declarations(mut self, enabled: bool) -> Self {
+        self.canonical_project_declarations = enabled;
+        if enabled {
+            self.canonical_project_headers = true;
+            self.system_includes = true;
+            self.canonical_system_headers = true;
+        }
         self
     }
 

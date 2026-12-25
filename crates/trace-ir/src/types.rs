@@ -780,26 +780,99 @@ struct ContainerSpecializations {
 
 type ClassFields<T> = FxHashMap<String, Arc<FxHashMap<String, T>>>;
 
+/// Interned name key for declaration metadata sets. The pool-canonical
+/// descriptor and lowering paths clone these `Arc<str>` values across header
+/// merges; comparing pointer identity first avoids a byte comparison for the
+/// overwhelming majority of repeated names, while equal spellings from
+/// different allocations still compare by content.
+#[derive(Clone)]
+struct SharedStr(Arc<str>);
+
+impl std::ops::Deref for SharedStr {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for SharedStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.as_ref() == other.0.as_ref()
+    }
+}
+
+impl Eq for SharedStr {}
+
+impl std::hash::Hash for SharedStr {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl From<&str> for SharedStr {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl From<String> for SharedStr {
+    #[inline]
+    fn from(value: String) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl From<Arc<str>> for SharedStr {
+    #[inline]
+    fn from(value: Arc<str>) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Debug for SharedStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.0.as_ref(), f)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeTable {
     /// Every C++ class name a specifier declared, forward declarations
     /// included, distinct from tags merely referenced by a type.
-    declared_structs: FxHashSet<std::sync::Arc<str>>,
+    declared_structs: FxHashSet<SharedStr>,
     /// The subset of [`declared_structs`](Self::declared_structs) whose
     /// specifier carried a body: a forward declaration says a name is a
     /// class, a definition says what its members are.
-    defined_structs: FxHashSet<std::sync::Arc<str>>,
+    defined_structs: FxHashSet<SharedStr>,
     /// Exact spellings of explicitly specialized C++ class owners.
-    explicit_class_specializations: FxHashSet<Arc<str>>,
-    incomplete_assignment_layouts: FxHashSet<Arc<str>>,
+    explicit_class_specializations: FxHashSet<SharedStr>,
+    incomplete_assignment_layouts: FxHashSet<SharedStr>,
     /// Class names lowering guessed for a type it could not resolve
     /// ([`note_guessed_class`](Self::note_guessed_class)): while no unit
     /// declares such a name, a descriptor of it registers no tag.
-    guessed_tags: FxHashSet<std::sync::Arc<str>>,
+    guessed_tags: FxHashSet<SharedStr>,
     /// The descriptor a guessed name withheld its tag from: registered when
     /// a unit declares the class, since the descriptor is interned once and
     /// never passes [`note_named_tag`](Self::note_named_tag) again.
-    untagged: FxHashMap<std::sync::Arc<str>, TypeId>,
+    untagged: FxHashMap<SharedStr, TypeId>,
     descriptors: Arc<DescriptorPool>,
     types: Vec<TypeInfo>,
     // Header merging repeatedly hashes nested descriptors and alias names.
@@ -1046,6 +1119,27 @@ impl TypeTable {
                 }
                 return id;
             }
+        }
+        self.intern_ref(desc)
+    }
+
+    /// [`intern_arc`](Self::intern_arc) for a descriptor already owned by
+    /// another live [`TypeTable`]. The descriptor pool canonicalizes every
+    /// stored descriptor, so equal content has the same allocation; a
+    /// destination miss therefore only needs the pointer lookup and its own
+    /// table insert, without hashing/locking the pool again.
+    pub fn intern_canonical_arc(&mut self, desc: &Arc<TypeDesc>) -> TypeId {
+        if !canonicalize_may_rewrite(desc) {
+            if let Some(&id) = self.by_ptr.0.get(&(Arc::as_ptr(desc) as usize)) {
+                if desc_has_named_tag(desc) {
+                    self.needs_tag_completion = true;
+                }
+                return id;
+            }
+            if desc_has_named_tag(desc) {
+                self.needs_tag_completion = true;
+            }
+            return self.intern_shared(Arc::clone(desc));
         }
         self.intern_ref(desc)
     }
@@ -1997,7 +2091,7 @@ impl TypeTable {
         let tag = match self.declared_structs.get(name) {
             Some(tag) => tag.clone(),
             None => {
-                let tag: std::sync::Arc<str> = name.into();
+                let tag: SharedStr = name.into();
                 self.declared_structs.insert(tag.clone());
                 self.tag_declared_guess(name);
                 tag
@@ -2022,7 +2116,7 @@ impl TypeTable {
     /// reading of a lexical lookup candidate as a class.
     pub fn declared_class(&self, name: &str) -> Option<String> {
         // Tags are registered without the global-scope prefix.
-        let name = name.strip_prefix("::").unwrap_or(name);
+        let name = strip_leading_scope(name);
         if self.is_struct_declared(name) {
             return Some(name.to_owned());
         }
@@ -2043,7 +2137,7 @@ impl TypeTable {
     /// leading `::` aside. The one test of a class being out of view.
     pub fn declares_class(&self, name: &str) -> bool {
         let head = name.split('<').next().unwrap_or(name).trim();
-        self.is_struct_declared(head.trim_start_matches("::"))
+        self.is_struct_declared(strip_leading_scope(head))
     }
 
     /// Whether `desc` names a class the index does not declare: a type
@@ -2185,7 +2279,9 @@ impl TypeTable {
                     initializers.entry(field.clone()).or_default()
                 };
                 for initializer in alternatives {
-                    if !entries.contains(initializer) {
+                    if !entries.iter().any(|existing| {
+                        Arc::ptr_eq(existing, initializer) || existing == initializer
+                    }) {
                         entries.push(Arc::clone(initializer));
                     }
                 }
@@ -2364,7 +2460,7 @@ fn compute_layout(desc: &TypeDesc, table: &mut TypeTable) -> (u64, u64, TypeLayo
             let mut total_size = 0u64;
             for (idx, (name, field_desc)) in fields.iter().enumerate() {
                 let fid = FieldId(idx as u32);
-                let field_type_id = table.intern(field_desc.clone());
+                let field_type_id = table.intern_ref(field_desc);
                 let (field_size, field_align, _) = compute_layout(field_desc, table);
                 max_align = max_align.max(field_align);
                 offset = align_up(offset, field_align);
@@ -2441,7 +2537,7 @@ fn same_param_type_inner(
 }
 
 fn alias_leaf_hash(name: &str) -> u64 {
-    let leaf = name.rfind("::").map_or(name, |at| &name[at + 2..]);
+    let leaf = last_scope_split(name).map_or(name, |(_, tail)| tail);
     let mut hasher = rustc_hash::FxHasher::default();
     leaf.hash(&mut hasher);
     hasher.finish()
@@ -2656,14 +2752,57 @@ fn same_or_requalified(x: &str, y: &str) -> bool {
     }
 }
 
+/// Remove every leading `::` qualifier without the generic pattern searcher;
+/// type and symbol comparison calls this on every candidate pair.
+#[inline]
+pub fn strip_leading_scope(mut name: &str) -> &str {
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    while start + 1 < bytes.len() && bytes[start] == b':' && bytes[start + 1] == b':' {
+        start += 2;
+    }
+    if start != 0 {
+        name = &name[start..];
+    }
+    name
+}
+
+#[inline]
+fn ends_with_scope(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 2 && bytes[bytes.len() - 2] == b':' && bytes[bytes.len() - 1] == b':'
+}
+
+/// The last `::` separator in `name`, split into the part before and after it.
+#[inline]
+pub fn last_scope_split(name: &str) -> Option<(&str, &str)> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mut at = bytes.len() - 1;
+    while at > 0 {
+        if bytes[at] == b':' && bytes[at - 1] == b':' {
+            return Some((&name[..at - 1], &name[at + 1..]));
+        }
+        at -= 1;
+    }
+    None
+}
+
 /// [`same_or_requalified`] for spellings without template arguments.
 pub(crate) fn same_head(x: &str, y: &str) -> bool {
-    let (x, y) = (x.trim_start_matches("::"), y.trim_start_matches("::"));
+    let x = strip_leading_scope(x);
+    let y = strip_leading_scope(y);
+    if x == y {
+        return true;
+    }
     let (long, short) = if x.len() >= y.len() { (x, y) } else { (y, x) };
-    long == short
-        || long
-            .strip_suffix(short)
-            .is_some_and(|qualifiers| qualifiers.ends_with("::"))
+    let bytes = long.as_bytes();
+    let suffix = short.as_bytes();
+    bytes.len() >= suffix.len()
+        && &bytes[bytes.len() - suffix.len()..] == suffix
+        && ends_with_scope(&long[..bytes.len() - suffix.len()])
 }
 
 /// The top-level arguments of the first template-argument list in `raw`, and
@@ -2763,7 +2902,7 @@ fn same_array_extent(a: Option<u64>, b: Option<u64>) -> bool {
 /// `ns::anon_1`. Asking about the whole spelling called that named, and two
 /// units numbering the same tag differently could then never match.
 pub fn is_anonymous_tag(name: &str) -> bool {
-    let leaf = name.rsplit("::").next().unwrap_or(name);
+    let leaf = last_scope_split(name).map_or(name, |(_, tail)| tail);
     if leaf.is_empty() || leaf == "anon" {
         return true;
     }
@@ -2811,7 +2950,7 @@ fn same_type_shape_inner(a: &TypeDesc, b: &TypeDesc, unresolved_matches: bool) -
             dx == dy
                 && (qx == qy || (unresolved_matches && (qx.is_none() || qy.is_none())))
                 && member_parameter_references_agree(a, b)
-                && x.trim_start_matches("::") == y.trim_start_matches("::")
+                && strip_leading_scope(x) == strip_leading_scope(y)
                 && fx == fy
                 && same_type_shape_inner(mx, my, unresolved_matches)
         }
@@ -2838,7 +2977,7 @@ fn same_type_shape_inner(a: &TypeDesc, b: &TypeDesc, unresolved_matches: bool) -
                 fields: fy,
             },
         ) => {
-            let (x, y) = (x.trim_start_matches("::"), y.trim_start_matches("::"));
+            let (x, y) = (strip_leading_scope(x), strip_leading_scope(y));
             if is_anonymous_tag(x) || is_anonymous_tag(y) {
                 // Anonymous tags have no name to compare, and every anonymous
                 // tag would otherwise match every other one -- by emptiness

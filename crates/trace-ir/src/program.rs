@@ -3,7 +3,7 @@ use crate::symbol::{Linkage, SymbolTable};
 use crate::types::TypeTable;
 use crate::{CallSiteId, FileId, FnId, Span};
 use indexmap::IndexMap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -665,10 +665,11 @@ pub struct Program {
     /// Indexing-only expression interner; released after the last merge.
     pub source_expressions: SourceExpressions,
     /// Per-function return-value summaries collected during lowering.
-    pub fn_returns: IndexMap<FnId, Vec<ReturnFlow>>,
+    pub fn_returns: IndexMap<FnId, Vec<ReturnFlow>, FxBuildHasher>,
     /// Omitted expressions with declaration scope, indexed by explicit source
     /// parameter position (synthetic IR receiver slots are excluded).
-    pub default_arguments: IndexMap<FnId, Vec<(u32, std::sync::Arc<crate::MemberInitializer>)>>,
+    pub default_arguments:
+        IndexMap<FnId, Vec<(u32, std::sync::Arc<crate::MemberInitializer>)>, FxBuildHasher>,
     pub diagnostics: Vec<Diagnostic>,
     /// Interfaces declared by `.idl` files, in sorted IDL path order
     /// (docs/CXX.md, "IDL-generated interfaces").
@@ -814,8 +815,8 @@ impl Program {
                 details.call_expression = None;
             }
         }
-        self.fn_returns = IndexMap::new();
-        self.default_arguments = IndexMap::new();
+        self.fn_returns = IndexMap::default();
+        self.default_arguments = IndexMap::default();
         self.reference_returns = FxHashSet::default();
         self.rvalue_reference_returns = FxHashSet::default();
     }
@@ -872,6 +873,17 @@ impl Program {
     /// overload and definition matching.
     pub fn callees_of(&self, cs: &crate::CallSite) -> Vec<crate::FnId> {
         self.symbols.callees_of_with_types(cs, Some(&self.types))
+    }
+
+    /// [`callees_of`](Self::callees_of) with a caller-owned resolution memo
+    /// valid for this immutable program.
+    pub fn callees_of_cached(
+        &self,
+        cs: &crate::CallSite,
+        cache: &mut crate::CalleeCache,
+    ) -> Vec<crate::FnId> {
+        self.symbols
+            .callees_of_with_types_cached(cs, Some(&self.types), cache)
     }
 
     /// Record a `(derived, base)` edge once.

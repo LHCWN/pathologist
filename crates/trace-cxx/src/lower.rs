@@ -17,8 +17,9 @@ use crate::discover::{discover_files, DiscoveredFiles};
 use crate::gn_defines::Candidate;
 use crate::index_cache::{IndexSourceCache, PreprocessedSource};
 use crate::merge::{
-    merge_unit_diagnostics, merge_unit_header_preamble, merge_unit_index, merge_unit_symbols,
-    merge_unit_types, merge_unit_variants, FlowOriginBindings, UnitIndex,
+    merge_unit_canonical_header_preamble, merge_unit_diagnostics, merge_unit_header_preamble,
+    merge_unit_index, merge_unit_symbols, merge_unit_types, merge_unit_variants,
+    FlowOriginBindings, UnitIndex,
 };
 use crate::node_metadata::NodeMetadata;
 use crate::parse::node_text;
@@ -905,12 +906,18 @@ fn build_program_inner(
         // The canonical preamble is built from one bare-tree configuration;
         // per-command configurations need their own indexing.
         let mut configured_opts = opts.clone();
-        if configured_opts.canonical_system_headers {
+        if configured_opts.canonical_system_headers
+            || configured_opts.canonical_project_headers
+            || configured_opts.canonical_project_declarations
+        {
             eprintln!(
-                "warning: --canonical-system-headers is ignored with configured indexing; \
-                 standard headers follow each command's configuration"
+                "warning: --canonical-system-headers, --canonical-project-headers and \
+                 --canonical-project-declarations are ignored with configured indexing; headers \
+                 follow each command's configuration"
             );
             configured_opts.canonical_system_headers = false;
+            configured_opts.canonical_project_headers = false;
+            configured_opts.canonical_project_declarations = false;
         }
         return configured::build(
             program,
@@ -958,6 +965,9 @@ fn build_program_inner(
         || !opts.system_include_paths.is_empty()
         || !opts.compiler_system_include_paths.is_empty()
         || !opts.after_include_paths.is_empty();
+    if opts.canonical_project_headers {
+        eff_opts.max_expansion_variants = 1;
+    }
     let bundle_profile = crate::index_profile::enabled()
         .then(|| Arc::new(trace_preproc::SystemBundleProfile::default()));
     eff_opts.system_bundle_profile = bundle_profile.clone();
@@ -1195,7 +1205,6 @@ fn build_program_inner(
                         }
                     }
                     unit.path = identity;
-                    unit.merge_descs = crate::merge::merge_descs_of(&unit.types);
                     unit.types.compact_for_header_merge();
                     unit.function_flow_ranges = HashMap::default();
                     unit.global_initializer_ranges = HashMap::default();
@@ -1355,6 +1364,15 @@ fn build_program_inner(
                     .clone()
                     .with_language(language)
                     .with_deferred_expansion_publish(false);
+                if opts.canonical_project_headers {
+                    // Warm builds the variant set the frozen replay pass
+                    // chooses from. Keep the final K=1 cap out of warm, and
+                    // disable approximate fallback so distinct macro
+                    // environments can publish their exact variants.
+                    header_prep_opts.max_expansion_variants =
+                        PreprocessOptions::default().max_expansion_variants;
+                    header_prep_opts.canonical_project_headers = false;
+                }
                 header_prep_opts.shared_macros = None;
                 header_prep_opts.accumulate_macros = false;
                 let header_prep_opts = with_project_system_paths(
@@ -1503,57 +1521,77 @@ fn build_program_inner(
         "preprocess: {} TUs (jobs={jobs})",
         file_order.len()
     ));
-    let discover_t = Instant::now();
-    let discovery = crate::expansion_discovery::Discovery {
-        units: &file_order,
-        graph: &include_graph,
-        sources: &source_cache,
-        expansions: &include_expansion_cache,
-        opts: &discover_opts,
-        language: &|p| index_language(p, &cpp_parse, no_c_units, forced_language),
-        unit_languages: None,
-        mode: crate::expansion_discovery::DiscoveryMode::Units,
+    if opts.canonical_project_headers && eff_opts.max_expansion_variants == 1 {
+        // Canonical project headers use one fixed expansion per header from the
+        // warm cache. A TU whose macro environment differs replays that variant
+        // instead of publishing a new one and expanding the header inline.
+        pool.install(|| {
+            file_order.par_iter().try_for_each(|path| {
+                let lang = index_language(path, &cpp_parse, no_c_units, forced_language);
+                let _ = source_cache.get_or_preprocess(path, &include_graph, &index_opts[&lang]);
+                source_cache.spill(path, &include_graph)
+            })
+        })?;
+        source_cache.check_load_errors()?;
+        index_progress(format!(
+            "preprocess-done: {:.1}s (canonical replay of {} units)",
+            pre_t.elapsed().as_secs_f64(),
+            file_order.len()
+        ));
+    } else {
+        let discover_t = Instant::now();
+        let discovery = crate::expansion_discovery::Discovery {
+            units: &file_order,
+            graph: &include_graph,
+            sources: &source_cache,
+            expansions: &include_expansion_cache,
+            opts: &discover_opts,
+            language: &|p| index_language(p, &cpp_parse, no_c_units, forced_language),
+            unit_languages: None,
+            mode: crate::expansion_discovery::DiscoveryMode::Units,
+        }
+        .run(&pool, jobs);
+        source_cache.check_load_errors()?;
+        let discover_secs = discover_t.elapsed().as_secs_f64();
+        // A unit that matched every include it reached already has the text the
+        // settle pass would build for it: its includes hit the same expansions
+        // either way, and with nothing expanded it opened no cache frame, so
+        // writability changed nothing it produced. Only the units that expanded
+        // something have to run again — against their own published expansions,
+        // which is what turns an inlined body back into a shared one.
+        let dirty: HashSet<PathBuf> = source_cache.units_that_inlined(&tu_paths);
+        source_cache.evict_all(&dirty);
+        // Discovery released text that must be settled and spilled standing runs
+        // at commit. Recheck retention before settling; these calls are idempotent.
+        // The settle pass spills the rebuilt dirty units.
+        pool.install(|| {
+            file_order
+                .par_iter()
+                .filter(|path| !dirty.contains(*path))
+                .try_for_each(|path| source_cache.spill(path, &include_graph))
+        })?;
+        let settle_t = Instant::now();
+        pool.install(|| {
+            dirty.par_iter().try_for_each(|path| {
+                let lang = index_language(path, &cpp_parse, no_c_units, forced_language);
+                let _ = source_cache.get_or_preprocess(path, &include_graph, &index_opts[&lang]);
+                source_cache.spill(path, &include_graph)
+            })
+        })?;
+        // Split the two passes apart: discovery and the settle pass have
+        // different cures, so a single total hides which one to attack (#83).
+        index_progress(format!(
+            "preprocess-done: {:.1}s ({:.1}s discovery, {} runs discarded, {} in order + {:.1}s settle of {} of {} units)",
+            pre_t.elapsed().as_secs_f64(),
+            discover_secs,
+            discovery.discarded,
+            discovery.in_order,
+            settle_t.elapsed().as_secs_f64(),
+            dirty.len(),
+            file_order.len()
+        ));
     }
-    .run(&pool, jobs);
-    source_cache.check_load_errors()?;
-    let discover_secs = discover_t.elapsed().as_secs_f64();
-    // A unit that matched every include it reached already has the text the
-    // settle pass would build for it: its includes hit the same expansions
-    // either way, and with nothing expanded it opened no cache frame, so
-    // writability changed nothing it produced. Only the units that expanded
-    // something have to run again — against their own published expansions,
-    // which is what turns an inlined body back into a shared one.
-    let dirty: HashSet<PathBuf> = source_cache.units_that_inlined(&tu_paths);
-    source_cache.evict_all(&dirty);
-    // Discovery released text that must be settled and spilled standing runs
-    // at commit. Recheck retention before settling; these calls are idempotent.
-    // The settle pass spills the rebuilt dirty units.
-    pool.install(|| {
-        file_order
-            .par_iter()
-            .filter(|path| !dirty.contains(*path))
-            .try_for_each(|path| source_cache.spill(path, &include_graph))
-    })?;
-    let settle_t = Instant::now();
-    pool.install(|| {
-        dirty.par_iter().try_for_each(|path| {
-            let lang = index_language(path, &cpp_parse, no_c_units, forced_language);
-            let _ = source_cache.get_or_preprocess(path, &include_graph, &index_opts[&lang]);
-            source_cache.spill(path, &include_graph)
-        })
-    })?;
-    // Split the two passes apart: discovery and the settle pass have
-    // different cures, so a single total hides which one to attack (#83).
-    index_progress(format!(
-        "preprocess-done: {:.1}s ({:.1}s discovery, {} runs discarded, {} in order + {:.1}s settle of {} of {} units)",
-        pre_t.elapsed().as_secs_f64(),
-        discover_secs,
-        discovery.discarded,
-        discovery.in_order,
-        settle_t.elapsed().as_secs_f64(),
-        dirty.len(),
-        file_order.len()
-    ));
+    let _ = &tu_paths;
 
     // Cache keys are actual resolved include bundles, not a directory scan.
     register_system_header_units(&mut include_graph, &include_expansion_cache);
@@ -1779,9 +1817,12 @@ fn build_program_inner(
     ));
     // Schedule the exact consumed variants: opposite include orders can
     // form a cycle between paths while their variant prerequisites are a DAG.
+    let canonical_replay = opts.canonical_project_headers;
     let mut header_ir_map = HeaderIr {
         container_models: Arc::clone(containers),
         canonical_containers,
+        replayed_only: canonical_replay,
+        declaration_preamble: opts.canonical_project_declarations,
         ..HeaderIr::default()
     };
     let (pch_waves, pch_cycles) = header_variant_waves(
@@ -1892,9 +1933,46 @@ fn build_program_inner(
             unit,
         );
     }
+    crate::memory::reclaim_unused_pages();
+    index_progress(format!(
+        "pch-done: {:.1}s ({} units)",
+        pch_t.elapsed().as_secs_f64(),
+        header_ir_map.len()
+    ));
+    let pch_merge_t = Instant::now();
+    for path in include_graph.index_order(&header_ir_map.keys().cloned().collect::<Vec<_>>()) {
+        if let Some(units) = header_ir_map.get(&path) {
+            // A dependency header's own unit is not a translation unit of
+            // the target: merge prototypes, not its bodies' call sites (#60).
+            let is_dep = program.is_dep_path(&path);
+            // Keep the established body-owning language authoritative. Other
+            // consumed languages supply their own TU declaration contexts.
+            let primary = lang_of(&path);
+            let ordered = units
+                .iter()
+                .filter(|(lang, _, _)| *lang == primary)
+                .chain(units.iter().filter(|(lang, _, _)| *lang != primary));
+            for (language, _, unit) in ordered {
+                if is_dep || *language != primary {
+                    merge_unit_symbols(&mut program, unit.as_ref());
+                    merge_unit_diagnostics(&mut program, unit.as_ref(), true);
+                } else if canonical_replay {
+                    merge_unit_canonical_header_preamble(&mut program, unit.as_ref());
+                } else {
+                    merge_unit_header_preamble(&mut program, unit.as_ref());
+                }
+            }
+        }
+    }
+    program.types.complete_nested_tags();
+    if canonical_replay {
+        compact_canonical_header_units(&mut header_ir_map);
+        crate::memory::reclaim_unused_pages();
+    }
     if !eff_opts.record_conditionals && gn_candidates.is_none() {
         // Header imports can affect receiver types and overload selection.
-        // Share only prefixes of the same order used by ordinary TU lowering.
+        // Plan after compaction so checkpoint keys name the units lowering
+        // will actually select.
         let mut keys = Vec::new();
         source_cache.visit_metadata(&file_order, &include_graph, |path, pre| {
             let language = index_language(path, &cpp_parse, no_c_units, forced_language);
@@ -1911,41 +1989,11 @@ fn build_program_inner(
         });
         header_ir_map.plan(keys);
     }
-    let header_ir = Arc::new(header_ir_map);
-    crate::memory::reclaim_unused_pages();
-    index_progress(format!(
-        "pch-done: {:.1}s ({} units)",
-        pch_t.elapsed().as_secs_f64(),
-        header_ir.len()
-    ));
-    let pch_merge_t = Instant::now();
-    for path in include_graph.index_order(&header_ir.keys().cloned().collect::<Vec<_>>()) {
-        if let Some(units) = header_ir.get(&path) {
-            // A dependency header's own unit is not a translation unit of
-            // the target: merge prototypes, not its bodies' call sites (#60).
-            let is_dep = program.is_dep_path(&path);
-            // Keep the established body-owning language authoritative. Other
-            // consumed languages supply their own TU declaration contexts.
-            let primary = lang_of(&path);
-            let ordered = units
-                .iter()
-                .filter(|(lang, _, _)| *lang == primary)
-                .chain(units.iter().filter(|(lang, _, _)| *lang != primary));
-            for (language, _, unit) in ordered {
-                if is_dep || *language != primary {
-                    merge_unit_symbols(&mut program, unit.as_ref());
-                    merge_unit_diagnostics(&mut program, unit.as_ref(), true);
-                } else {
-                    merge_unit_header_preamble(&mut program, unit.as_ref());
-                }
-            }
-        }
-    }
-    program.types.complete_nested_tags();
     index_progress(format!(
         "pch-merge-done: {:.1}s",
         pch_merge_t.elapsed().as_secs_f64()
     ));
+    let header_ir = Arc::new(header_ir_map);
 
     if jobs == 1 {
         pool.install(|| {
@@ -2101,44 +2149,60 @@ fn build_program_inner(
         let phase_t = Instant::now();
         let mut merged = 0;
         for batch in file_order.chunks(512) {
-            index_in_window(
-                &pool,
-                batch,
-                jobs,
-                Some(byte_budget),
-                estimate_bytes,
-                |path| {
-                    let lang = index_language(path, &cpp_parse, no_c_units, forced_language);
-                    let units = index_source_file_with_variants(
-                        path,
-                        root,
-                        &include_graph,
-                        &index_opts[&lang],
-                        &source_cache,
-                        Some(&header_ir),
-                        &header_order,
-                        gn_candidates.as_ref(),
-                        &base_defines[&lang],
-                        opts.explore_budget,
-                    );
-                    // Header provenance and PCH construction are complete.
-                    // Keep the source through variant generation, then release it.
-                    source_cache.evict(path, &include_graph);
-                    units
-                },
-                |(base_unit, var_units)| {
-                    merge_unit_variants(&mut program, &base_unit, &var_units);
-                    index_item_progress(merged, file_order.len(), || {
-                        format!(
-                            "parse-done: {}/{} {:.1}s elapsed",
-                            merged + 1,
-                            file_order.len(),
-                            phase_t.elapsed().as_secs_f64()
-                        )
-                    });
-                    merged += 1;
-                },
-            );
+            let index_unit = |path: &PathBuf| {
+                let lang = index_language(path, &cpp_parse, no_c_units, forced_language);
+                let units = index_source_file_with_variants(
+                    path,
+                    root,
+                    &include_graph,
+                    &index_opts[&lang],
+                    &source_cache,
+                    Some(&header_ir),
+                    &header_order,
+                    gn_candidates.as_ref(),
+                    &base_defines[&lang],
+                    opts.explore_budget,
+                );
+                // Header provenance and PCH construction are complete.
+                // Keep the source through variant generation, then release it.
+                source_cache.evict(path, &include_graph);
+                units
+            };
+            let mut merge_unit = |(base_unit, var_units): (UnitIndex, Vec<UnitIndex>)| {
+                merge_unit_variants(&mut program, &base_unit, &var_units);
+                index_item_progress(merged, file_order.len(), || {
+                    format!(
+                        "parse-done: {}/{} {:.1}s elapsed",
+                        merged + 1,
+                        file_order.len(),
+                        phase_t.elapsed().as_secs_f64()
+                    )
+                });
+                merged += 1;
+            };
+            if canonical_replay {
+                // Canonical project-header TUs have no per-TU header preamble;
+                // admission uses the ordinary count window.
+                index_in_window(
+                    &pool,
+                    batch,
+                    jobs,
+                    None,
+                    |_| 0usize,
+                    index_unit,
+                    &mut merge_unit,
+                );
+            } else {
+                index_in_window(
+                    &pool,
+                    batch,
+                    jobs,
+                    Some(byte_budget),
+                    estimate_bytes,
+                    index_unit,
+                    &mut merge_unit,
+                );
+            }
             // All workers finished this batch. Return their released AST
             // and temporary-IR pages before the next batch grows the
             // merged Program further.
@@ -3920,6 +3984,13 @@ struct HeaderIr {
     units: HashMap<PathBuf, Vec<(Language, usize, Arc<UnitIndex>)>>,
     preambles: std::sync::Mutex<HashMap<Vec<usize>, PreambleSlot>>,
     planned: bool,
+    /// Canonical project-header mode: project headers merge once into the
+    /// shared program and TUs lower without a full per-TU project-header
+    /// preamble.
+    replayed_only: bool,
+    /// Replay directly included project headers as a compact declaration/type
+    /// preamble during TU lowering.
+    declaration_preamble: bool,
 }
 
 impl std::ops::Deref for HeaderIr {
@@ -3947,15 +4018,30 @@ impl HeaderIr {
         language: Language,
     ) -> Vec<&'a Arc<UnitIndex>> {
         let self_canon = graph.intern_path(path);
-        let headers = headers_to_merge(
-            graph,
-            order,
-            &self_canon,
-            &pre.included_headers,
-            &pre.inlined_headers,
-            false,
-        );
-        self.select(graph, pre, &headers, language)
+        if self.replayed_only && !self.declaration_preamble {
+            return Vec::new();
+        }
+        let headers = if self.replayed_only {
+            headers_to_merge(graph, order, &self_canon, &[], &[], true)
+        } else {
+            headers_to_merge(
+                graph,
+                order,
+                &self_canon,
+                &pre.included_headers,
+                &pre.inlined_headers,
+                false,
+            )
+        };
+        let selected = self.select(graph, pre, &headers, language);
+        if self.replayed_only {
+            selected
+                .into_iter()
+                .filter(|unit| pre.replayed_variants.contains_key(&unit.path))
+                .collect()
+        } else {
+            selected
+        }
     }
 
     fn select<'a>(
@@ -4320,6 +4406,59 @@ fn push_header_ir(
     slot.sort_by_key(|(_, v, _)| *v);
 }
 
+fn compact_header_unit_for_preamble(unit: &mut UnitIndex) {
+    unit.flow.clear();
+    unit.flow.shrink_to_fit();
+    unit.call_sites.clear();
+    unit.call_sites.shrink_to_fit();
+    unit.flow_origins = HashMap::default();
+    unit.flow_origin_bindings = None;
+    unit.function_flow_ranges = HashMap::default();
+    unit.global_initializer_ranges = HashMap::default();
+    unit.fn_returns = HashMap::default();
+    unit.cfgs.clear();
+    unit.cfgs.shrink_to_fit();
+    unit.diagnostics.clear();
+    unit.diagnostics.shrink_to_fit();
+    let keep: HashSet<trace_ir::VarId> = unit
+        .variables
+        .iter()
+        .filter(|v| v.fn_id.is_none() || v.storage == trace_ir::StorageClass::Param)
+        .map(|v| v.id)
+        .collect();
+    unit.variables.retain(|v| keep.contains(&v.id));
+    unit.variables.shrink_to_fit();
+    unit.member_declarations.shrink_to_fit();
+    unit.internal_definitions.shrink_to_fit();
+}
+
+fn compact_canonical_header_units(map: &mut HeaderIr) {
+    let mut replacements: HashMap<usize, Arc<UnitIndex>> = HashMap::default();
+    for slot in map.units.values_mut() {
+        for (_, _, unit) in slot.iter_mut() {
+            let ptr = Arc::as_ptr(unit) as usize;
+            if let Some(replacement) = replacements.get(&ptr) {
+                *unit = Arc::clone(replacement);
+                continue;
+            }
+            let old = std::mem::replace(unit, Arc::new(UnitIndex::default()));
+            let compacted = match Arc::try_unwrap(old) {
+                Ok(mut owned) => {
+                    compact_header_unit_for_preamble(&mut owned);
+                    Arc::new(owned)
+                }
+                Err(shared) => {
+                    let mut owned = (*shared).clone();
+                    compact_header_unit_for_preamble(&mut owned);
+                    Arc::new(owned)
+                }
+            };
+            replacements.insert(ptr, Arc::clone(&compacted));
+            *unit = compacted;
+        }
+    }
+}
+
 /// Every `(header, variant)` a unit depends on, given the ones units
 /// replayed directly.
 ///
@@ -4439,9 +4578,6 @@ fn index_header_variant(
             }
             let mut unit = program_into_unit(path.to_path_buf(), program, origin_indices);
             unit.held_headers = Arc::clone(&expansion.inlined);
-            // A header's unit is merged into every unit below it; a TU's
-            // once, which the precomputation would not pay for.
-            unit.merge_descs = crate::merge::merge_descs_of(&unit.types);
             // Subsequent PCH waves and TUs only read these merge descriptors,
             // type IDs, aliases and declaration sets from a cached header.
             unit.types.compact_for_header_merge();
@@ -4612,6 +4748,11 @@ fn index_source_file_with_variants(
     for variant in variants {
         let mut var_opts = index_opts.clone();
         var_opts.record_conditionals = false;
+        // An exploration arm changes the macro environment on purpose. Reusing
+        // a canonical project-header variant from another arm would bring the
+        // wrong `#if` branch into this run; alternate arms require an exact
+        // fingerprint match and otherwise expand the header inline.
+        var_opts.canonical_project_headers = false;
         var_opts.defines.extend(variant.defines.iter().cloned());
         match source_cache.preprocess_uncached(path, graph, &var_opts) {
             Ok((var_pre, _)) => {
@@ -4631,7 +4772,7 @@ fn index_source_file_with_variants(
                     pch_order,
                 ) {
                     Ok(origin_indices) => {
-                        variant_units.push(program_into_unit(
+                        variant_units.push(program_into_variant_unit(
                             path.to_path_buf(),
                             var_program,
                             origin_indices,
@@ -4716,7 +4857,19 @@ fn lower_prepared_source(
         types_only,
     );
     if let Some(ir) = header_ir {
-        let selected = ir.select(graph, &pre, &headers, language);
+        let selected = if ir.replayed_only && !types_only {
+            if ir.declaration_preamble {
+                let direct = headers_to_merge(graph, pch_order, &self_canon, &[], &[], true);
+                ir.select(graph, &pre, &direct, language)
+                    .into_iter()
+                    .filter(|unit| pre.replayed_variants.contains_key(&unit.path))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            ir.select(graph, &pre, &headers, language)
+        };
         if !types_only && !selected.is_empty() {
             *program = ir.preamble(program, &selected);
         } else {
@@ -5165,12 +5318,37 @@ fn unit_program(root: &Path, opts: &PreprocessOptions) -> Program {
 
 fn program_into_unit(
     path: PathBuf,
+    program: Program,
+    origin_indices: Option<FlowOriginBindings>,
+) -> UnitIndex {
+    program_into_unit_impl(path, program, origin_indices, true)
+}
+
+/// Alternate configurations merge through `VariantMerge` with
+/// `union_aggregates`, where `merge_types` never reads `merge_descs`; skip
+/// rebuilding and pooling descriptors for them.
+fn program_into_variant_unit(
+    path: PathBuf,
+    program: Program,
+    origin_indices: Option<FlowOriginBindings>,
+) -> UnitIndex {
+    program_into_unit_impl(path, program, origin_indices, false)
+}
+
+fn program_into_unit_impl(
+    path: PathBuf,
     mut program: Program,
     origin_indices: Option<FlowOriginBindings>,
+    prepare_merge_descs: bool,
 ) -> UnitIndex {
     let _profile = crate::index_profile::Metric::UnitFinish.enter();
     let inheritance = program.take_inheritance();
     let template_bases = program.take_template_bases();
+    let merge_descs = if prepare_merge_descs {
+        crate::merge::merge_descs_of(&program.types)
+    } else {
+        Vec::new()
+    };
     UnitIndex {
         compilation_index: None,
         held_headers: Arc::default(),
@@ -5219,7 +5397,7 @@ fn program_into_unit(
         anonymous_bases: std::mem::take(&mut program.anonymous_bases),
         namespaces: std::mem::take(&mut program.namespaces),
         cfgs: program.cfgs.into_values().flatten().collect(),
-        merge_descs: Vec::new(),
+        merge_descs,
     }
 }
 

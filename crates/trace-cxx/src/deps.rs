@@ -1,6 +1,6 @@
 use indexmap::IndexMap;
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet as HashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ pub struct IncludeGraph {
     /// Consumed system include bundles, registered after preprocessing.
     pub external_headers: HashSet<PathBuf>,
     /// Direct local include dependencies (dependent → included).
-    pub edges: IndexMap<PathBuf, Vec<PathBuf>>,
+    pub edges: IndexMap<PathBuf, Vec<PathBuf>, FxBuildHasher>,
     /// Search paths for `"..."` / `<...>` includes (project-local dirs).
     pub include_dirs: Vec<PathBuf>,
     /// Project files that should run through the preprocessor (have or receive `#include`s).
@@ -114,7 +114,7 @@ impl IncludeGraph {
         // monorepo, for 72,000 files -- was minutes of probes (#209).
         let search_memo = SearchMemo::default();
 
-        let mut edges: IndexMap<PathBuf, Vec<PathBuf>> = IndexMap::new();
+        let mut edges: IndexMap<PathBuf, Vec<PathBuf>, FxBuildHasher> = IndexMap::default();
         let mut source_cache: FxHashMap<PathBuf, std::sync::Arc<str>> = FxHashMap::default();
         let project_list: Vec<PathBuf> = project_files.iter().cloned().collect();
         let scanned: Vec<(PathBuf, Arc<str>, Vec<PathBuf>)> = project_list
@@ -196,7 +196,7 @@ impl IncludeGraph {
     }
 
     fn compute_needs_preprocess(
-        edges: &IndexMap<PathBuf, Vec<PathBuf>>,
+        edges: &IndexMap<PathBuf, Vec<PathBuf>, FxBuildHasher>,
         project_files: &HashSet<PathBuf>,
     ) -> HashSet<PathBuf> {
         let mut set = HashSet::default();
@@ -227,7 +227,7 @@ impl IncludeGraph {
         ordered_files.sort();
         let file_set: HashSet<PathBuf> = ordered_files.iter().cloned().collect();
 
-        let mut in_degree: IndexMap<PathBuf, usize> = IndexMap::new();
+        let mut in_degree: IndexMap<PathBuf, usize, FxBuildHasher> = IndexMap::default();
         for f in &ordered_files {
             in_degree.entry(f.clone()).or_insert(0);
         }
@@ -242,7 +242,7 @@ impl IncludeGraph {
             }
         }
 
-        let mut reverse: IndexMap<PathBuf, Vec<PathBuf>> = IndexMap::new();
+        let mut reverse: IndexMap<PathBuf, Vec<PathBuf>, FxBuildHasher> = IndexMap::default();
         for (dep, incs) in &self.edges {
             if !file_set.contains(dep) {
                 continue;
@@ -307,7 +307,7 @@ impl IncludeGraph {
         ordered_files.sort();
         let file_set: HashSet<PathBuf> = ordered_files.iter().cloned().collect();
 
-        let mut in_degree: IndexMap<PathBuf, usize> = IndexMap::new();
+        let mut in_degree: IndexMap<PathBuf, usize, FxBuildHasher> = IndexMap::default();
         for f in &ordered_files {
             in_degree.entry(f.clone()).or_insert(0);
         }
@@ -322,7 +322,7 @@ impl IncludeGraph {
             }
         }
 
-        let mut reverse: IndexMap<PathBuf, Vec<PathBuf>> = IndexMap::new();
+        let mut reverse: IndexMap<PathBuf, Vec<PathBuf>, FxBuildHasher> = IndexMap::default();
         for (dep, incs) in &self.edges {
             if !file_set.contains(dep) {
                 continue;

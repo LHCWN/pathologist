@@ -151,6 +151,7 @@ pub enum MergeMode {
     TypesOnly,
     SymbolsOnly,
     HeaderPreamble,
+    CanonicalHeaderPreamble,
     Variant,
 }
 
@@ -246,6 +247,12 @@ pub fn merge_unit_index(program: &mut Program, unit: &UnitIndex) {
 
 pub fn merge_unit_header_preamble(program: &mut Program, unit: &UnitIndex) {
     merge_unit(program, unit, MergeMode::HeaderPreamble, None);
+}
+
+/// Canonical project headers merge internal C++ bodies once, like external
+/// header bodies, rather than replaying them for every consuming TU.
+pub(crate) fn merge_unit_canonical_header_preamble(program: &mut Program, unit: &UnitIndex) {
+    merge_unit(program, unit, MergeMode::CanonicalHeaderPreamble, None);
 }
 
 /// Merge a translation unit together with its configuration variants (#59).
@@ -441,6 +448,47 @@ pub(crate) fn merge_unit_diagnostics(
     }
 }
 
+fn pair_remerged_parameters(
+    program: &Program,
+    canonical: FnId,
+    params: &[VarId],
+    unit_var_names: &FxHashMap<VarId, &str>,
+    variant_param_map: &mut FxHashMap<VarId, VarId>,
+) {
+    let Some(idx) = program.symbols.function_index(canonical) else {
+        return;
+    };
+    // Pair parameters by NAME, never by position. A variant routinely inserts
+    // a parameter *ahead* of the ones the base configuration has:
+    //
+    //     void log(
+    //     #ifdef DEBUG_LOG
+    //         const char *file, int line,
+    //     #endif
+    //         const char *msg);
+    //
+    // Positional pairing would map the variant's `file` onto the base's `msg`
+    // and hand `msg` every value `file` holds.
+    let canon_by_name: FxHashMap<&str, VarId> = program.symbols.functions[idx]
+        .params
+        .iter()
+        .filter_map(|&pid| {
+            program
+                .symbols
+                .variable_by_id(pid)
+                .map(|v| (v.name.as_str(), pid))
+        })
+        .collect();
+    for &old_param in params {
+        let Some(name) = unit_var_names.get(&old_param) else {
+            continue;
+        };
+        if let Some(&canon_param) = canon_by_name.get(name) {
+            variant_param_map.insert(old_param, canon_param);
+        }
+    }
+}
+
 fn merge_unit(
     program: &mut Program,
     unit: &UnitIndex,
@@ -450,7 +498,9 @@ fn merge_unit(
     let _profile = match mode {
         MergeMode::Full | MergeMode::Variant => crate::index_profile::Metric::MergeFull,
         MergeMode::TypesOnly => crate::index_profile::Metric::MergeTypes,
-        _ => crate::index_profile::Metric::MergeSymbols,
+        MergeMode::HeaderPreamble | MergeMode::CanonicalHeaderPreamble | MergeMode::SymbolsOnly => {
+            crate::index_profile::Metric::MergeSymbols
+        }
     }
     .enter();
     let source_scope = variant_dedup
@@ -563,7 +613,10 @@ fn merge_unit(
 
     if matches!(
         mode,
-        MergeMode::Full | MergeMode::HeaderPreamble | MergeMode::Variant
+        MergeMode::Full
+            | MergeMode::HeaderPreamble
+            | MergeMode::CanonicalHeaderPreamble
+            | MergeMode::Variant
     ) {
         merge_unit_diagnostics(program, unit, matches!(mode, MergeMode::Variant));
     }
@@ -628,10 +681,9 @@ fn merge_unit(
         let internal_cpp = func.linkage == trace_ir::Linkage::Internal && func.is_cpp;
         // Only a body that originates in an included header can be shared,
         // and one a held header declares is that header's own.
-        let header_definition = unit
-            .internal_definitions
-            .get(&old_id)
-            .filter(|_| span_file != unit_of(span_file));
+        let header_definition = unit.internal_definitions.get(&old_id).filter(|_| {
+            matches!(mode, MergeMode::CanonicalHeaderPreamble) || span_file != unit_of(span_file)
+        });
         let origin = trace_ir::Span::new(span_file, func.span.line, func.span.col);
         let shared = header_definition
             .and_then(|text| program.dedup.existing_header_fn(origin, &func.name, text));
@@ -751,38 +803,13 @@ fn merge_unit(
             }
             if matches!(mode, MergeMode::Variant) || shared.is_some() {
                 remerged_fns.insert(canonical);
-                if let Some(idx) = program.symbols.function_index(canonical) {
-                    // Pair parameters by NAME, never by position. A variant
-                    // routinely inserts a parameter *ahead* of the ones the
-                    // base configuration has:
-                    //
-                    //     void log(
-                    //     #ifdef DEBUG_LOG
-                    //         const char *file, int line,
-                    //     #endif
-                    //         const char *msg);
-                    //
-                    // Positional pairing would map the variant's `file` onto
-                    // the base's `msg` and hand `msg` every value `file` holds.
-                    let canon_by_name: FxHashMap<&str, VarId> = program.symbols.functions[idx]
-                        .params
-                        .iter()
-                        .filter_map(|&pid| {
-                            program
-                                .symbols
-                                .variable_by_id(pid)
-                                .map(|v| (v.name.as_str(), pid))
-                        })
-                        .collect();
-                    for &old_param in &func.params {
-                        let Some(name) = unit_var_names.get(&old_param) else {
-                            continue;
-                        };
-                        if let Some(&canon_param) = canon_by_name.get(name) {
-                            variant_param_map.insert(old_param, canon_param);
-                        }
-                    }
-                }
+                pair_remerged_parameters(
+                    program,
+                    canonical,
+                    &func.params,
+                    &unit_var_names,
+                    &mut variant_param_map,
+                );
             } else {
                 dropped_fns.insert(old_id);
             }
@@ -866,6 +893,20 @@ fn merge_unit(
             }
         }
         if let Some(text) = header_definition {
+            // Different bodies of one header static fold into the entry the
+            // first replayed variant created, whose parameter list is kept.
+            // Registration already matched the signatures, so pair this
+            // body's parameters by position: their names are free to differ.
+            if matches!(mode, MergeMode::CanonicalHeaderPreamble)
+                && merged != new_id
+                && !registered.adopted_params
+            {
+                remerged_fns.insert(merged);
+                let kept = &program.symbols.function(merged).params;
+                if kept.len() == func.params.len() {
+                    variant_param_map.extend(func.params.iter().copied().zip(kept.iter().copied()));
+                }
+            }
             program
                 .dedup
                 .insert_header_fn(origin, func.name.clone(), Arc::clone(text), merged);
@@ -1799,7 +1840,7 @@ fn merge_types(
         // The precomputed descriptor is what the arms below would build;
         // interning it by address skips both the rebuild and the hashing.
         if let Some(desc) = merge_descs.filter(|_| !union_aggregates).map(|d| &d[i]) {
-            let new_id = dst.intern_arc(desc);
+            let new_id = dst.intern_canonical_arc(desc);
             debug_assert_eq!(info.id.0 as usize, map.len());
             map.push(new_id);
             continue;
@@ -1812,7 +1853,7 @@ fn merge_types(
             TypeDesc::Struct { fields, .. } | TypeDesc::Union { fields, .. }
                 if !fields.is_empty() && !union_aggregates && layout_spells_desc(src, info) =>
             {
-                dst.intern_arc(&info.desc)
+                dst.intern_canonical_arc(&info.desc)
             }
             TypeDesc::Struct { name, fields } if !fields.is_empty() => {
                 if union_aggregates {
@@ -1828,7 +1869,7 @@ fn merge_types(
                     dst.compute_union_layout(name.clone(), fields_from_layout(src, info))
                 }
             }
-            _ => dst.intern_arc(&info.desc),
+            _ => dst.intern_canonical_arc(&info.desc),
         };
         debug_assert_eq!(info.id.0 as usize, map.len());
         map.push(new_id);

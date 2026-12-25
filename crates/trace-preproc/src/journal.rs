@@ -91,6 +91,10 @@ struct Lookup {
     point: usize,
     /// The position in the view it took; `None` for its own entry or none.
     took: Option<usize>,
+    /// Whether approximate fingerprint fallback was enabled for this lookup.
+    fallback: bool,
+    /// Rank of the selected variant (0 exact, `usize::MAX` for none).
+    rank: usize,
 }
 
 impl Seen {
@@ -211,6 +215,20 @@ impl MacroHistory {
         }
     }
 
+    fn header_count_at(&self, point: usize) -> usize {
+        self.header_additions
+            .get_or_init(|| {
+                self.undo
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, change)| {
+                        matches!(change, Change::Header(_, None)).then_some(at)
+                    })
+                    .collect()
+            })
+            .partition_point(|at| *at < point)
+    }
+
     /// Whether the environment at `point` satisfies `deps`.
     fn satisfies(&self, deps: &MacroFingerprint, point: usize) -> bool {
         deps.satisfied_by(
@@ -224,20 +242,49 @@ impl MacroHistory {
                     .any(|name| self.binding_at(name, point).is_some())
             },
             |path| self.header_at(path, point),
-            || {
-                self.header_additions
-                    .get_or_init(|| {
-                        self.undo
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(at, change)| {
-                                matches!(change, Change::Header(_, None)).then_some(at)
-                            })
-                            .collect()
-                    })
-                    .partition_point(|at| *at < point)
-            },
+            || self.header_count_at(point),
         )
+    }
+
+    /// Number of fingerprint requirements the environment at `point` fails.
+    fn mismatch_score(&self, deps: &MacroFingerprint, point: usize) -> usize {
+        let mut score = 0;
+        for (name, hash) in &deps.defined {
+            let binding = self
+                .binding_at(name, point)
+                .map(|(def, fallback)| crate::preprocessor::hash_macro_binding(def, fallback));
+            if binding != Some(*hash) {
+                score += 1;
+            }
+        }
+        for (path, signature) in &deps.required_headers {
+            if self.header_at(path, point) != Some(*signature) {
+                score += 1;
+            }
+        }
+        if deps
+            .header_context_size
+            .is_some_and(|size| size != self.header_count_at(point))
+        {
+            score += 1;
+        }
+        score += deps
+            .undefined
+            .iter()
+            .filter(|name| self.binding_at(name, point).is_some())
+            .count();
+        score
+    }
+
+    /// Rank a variant under the lookup's fallback policy at `point`.
+    fn fallback_rank(&self, deps: &MacroFingerprint, point: usize, fallback: bool) -> usize {
+        if self.satisfies(deps, point) {
+            0
+        } else if fallback && !deps.incompatible {
+            1 + self.mismatch_score(deps, point)
+        } else {
+            usize::MAX
+        }
     }
 }
 
@@ -307,21 +354,39 @@ impl ExpansionJournal {
         key: &ExpansionKey,
         cache: &ExpansionCache,
         ahead: &[Arc<ExpansionJournal>],
-        matches: impl FnMut(&MacroFingerprint) -> bool,
+        fallback: bool,
+        mut rank: impl FnMut(&MacroFingerprint) -> usize,
     ) -> Option<(usize, IncludeExpansion)> {
         let point = self.history.undo.len();
         let seen = Seen::of(&mut self.seen, key, cache, ahead);
         let own = self.pending.get(key).map_or(&[][..], Vec::as_slice);
         let shown = seen.view.len();
-        let at = seen
+        let mut best = usize::MAX;
+        let mut at = None;
+        for (i, deps) in seen
             .view
             .iter()
             .map(|v| v.deps.as_ref())
             .chain(own.iter().map(|e| e.deps.as_ref()))
-            .position(matches);
+            .enumerate()
+        {
+            let score = rank(deps);
+            if score == 0 {
+                best = 0;
+                at = Some(i);
+                break;
+            }
+            if score < best {
+                best = score;
+                at = Some(i);
+            }
+        }
+        let at = at.filter(|_| best != usize::MAX);
         seen.lookups.push(Lookup {
             point,
             took: at.filter(|at| *at < shown),
+            fallback,
+            rank: best,
         });
         let at = at?;
         let Some(variant) = seen.view.get(at) else {
@@ -494,20 +559,28 @@ impl ExpansionJournal {
             if !theirs.is_empty() && seen.view.len() + unseen.len() + theirs.len() > later.cap {
                 return true;
             }
-            let exposed: Vec<usize> = seen
-                .lookups
-                .iter()
-                .filter(|l| {
-                    l.took
-                        .is_none_or(|at| matches!(seen.view[at].source, Source::Ahead { .. }))
-                })
-                .map(|l| l.point)
-                .collect();
             unseen.into_iter().filter(|e| !skip(key, e)).any(|e| {
-                exposed
-                    .iter()
-                    .any(|point| later.history.satisfies(&e.deps, *point))
-                    || theirs.iter().any(|t| t.signature == e.signature)
+                seen.lookups.iter().any(|lookup| {
+                    let candidate =
+                        later
+                            .history
+                            .fallback_rank(&e.deps, lookup.point, lookup.fallback);
+                    if candidate == usize::MAX {
+                        return false;
+                    }
+                    match lookup.took {
+                        Some(at) => match seen.view[at].source {
+                            // Stored variants precede entries appended by an
+                            // earlier journal, so a better rank must be strict.
+                            Source::Stored(_) if lookup.fallback && lookup.rank > 0 => {
+                                candidate < lookup.rank
+                            }
+                            Source::Stored(_) => false,
+                            Source::Ahead { .. } => candidate <= lookup.rank,
+                        },
+                        None => candidate <= lookup.rank,
+                    }
+                }) || theirs.iter().any(|t| t.signature == e.signature)
             })
         })
     }
@@ -542,16 +615,29 @@ impl ExpansionJournal {
             }
             let unshown = || list.iter().enumerate().filter(|(_, e)| !seen.shows(e.id));
             let taken_instead = seen.lookups.iter().any(|lookup| {
-                let before = match lookup.took {
+                let selected = match lookup.took {
                     None => list.len(),
                     Some(at) => match positions[at] {
                         Some(p) => p,
                         None => return false,
                     },
                 };
-                unshown()
-                    .take_while(|(p, _)| *p < before)
-                    .any(|(_, e)| self.history.satisfies(&e.deps, lookup.point))
+                if lookup.rank == 0 {
+                    return unshown()
+                        .take_while(|(p, _)| *p < selected)
+                        .any(|(_, e)| self.history.satisfies(&e.deps, lookup.point));
+                }
+                unshown().any(|(p, e)| {
+                    let rank = self
+                        .history
+                        .fallback_rank(&e.deps, lookup.point, lookup.fallback);
+                    rank != usize::MAX
+                        && if p < selected {
+                            rank <= lookup.rank
+                        } else {
+                            rank < lookup.rank
+                        }
+                })
             });
             !taken_instead
                 && !unshown().any(|(_, e)| own.iter().any(|o| o.signature == e.signature))
@@ -737,6 +823,69 @@ mod tests {
             stored(&deferred, &tree.header()),
             stored(&writable, &tree.header())
         );
+    }
+
+    #[test]
+    fn canonical_fallback_invalidates_speculative_nested_publish() {
+        let tree = Tree::new(&[
+            ("a.c", "#include \"outer.h\"\n"),
+            ("b.c", "#define B 1\n#include \"outer.h\"\n"),
+            (
+                "outer.h",
+                "#ifdef B\nusing namespace Ns;\n#include \"inner.h\"\n#else\nint outer_base;\n#endif\n",
+            ),
+            ("inner.h", "int inner_value;\n"),
+        ]);
+        let opts = |cache: &ExpansionCache, deferred: bool| {
+            let mut opts = PreprocessOptions::new()
+                .with_include(tree.root.clone())
+                .with_include_expansion_cache(Arc::clone(cache))
+                .with_inline_include_bodies(false)
+                .with_deferred_expansion_publish(deferred)
+                .with_canonical_project_headers(true);
+            opts.separate_system_headers = true;
+            opts
+        };
+        let run = |unit: &str, cache: &ExpansionCache, deferred: bool| {
+            preprocess_file(&tree.root.join(unit), &opts(cache, deferred)).unwrap()
+        };
+
+        // Speculative order: b runs before a commits the canonical outer
+        // variant. b expands the context-sensitive arm inline (outer is not
+        // publishable) and would publish inner.h. Once a commits outer.h,
+        // canonical fallback on b's lookup would have selected a's variant
+        // instead, so b's journal must be rejected.
+        let speculative = new_cache();
+        let b = run("b.c", &speculative, true);
+        let a = run("a.c", &speculative, true);
+        assert!(commit(&a, &speculative).is_some());
+        assert_eq!(commit(&b, &speculative), None);
+
+        // Serial order: a commits outer.h first; b replays it via canonical
+        // fallback, so inner.h is never published.
+        let serial = new_cache();
+        let a = run("a.c", &serial, true);
+        assert!(commit(&a, &serial).is_some());
+        let b_serial = run("b.c", &serial, true);
+        assert!(commit(&b_serial, &serial).is_some());
+        assert!(stored(&serial, &tree.root.join("inner.h")).is_empty());
+        assert!(stored(&speculative, &tree.root.join("inner.h")).is_empty());
+    }
+
+    #[test]
+    fn a_run_shown_an_uncommitted_ahead_variant_is_not_contradicted() {
+        let tree = Tree::new(&[("a.c", "#include \"h.h\"\n"), ("b.c", "#include \"h.h\"\n")]);
+        let cache = new_cache();
+        let first = tree.run("a.c", &cache, true);
+        let first_journal = Arc::new(first.expansion_journal.clone().unwrap());
+        let second = tree.run_after("b.c", &cache, true, vec![first_journal]);
+        assert!(!second
+            .expansion_journal
+            .as_ref()
+            .unwrap()
+            .is_contradicted(&cache));
+        assert!(commit(&first, &cache).is_some());
+        assert!(commit(&second, &cache).is_some());
     }
 
     #[test]

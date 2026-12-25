@@ -175,6 +175,74 @@ fn test_explore_mode_recovers_functions_and_calls() {
 }
 
 #[test]
+fn test_explore_mode_keeps_exact_header_variants_with_canonical_project_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let system = root.join("system");
+    std::fs::create_dir(&system).unwrap();
+
+    std::fs::write(
+        root.join("BUILD.gn"),
+        r#"
+        config("my_config") {
+            defines = [ "FEATURE=1" ]
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("feature.h"),
+        r#"
+        #if FEATURE
+        static int alternate(void) { return 1; }
+        #else
+        static int normal(void) { return 0; }
+        #endif
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.cpp"),
+        r#"
+        #include "feature.h"
+        int use(void) {
+        #if FEATURE
+            return alternate();
+        #else
+            return normal();
+        #endif
+        }
+        "#,
+    )
+    .unwrap();
+
+    let opts = PreprocessOptions::new()
+        .with_compiler_system_include(system)
+        .with_canonical_project_headers(true)
+        .with_explore(true)
+        .with_explore_budget(4);
+    let program = build_program(root, &opts).expect("build program");
+    let (_pag, analysis) = analyze(&program);
+    let names: Vec<_> = program
+        .symbols
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert!(names.contains(&"alternate"), "{names:?}");
+    assert!(
+        has_edge(
+            &program,
+            &analysis,
+            "use",
+            "alternate",
+            ResolutionKind::Direct
+        ),
+        "alternate arm should resolve to the alternate header definition"
+    );
+}
+
+#[test]
 fn test_explore_mode_semantic_values_and_merged_function_body() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
