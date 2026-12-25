@@ -4711,6 +4711,56 @@ impl SymbolTable {
         self.candidates_in_image(name, file, self.image_of(target))
     }
 
+    /// Resolve a function address without an argument list or a pointer type.
+    /// TU-local definition precedence can distinguish copies of one signature,
+    /// but cannot establish which overload an address expression selects.
+    pub fn function_address_candidates_in_tu(
+        &self,
+        name: &str,
+        tu: FileId,
+        target: Option<crate::TargetId>,
+        types: &crate::TypeTable,
+    ) -> Vec<FnId> {
+        let mut candidates = self.resolve_function_candidates_in_target(name, Some(tu), target);
+        if candidates.len() < 2 {
+            return candidates;
+        }
+        let mut local = candidates
+            .iter()
+            .copied()
+            .filter(|&id| self.defined_in_tu(id, tu));
+        let Some(selected) = local.next().filter(|_| local.next().is_none()) else {
+            return candidates;
+        };
+        let definition = self.function(selected);
+        if !definition.is_weak
+            && candidates.iter().all(|&id| {
+                let other = self.function(id);
+                id == selected
+                    || (other.is_defined
+                        && definition.linkage == other.linkage
+                        && definition.c_linkage == other.c_linkage
+                        && definition.declared_in_class == other.declared_in_class
+                        && definition.is_static_member == other.is_static_member
+                        && definition.variadic == other.variadic
+                        && definition.same_template_signature(other)
+                        && definition.is_const_member == other.is_const_member
+                        && definition.ref_qualifier == other.ref_qualifier
+                        && definition.return_type == other.return_type
+                        && Self::references_alike(definition, other)
+                        && self.explicit_params_alike(
+                            definition,
+                            other,
+                            types,
+                            SpellingTolerance::Redeclaration,
+                        ) == Some(true))
+            })
+        {
+            candidates.retain(|&id| id == selected);
+        }
+        candidates
+    }
+
     /// Is `fid` the only function any lookup of `name` can reach — no
     /// internal-linkage entry anywhere and the one external binding? Then a
     /// name lookup cannot produce an alternative definition of it. True for
