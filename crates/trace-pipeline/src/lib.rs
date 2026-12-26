@@ -479,6 +479,10 @@ impl Pipeline {
         Ok(EcmaAnalysis { output, result })
     }
 
+    #[allow(
+        dead_code,
+        reason = "shared by the public Pipeline::run and build_programs APIs"
+    )]
     fn index(&self, root: &Path) -> Result<ProgramBundle, PipelineError> {
         Ok(ProgramBundle {
             cxx: self.index_primary(root)?,
@@ -487,6 +491,10 @@ impl Pipeline {
     }
 
     /// Build configured frontends, then run analyses in plan order.
+    #[allow(
+        dead_code,
+        reason = "public combined pipeline entry point used by integration tests and embedders"
+    )]
     pub fn run(&self, root: &Path) -> Result<PipelineResult, PipelineError> {
         self.validate()?;
         let programs = self.index(root)?;
@@ -614,6 +622,10 @@ impl Pipeline {
 }
 
 /// Build the configured frontend programs for callers that manage analysis.
+#[allow(
+    dead_code,
+    reason = "public program-building API used by integration tests and embedders"
+)]
 pub fn build_programs(
     root: &Path,
     config: &PipelineConfig,
@@ -626,6 +638,10 @@ pub fn build_programs(
 }
 
 /// Index and solve an ECMA-only project.
+#[allow(
+    dead_code,
+    reason = "public ECMA analysis entry point used by integration tests and embedders"
+)]
 pub fn analyze_ecma(
     root: &Path,
     options: &EcmaOptions,

@@ -197,12 +197,6 @@ impl LineMap {
         &self.files[entry.file as usize]
     }
 
-    #[must_use]
-    pub fn lookup_line(&self, _output_line: u32) -> Option<&LineMapEntry> {
-        // Approximate: find last entry before this line
-        self.entries.last()
-    }
-
     /// Entries at or after `start`, re-based so `start` becomes offset 0 and
     /// with the file table reduced to the files actually referenced.
     #[must_use]

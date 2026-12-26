@@ -554,6 +554,10 @@ fn dedup_edges(edges: &mut Vec<CfgEdge>) {
 
 impl FunctionCfg {
     /// Same body structure, whichever unit or variant slot it came from.
+    #[allow(
+        dead_code,
+        reason = "public CFG comparison API used by cross-crate tests and embedders"
+    )]
     pub fn structurally_equal(&self, other: &Self) -> bool {
         // Exhaustive, so a new field is a decision here.
         let FunctionCfg {
@@ -583,6 +587,10 @@ impl FunctionCfg {
     /// A hash of what [`Self::structurally_equal`] compares: structurally
     /// equal graphs hash alike. Lets a caller keep a fingerprint per graph
     /// instead of a second copy to compare against.
+    #[allow(
+        dead_code,
+        reason = "public CFG fingerprint API used by cross-crate tests and embedders"
+    )]
     pub fn structural_hash(&self) -> u64 {
         Mapped::new(self, self.function, Some, |f| f).hash()
     }

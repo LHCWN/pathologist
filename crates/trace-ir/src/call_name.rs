@@ -3,6 +3,11 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 
+/// Last `::`-separated segment of a qualified C++ name.
+pub fn last_qualified_segment(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
 /// Immutable callee spelling. Symbol tables intern these within one indexing
 /// run; cloning a call record shares the text without copying its allocation.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

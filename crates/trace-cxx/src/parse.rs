@@ -14,16 +14,6 @@ pub enum SourceLang {
     Cpp,
 }
 
-impl SourceLang {
-    pub fn from_path(path: &std::path::Path) -> Self {
-        if crate::discover::is_cpp_path(path) || crate::discover::is_cpp_header_path(path) {
-            SourceLang::Cpp
-        } else {
-            SourceLang::C
-        }
-    }
-}
-
 thread_local! {
     static PARSER_C: RefCell<Parser> = RefCell::new(make_parser(SourceLang::C));
     static PARSER_CPP: RefCell<Parser> = RefCell::new(make_parser(SourceLang::Cpp));
@@ -52,6 +42,10 @@ pub struct ParseResult {
 }
 
 impl ParseResult {
+    #[allow(
+        dead_code,
+        reason = "public parse-status helper used by parser tests and embedders"
+    )]
     pub fn has_errors(&self) -> bool {
         !self.unadapted_member_pointers.is_empty() || has_parse_errors(&self.tree)
     }
@@ -751,6 +745,10 @@ fn advance_point(mut point: Point, text: &str) -> Point {
     point
 }
 
+#[allow(
+    dead_code,
+    reason = "public C parse entry point used by tests and embedders"
+)]
 pub fn parse_c_source(source: impl Into<Arc<str>>) -> Result<ParseResult, String> {
     parse_source_with_lang(source, SourceLang::C)
 }

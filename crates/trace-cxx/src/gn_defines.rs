@@ -195,16 +195,14 @@ fn if_chain(
     let mut branch = context.clone();
     loop {
         let end = closing(tokens, i + 1)?;
-        let condition = text[tokens[i + 1].end()..tokens[end].start]
-            .trim()
-            .to_string();
+        let condition = text[tokens[i + 1].end()..tokens[end].start].trim();
         let open = end + 1;
         if tokens.get(open).is_none_or(|t| t.raw != "{") {
             return None;
         }
         let close = closing(tokens, open)?;
         let mut taken = branch.clone();
-        taken.conditions.push(condition.clone());
+        taken.conditions.push(condition.to_owned());
         walk(text, &tokens[open + 1..close], &taken, out);
         branch.conditions.push(format!("!({condition})"));
         i = close + 1;

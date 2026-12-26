@@ -1,3 +1,4 @@
+// korsai-ignore-file[unwired-code]: legacy schema constants are public compatibility-test fixtures across workspace crates
 // A schema version is a compatibility family, not a capability discriminator.
 // New tables, nullable/defaulted columns, and indexes may extend it without
 // changing existing meanings. Consumers must check the structures they use;

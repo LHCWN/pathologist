@@ -212,11 +212,6 @@ impl IncludeGraph {
         set
     }
 
-    /// Files that should be preprocessed/expanded: any project file with `#include` or included by another.
-    pub fn files_needing_includes(&self) -> &HashSet<PathBuf> {
-        &self.needs_preprocess
-    }
-
     /// Topological index order: dependencies before dependents.
     /// The input order does not affect the result: files are sorted up front
     /// and dependents are visited in sorted order, so two runs over the same
@@ -294,73 +289,6 @@ impl IncludeGraph {
             .collect();
         order.extend(missing);
         order
-    }
-
-    /// Topological waves: each wave's includes (inside `files`) are in
-    /// earlier waves, so the wave can be indexed in parallel.
-    ///
-    /// Cyclic leftovers are **not** a parallel wave: they still depend on
-    /// each other, so they must be indexed in [`Self::index_order`] (the same
-    /// append [`Self::index_order`] uses for cycles).
-    pub fn index_waves(&self, files: &[PathBuf]) -> (Vec<Vec<PathBuf>>, Vec<PathBuf>) {
-        let mut ordered_files: Vec<PathBuf> = files.to_vec();
-        ordered_files.sort();
-        let file_set: HashSet<PathBuf> = ordered_files.iter().cloned().collect();
-
-        let mut in_degree: IndexMap<PathBuf, usize, FxBuildHasher> = IndexMap::default();
-        for f in &ordered_files {
-            in_degree.entry(f.clone()).or_insert(0);
-        }
-        for (dep, incs) in &self.edges {
-            if !file_set.contains(dep) {
-                continue;
-            }
-            for inc in incs {
-                if file_set.contains(inc) {
-                    *in_degree.entry(dep.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-
-        let mut reverse: IndexMap<PathBuf, Vec<PathBuf>, FxBuildHasher> = IndexMap::default();
-        for (dep, incs) in &self.edges {
-            if !file_set.contains(dep) {
-                continue;
-            }
-            for inc in incs {
-                if file_set.contains(inc) {
-                    reverse.entry(inc.clone()).or_default().push(dep.clone());
-                }
-            }
-        }
-
-        let mut remaining: HashSet<PathBuf> = file_set;
-        let mut waves = Vec::new();
-        while !remaining.is_empty() {
-            let mut wave: Vec<PathBuf> = remaining
-                .iter()
-                .filter(|f| in_degree.get(*f).copied().unwrap_or(0) == 0)
-                .cloned()
-                .collect();
-            if wave.is_empty() {
-                let mut rest: Vec<PathBuf> = remaining.iter().cloned().collect();
-                rest.sort();
-                return (waves, rest);
-            }
-            wave.sort();
-            for node in &wave {
-                remaining.remove(node);
-                if let Some(dependents) = reverse.get(node) {
-                    for dep in dependents {
-                        if let Some(deg) = in_degree.get_mut(dep) {
-                            *deg = deg.saturating_sub(1);
-                        }
-                    }
-                }
-            }
-            waves.push(wave);
-        }
-        (waves, Vec::new())
     }
 
     /// Record `#include` edges discovered only after preprocessing
@@ -694,12 +622,6 @@ mod tests {
         assert_eq!(order[0], canonicalize(&tmp.join("api.h")));
         assert_eq!(order[1], canonicalize(&tmp.join("main.c")));
 
-        let (waves, leftover) = g.index_waves(&all);
-        assert!(leftover.is_empty());
-        assert_eq!(waves.len(), 2);
-        assert_eq!(waves[0], vec![canonicalize(&tmp.join("api.h"))]);
-        assert_eq!(waves[1], vec![canonicalize(&tmp.join("main.c"))]);
-
         // A preprocess-only include (raw scanner missed it) must still
         // serialize the includer after the nested header.
         let late = canonicalize(&tmp.join("late.h"));
@@ -711,20 +633,19 @@ mod tests {
             late.clone(),
             canonicalize(&tmp.join("main.c")),
         ];
-        let (waves2, leftover2) = g.index_waves(&all2);
-        assert!(leftover2.is_empty());
+        let order2 = g.index_order(&all2);
         assert!(
-            waves2.iter().position(|w| w.contains(&late)).unwrap()
-                < waves2
+            order2.iter().position(|p| p == &late).unwrap()
+                < order2
                     .iter()
-                    .position(|w| w.contains(&canonicalize(&tmp.join("main.c"))))
+                    .position(|p| p == &canonicalize(&tmp.join("main.c")))
                     .unwrap(),
             "preprocess edge must put late.h before main.c"
         );
     }
 
     #[test]
-    fn index_waves_keeps_include_cycles_sequential() {
+    fn index_order_keeps_include_cycles_sequential() {
         let dir = tempfile::tempdir().unwrap();
         let tmp = dir.path();
         fs::write(tmp.join("a.h"), "#include \"b.h\"\nstruct A { int x; };\n").unwrap();
@@ -735,18 +656,10 @@ mod tests {
             canonicalize(&tmp.join("a.h")),
             canonicalize(&tmp.join("b.h")),
         ];
-        let (waves, leftover) = g.index_waves(&all);
-        assert!(
-            leftover.contains(&canonicalize(&tmp.join("a.h")))
-                && leftover.contains(&canonicalize(&tmp.join("b.h"))),
-            "cyclic pair must be leftover, not a parallel wave: waves={waves:?} leftover={leftover:?}"
-        );
-        assert!(
-            waves
-                .iter()
-                .all(|w| w.iter().all(|f| !leftover.contains(f))),
-            "leftover files must not also appear in a parallel wave"
-        );
+        let order = g.index_order(&all);
+        assert!(order.contains(&canonicalize(&tmp.join("a.h"))));
+        assert!(order.contains(&canonicalize(&tmp.join("b.h"))));
+        assert_eq!(order, all);
     }
 
     #[test]
