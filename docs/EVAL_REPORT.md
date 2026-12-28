@@ -21498,3 +21498,289 @@ glibc arenas: live RSS fell to ~3.7 GiB after warm, and
 structural warm-cap change removed most of that pressure without allocator
 tuning; remaining retry/allocation churn can still benefit from trimming or
 fewer speculative reruns.
+
+## Full-tree Ace mixed analysis (2026-12-28, #314)
+
+The bare Ace tree with [canonical project headers](CANONICAL_SYSTEM_PRELUDE.md)
+produced a complete **1.40 GiB** bundle in **275.1 s** at **7.03 GiB peak
+RSS**. Both solvers converged. The catalog has 178 ANI bridges and no NAPI
+bridges. Adding four SDK search paths recovered Popup and raised coverage
+to **186 ANI and two NAPI bridges**. Both completed full-tree runs missed MovingPhoto.
+
+### Inputs and reproduction
+
+Trace `3c01f0c8eb5fd0370028a4e7da394730cd2dc902`, release, rustc 1.98.1
+(LLVM 22.1.8), Apple M2 MacBook Air (8 cores, 16 GiB), macOS 26.6.2 arm64,
+Apple Clang 17.0.0 (clang-1700.6.3.2). Each full run used nine jobs, the
+default space-efficient allocator, minimal export and a 1,000 s watchdog.
+Run from the Trace checkout with a fresh work directory.
+
+```sh
+cargo build --release -p trace-cli
+work=$(mktemp -d /tmp/ace-mixed-profile.XXXXXX)
+ace=$work/arkui_ace_engine
+git init "$ace"
+git -C "$ace" fetch --depth=1 https://gitcode.com/openharmony/arkui_ace_engine.git \
+  9aaacf27dc4e5600b209a46e7a8417c0efd0c8bd
+git -C "$ace" checkout --detach FETCH_HEAD
+
+# Original bare-tree command
+TRACE_PROFILE_INDEX=1 target/release/trace analyze "$ace" \
+  --jobs 9 --ecma-all --bundle "$work/linked" --timeout-secs 1000
+```
+
+For the measured comparison run the following **instead** of the last command.
+The repository's macOS observer can reproduce the timestamped stderr and
+memory record. Use its log for mixed phases since the observer groups
+everything after native analysis under export.
+
+```sh
+profile_ace() {
+  label=$1
+  shift
+  TRACE_PROFILE_INDEX=1 python3 scripts/profile_memory_macos.py \
+    --label "$label" --out "$work" --interval 2 -- \
+    target/release/trace analyze "$ace" --jobs 9 --ecma-all \
+    --bundle "$work/$label" --timeout-secs 1000 "$@"
+}
+profile_ace canonical --canonical-project-headers
+profile_ace ordinary || test "$?" -eq 124
+profile_ace system-only --canonical-system-headers || test "$?" -eq 124
+```
+
+The pinned checkout has no `compile_commands.json`, `compile_flags.txt`,
+`link_commands.json` or generated Ninja build. All **8,557 TUs** used
+fallback settings. A configured rerun needs the product build's compilation
+and link databases, generated headers, target compiler and sysroot. No
+explicit driver arguments, standard overrides, defines, forced includes,
+ECMA API roots or image overrides were supplied. Trace inferred project
+include directories and used the default test/mock partition. The canonical
+bundle records 357 GN hints covering 2,749 distinct source TUs and one header.
+These are inferred targets with no verified product image assignment.
+
+Both canonical modes probe the host compiler (`/usr/bin/gcc`, Apple Clang)
+for separate C and C++ system search lists. To reproduce their order, run
+
+```sh
+(cd "$ace" && for lang in c c++; do
+  LC_ALL=C /usr/bin/gcc -E -v -dM -x "$lang" - </dev/null 2>&1 |
+    sed -n '/#include <...> search starts here:/,/End of search list/p'
+done)
+```
+
+Trace skips framework directories. Relative to
+`/Library/Developer/CommandLineTools`, C used `usr/lib/clang/17/include`,
+`SDKs/MacOSX26.2.sdk/usr/include` and `usr/include`, in that order. C++
+prepended `SDKs/MacOSX26.2.sdk/usr/include/c++/v1`.
+
+The canonical project run without additional SDK headers reported 1,025
+unresolved header spellings at 23,466 locations. In its `trace.cxx.db`, the
+first query lists 1,117 explicit and inferred include directories, excluding
+the separate compiler probes. The second keeps all 357 GN hints, including
+111 without source rows. The target ID distinguishes two variants of
+`//test/unittest/interfaces:navigation_controller_test` with the same output.
+
+```sql
+SELECT key, value FROM analysis_run, json_each(options_json, '$.include_paths')
+ORDER BY key;
+SELECT t.id, t.name, t.output, f.path
+FROM link_targets t
+LEFT JOIN target_sources s ON s.target_id=t.id
+LEFT JOIN files f ON f.id=s.file_id
+ORDER BY t.name, t.id, f.path;
+```
+
+### Full-tree measurements
+
+Times are seconds. I timestamped stderr with a monotonic clock, sampled
+`ps -o rss=,%cpu=` every two seconds and used macOS `ru_maxrss` for the
+lifetime RSS peak. Wall time includes startup and teardown. Calendar time
+advanced about 46 minutes more than the monotonic clock during the ordinary
+run (between the 240 and 480 s samples). The watchdog and table use elapsed
+time excluding that gap. Short scoped checks overlapped ordinary preprocessing.
+A scoped recipe check and SQLite validation overlapped parts of the SDK run.
+Treat these as single runs on a laptop.
+
+The system-only control ran on December 30 with the same release binary.
+An initial attempt with 12 GiB free exited 1 after 256.5 s when writing
+preprocessed source exhausted temporary storage. The table uses the retry
+with 21 GiB free at launch. Available space fell to 5 GiB during that run.
+
+| Header mode | Wall | Peak RSS (GiB) | Exit | Native index | Native analysis | ECMA | Bridge linking | Export |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Ordinary | 1000.6 | 7.12 | 124 | 919.1 | ~81 before timeout | — | — | — |
+| Canonical system only | 1000.3 | 6.04 | 124 | 985.5 | ~14.5 before timeout | — | — | — |
+| Canonical project | 275.1 | 7.03 | 0 | 189.8 | 5.5 | 27.5 | ~0.04 | 49.8 |
+| Canonical project + SDK headers | 330.4 | 6.60 | 0 | 245.1 | 5.9 | 28.0 | ~0.03 | 49.7 |
+
+The CLI stops the native index timer after `Pipeline::index_primary`
+builds the C/C++ program and extracts native ANI and NAPI registrations.
+The index remainder includes this extraction along with discovery, include
+graph construction, any prelude, finalization and other unlisted work.
+TU time runs through the last `parse-done` marker. Bridge linking measures
+the later interval from the ECMA summary to the NAPI summary, including
+ECMA fact collection, matching against the extracted registrations and
+reporting. Native extraction time is unavailable separately.
+
+| Header mode | Warm | Preprocess | Header parse | Header merge | Orphans | Source TUs | Remainder |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ordinary | 23.7 | 168.9 | 20.8 | 8.8 | 16.1 | 591.8 | 89.0 |
+| Canonical system only | 25.5 | 142.9 | 22.5 | 9.8 | 16.1 | 672.6 | 96.1 |
+| Canonical project | 24.9 | 16.3 | 13.9 | 2.4 | 15.8 | 94.4 | 22.1 |
+| Canonical project + SDK headers | 25.8 | 18.3 | 45.3 | 2.5 | 16.1 | 112.2 | 24.9 |
+
+Ordinary indexing finished **8,557/8,557** TUs at 845.5 s, then reported
+565,475 functions and 1,849,915 flow constraints at 919.1 s. The watchdog
+fired in native analysis before ECMA or export. A five-second macOS
+`sample PID 5 10` near 960 s found 191 of 449 main-thread samples in
+`apply_store_to_targets` directly below `solve`. The peak sampled RSS was
+7.11 GiB at 218 s during header parsing. Memory pressure can hide behind
+falling RSS on macOS. The late stack sample reported a 10.7G peak footprint.
+
+**Source TU processing dominated** at 64% of ordinary indexing. Its 497.4 s
+reduction accounts for 68% of the 729.3 s index difference. Preprocessing
+accounts for another 152.6 s (ordinary discovery 78.7 s and settle 90.1 s
+versus canonical replay 16.3 s). The modes also differ in system includes,
+so the whole difference cannot be attributed to project headers alone.
+
+**Holding system headers fixed**, both canonical runs without added SDK
+paths loaded the same prelude (53 C and 927 C++ headers). The system-only
+run parsed 8,557/8,557 TUs by 910.5 s and completed indexing at 985.5 s
+with 575,944 functions and 1,860,650 flow constraints. It timed out during
+native analysis before ECMA, linking or export. Sharing project headers
+reduced indexing by **795.7 s** to 189.8 s. Source TU processing accounted
+for 578.2 s (73%) of the difference and preprocessing for 126.6 s (16%).
+The shared mode eliminated 8,347 preamble builds and changed the indexed
+program, including the MovingPhoto coverage described below.
+
+A clean release rebuild of `master` (`3c01f0c`) reproduced the system-only
+timeout on December 30 with the same inputs and flags. Indexing took
+985.1 s, 0.4 s less than the first complete index, with identical function
+and flow counts. Native analysis was still running when the watchdog fired
+(exit 124, 1,000.3 s wall, 6.30 GiB peak RSS). Both binaries used the same
+analyzer revision, so the timeout also occurs without PR #330's report changes.
+
+| `TRACE_PROFILE_INDEX` summed worker seconds | Ordinary | Canonical system only | Canonical project |
+|---|---:|---:|---:|
+| Preamble build | 906.4 (8,347 calls) | 1,073.6 (8,347 calls) | 0 |
+| Full merge | 156.2 | 183.1 | 11.9 |
+| Symbol merge | 907.4 | 1,075.0 | 2.0 |
+| Type import | 503.9 | 591.8 | 25.7 |
+| Source lowering | 2,839.5 | 3,182.4 | 684.5 |
+| Syntax parse | 682.1 | 771.9 | 177.6 |
+| AST lowering | 2,113.5 | 2,361.3 | 499.5 |
+
+These scopes overlap and nest. AST lowering was the largest measured part
+of source lowering (74% ordinary and system-only, 73% canonical project).
+At 480 and 720 s, five-second samples at 10 ms intervals across nine source
+workers found `HeaderIr::preamble` on 1,108/3,825 and 296/3,915 stacks in
+ordinary mode and 1,554/3,654 and 281/3,591 in system-only mode.
+The changing mix makes either window alone a poor estimate for the run.
+
+### SDK and scoped controls
+
+To repeat the SDK check, use these GitCode OpenHarmony repositories at the
+listed commits. Put the checkouts beside Ace under `$work`. Only the two
+listed Runtime Core headers are needed from that repository.
+
+| Repository | Revision |
+|---|---|
+| `arkcompiler_runtime_core` | `ab549d396ff023147fe0c368244885d8d21927a0` |
+| `arkui_napi` | `d5103ea7eee6a10f49e9fb95b55d979dad92e2c5` |
+| `third_party_node` | `0a15bd2d34a087d54fe1f4e398f6221bc469cb5f` |
+
+```bash
+runtime=$work/arkcompiler_runtime_core/static_core/plugins/ets/runtime
+mkdir -p "$work/sdk"
+cp "$runtime/ani/ani.h" "$runtime/libani_helpers/ani_signature_builder.h" "$work/sdk/"
+sdk=(--include "$work/sdk" --include "$work/arkui_napi/interfaces/kits"
+     --include "$work/arkui_napi/interfaces/inner_api" --include "$work/third_party_node/src")
+profile_ace with-sdk --canonical-project-headers "${sdk[@]}"
+
+# Preserve relative paths, including the MovingPhoto owner declaration.
+probe=$work/probe
+mkdir -p "$probe"
+(cd "$ace" && tar cf - \
+  component_ext/movingphoto_ani/src/movingphotoview_ani.{cpp,h} \
+  component_ext/movingphoto_ani/ets/@ohos.multimedia.MovingPhotoView.ets \
+  interfaces/ets/ani/observer/{src/observer.cpp,ets/@ohos.arkui.observer.ets} \
+  interfaces/napi/kits/mediaquery/js_media_query.cpp \
+  advanced_ui_component/popup/source/popup.ets) | tar xf - -C "$probe"
+target/release/trace analyze "$probe" --jobs 9 --ecma-all \
+  --bundle "$work/scoped" "${sdk[@]}"
+```
+
+This experiment adds search paths only. Trace warns that all four roots
+are external. There are no additional ECMA declarations beyond Ace's own
+sources. For scoped variants, change the output directory and omit the SDK
+arguments or add the specified header flag.
+
+### Bundle checks
+
+Both full bundles indexed 9,420 ECMA modules with 301,972 functions and
+771,838 edges. Both report `solver_partial=false` in each language and
+passed SQLite `quick_check` on all three files. Without and with SDK headers
+respectively, C++ exported 410,511 and 411,301 functions, 1,866,871 and
+1,868,269 call edges, and 26,913 and 26,516 diagnostics. Each ECMA database
+has 363 diagnostics. The catalog counts below are separate.
+
+| Input | ANI bridges / diagnostics | NAPI bridges / diagnostics | MovingPhoto | Observer | Popup |
+|---|---:|---:|---:|---:|---|
+| Full canonical project | 178 / 487 | 0 / 0 | 0 | 67 | absent |
+| Full canonical project + SDK | 186 / 483 | 2 / 47 | 0 | 67 | linked |
+| Scoped ordinary | 94 / 0 | 0 / 1 | 27 | 67 | absent |
+| Scoped ordinary + SDK | 94 / 0 | 1 / 0 | 27 | 67 | linked |
+| Scoped canonical system + SDK | 94 / 0 | 1 / 0 | 27 | 67 | linked |
+| Scoped canonical project + SDK | 67 / 1 | 1 / 0 | 0 | 67 | linked |
+
+- **Observer** retains all 67 scoped registrations. The declaration at
+  `@ohos.arkui.observer.ets:26` reaches `OHOS::Ace::CreateObserver`
+  at `observer.cpp:3393` through the entry at 3595:9.
+- **MovingPhoto** has an unsupported ANI registration at
+  `movingphotoview_ani.cpp:613:19` (`Class_BindStaticNativeMethods`) in
+  every shared-project run. The class lookup at line 553 uses
+  `ANI_MOVINGPHOTO_NATIVE` from `movingphotoview_ani.h:25`. The scoped
+  system-only control isolates the loss to sharing project headers, which
+  removes TU-local header context. With that context, the declaration at
+  `@ohos.multimedia.MovingPhotoView.ets:277` reaches
+  `MovingPhotoAni::CreateMovingPhotoNode` at line 25 via 558:9.
+- **Popup** calls `mediaquery.matchMediaSync` at `popup.ets:294:22`.
+  Bare C++ preprocessing missed all three NAPI includes at
+  `js_media_query.cpp:16–18`, including `native_common.h` defining
+  `DECLARE_NAPI_FUNCTION`. The full bare pass recognized zero NAPI
+  registrations. The scoped bare pass reported `no supported NAPI descriptors
+  for mediaquery`. With SDK headers, the full pass recognized 72 registration
+  calls and six tables. The descriptor at 437:47 links to
+  `OHOS::Ace::Napi::JSMatchMediaSync` at line 404. The other NAPI bridge
+  registers in `js_image_generation.cpp`.
+
+Run the following from any completed bundle directory in
+`sqlite3 -readonly trace.meta.db`. The second query follows the actual Popup
+call because the full SDK bundle locates the shared external endpoint at
+`chip.ets:463`. A null native name means the ECMA call lacks a NAPI bridge.
+
+```sql
+ATTACH 'trace.ecma.db' AS e;
+ATTACH 'trace.cxx.db' AS c;
+SELECT b.kind, f.path, a.line_start, a.qualified_name,
+       s.file_path, s.line, s.col, n.name, n.line_start
+FROM language_bridges b
+JOIN bridge_sites s ON s.bridge_id=b.id
+JOIN e.functions a ON a.id=b.caller_fn_id
+JOIN e.files f ON f.id=a.file_id
+JOIN c.raw_functions n ON n.id=b.callee_fn_id
+WHERE (s.file_path LIKE '%/observer/src/observer.cpp' AND s.line=3595)
+   OR (s.file_path LIKE '%/movingphotoview_ani.cpp' AND s.line=558)
+   OR (s.file_path LIKE '%/mediaquery/js_media_query.cpp' AND s.line=437);
+
+SELECT s.line, s.col, a.qualified_name, n.name
+FROM e.call_sites s JOIN e.files f ON f.id=s.file_id
+JOIN e.call_edges g ON g.call_site_id=s.id
+JOIN e.functions a ON a.id=g.callee_fn_id
+LEFT JOIN language_bridges b ON b.kind='napi' AND b.caller_fn_id=a.id
+LEFT JOIN c.raw_functions n ON n.id=b.callee_fn_id
+WHERE f.path LIKE '%/popup/source/popup.ets' AND s.line=294;
+
+SELECT message FROM bridge_diagnostics
+WHERE message LIKE '%movingphotoview_ani.cpp%' OR message LIKE '%mediaquery%';
+```
