@@ -154,10 +154,18 @@ pub struct Pag {
 }
 
 impl Pag {
+    #[allow(
+        dead_code,
+        reason = "public PAG constructor used by integration tests and callers with default models"
+    )]
     pub fn build(program: &Program) -> Self {
         Self::build_with_models(program, &FnModelSet::builtin())
     }
 
+    #[allow(
+        dead_code,
+        reason = "public PAG constructor used by integration tests and callers with custom models"
+    )]
     pub fn build_with_models(program: &Program, models: &FnModelSet) -> Self {
         Self::build_with_models_and_ipc(program, &models.lookup(program), true)
     }
@@ -728,27 +736,6 @@ impl Pag {
             field_layout.type_id,
             &field_layout.name,
         ))
-    }
-
-    pub fn field_loc_for_parent(&self, parent_loc: LocId, field: FieldId) -> Option<LocId> {
-        self.field_loc
-            .get(&(parent_loc, field))
-            .or_else(|| self.field_aliases.get(&(parent_loc, field)))
-            .copied()
-    }
-
-    /// Declared parameter count of the function-pointer slot `base.field`,
-    /// used by the solver to keep signature-incompatible function values out
-    /// of typed slots under wrong-type pointer flow. `None` = slot is not
-    /// (known to be) a fixed-arity fn pointer; open signatures also return None.
-    pub fn field_slot_arity(
-        &self,
-        program: &Program,
-        base_loc: LocId,
-        field: FieldId,
-    ) -> Option<usize> {
-        self.field_slot_type(program, base_loc, field)?
-            .fixed_fn_ptr_arity()
     }
 
     /// Preserve the distinction between an open callable field and a
@@ -1943,7 +1930,11 @@ mod tests {
                 type_id: ty,
                 desc: "ops".into(),
             });
-            assert_eq!(pag.field_slot_arity(&program, loc, field), expected);
+            assert_eq!(
+                pag.field_slot_type(&program, loc, field)
+                    .and_then(|desc| desc.fixed_fn_ptr_arity()),
+                expected
+            );
         }
     }
 

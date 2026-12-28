@@ -54,12 +54,6 @@ pub struct EcmaOutput {
     pub facts: EcmaFacts,
 }
 
-impl EcmaOutput {
-    pub fn into_parts(self) -> (Program, EcmaFacts) {
-        (self.program, self.facts)
-    }
-}
-
 /// Build a satellite program from every ECMA source under `root`.
 pub fn build_program(root: &Path, opts: &EcmaOptions) -> Result<EcmaOutput, String> {
     lower::build_program(root, opts)

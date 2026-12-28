@@ -3544,9 +3544,12 @@ fn a_sequenced_input_must_have_every_cfg_column() {
         .unwrap();
     let output = tmp.path().join("merged.db");
     fs::write(&output, b"existing output").unwrap();
-    let error = link_native_snapshots(&inputs, &output)
-        .unwrap_err()
-        .to_string();
+    let error = link_native_snapshots(&inputs, &output).unwrap_err();
+    assert!(
+        error.chain().count() > 1,
+        "error source chain was lost: {error:#}"
+    );
+    let error = error.to_string();
     assert!(
         error.contains("missing snapshot linking capability"),
         "{error}"

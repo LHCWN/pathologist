@@ -1867,9 +1867,9 @@ pub(super) fn lower_pair_initializer(
         .into_iter()
         .zip([*first_value, *second_value])
     {
-        let desc = program.types.get(ty).desc.as_ref().clone();
-        if modeled_container_desc(ctx, &desc) {
-            if let Some(elements) = Elements::for_field(program, ctx, pair, name, &desc) {
+        let desc = program.types.get(ty).desc.as_ref();
+        if modeled_container_desc(ctx, desc) {
+            if let Some(elements) = Elements::for_field(program, ctx, pair, name, desc) {
                 let handled = lower_operation(program, ctx, source, clause, |program, ctx| {
                     if node_is_from_ignored_macro(ctx, clause) {
                         return true;
@@ -1968,18 +1968,30 @@ pub(super) fn copy_pair_fields(
         else {
             continue;
         };
-        let dst_desc = program.types.get(dst_ty).desc.as_ref().clone();
-        let src_desc = program.types.get(src_ty).desc.as_ref().clone();
-        if modeled_container_desc(ctx, &dst_desc) && modeled_container_desc(ctx, &src_desc) {
-            let from = Elements::for_field(program, ctx, src_pair, name, &src_desc);
-            let to = Elements::for_field(program, ctx, dst_pair, name, &dst_desc);
+        let (both_modeled, both_pointers) = {
+            let dst_desc = program.types.get(dst_ty).desc.as_ref();
+            let src_desc = program.types.get(src_ty).desc.as_ref();
+            (
+                modeled_container_desc(ctx, dst_desc) && modeled_container_desc(ctx, src_desc),
+                dst_desc.is_pointer_like() && src_desc.is_pointer_like(),
+            )
+        };
+        if both_modeled {
+            let from = {
+                let desc = program.types.get(src_ty).desc.as_ref();
+                Elements::for_field(program, ctx, src_pair, name, desc)
+            };
+            let to = {
+                let desc = program.types.get(dst_ty).desc.as_ref();
+                Elements::for_field(program, ctx, dst_pair, name, desc)
+            };
             if let (Some(from), Some(to)) = (from, to) {
-                copy_container_elements(program, ctx, node, from, to);
+                copy_container_elements(program, ctx, node, from, &to);
                 copied = true;
             }
             continue;
         }
-        if !(dst_desc.is_pointer_like() && src_desc.is_pointer_like()) {
+        if !both_pointers {
             continue;
         }
         let (dst_base, src_base) = *bases.get_or_insert_with(|| {
@@ -2901,9 +2913,9 @@ impl Elements {
                     if let Some(var) = lookup_var_node(program, ctx, source, base) {
                         if let Some(pair) = pair_type(program, var) {
                             if let Some((_, ty)) = field_in_pair(program, pair, name) {
-                                let desc = program.types.get(ty).desc.as_ref().clone();
+                                let desc = program.types.get(ty).desc.as_ref();
                                 if let Some(elements) =
-                                    Self::for_field(program, ctx, pair, name, &desc)
+                                    Self::for_field(program, ctx, pair, name, desc)
                                 {
                                     return Some(elements);
                                 }
@@ -3143,12 +3155,12 @@ impl Elements {
                     continue;
                 }
                 if let StoredValue::PairSecond(_, _, pair, _, member_ty) = &stored {
-                    let desc = program.types.get(*member_ty).desc.as_ref().clone();
-                    if let Some(from) = Elements::for_field(program, ctx, *pair, "second", &desc)
+                    let desc = program.types.get(*member_ty).desc.as_ref();
+                    if let Some(from) = Elements::for_field(program, ctx, *pair, "second", desc)
                         .filter(|from| ctx.container_models.get(from.class()).is_some())
                     {
                         lower_operation(program, ctx, source, value, |program, ctx| {
-                            copy_container_elements(program, ctx, value, from, inner.clone());
+                            copy_container_elements(program, ctx, value, from, inner);
                         });
                         continue;
                     }
@@ -3162,7 +3174,7 @@ impl Elements {
                     .filter(|from| ctx.container_models.get(from.class()).is_some())
                 {
                     lower_operation(program, ctx, source, value, |program, ctx| {
-                        copy_container_elements(program, ctx, value, from, inner.clone());
+                        copy_container_elements(program, ctx, value, from, inner);
                     });
                     continue;
                 }
@@ -3245,7 +3257,7 @@ fn store_nested_braced(
             ctx.container_models.get(from.class()).is_some() && a == b
         }) {
             lower_operation(program, ctx, source, node, |program, ctx| {
-                copy_container_elements(program, ctx, node, from, elements);
+                copy_container_elements(program, ctx, node, from, &elements);
             });
             return true;
         }
@@ -3257,7 +3269,7 @@ fn store_nested_braced(
         match copy_source {
             AllocatorCopySource::Cell(from) => {
                 lower_operation(program, ctx, source, node, |program, ctx| {
-                    copy_container_elements(program, ctx, node, from, elements);
+                    copy_container_elements(program, ctx, node, from, &elements);
                 });
             }
             AllocatorCopySource::Temporary(candidate) => {
@@ -3493,7 +3505,7 @@ pub(super) fn copy_into_range_var(
     let Some(to) = Elements::for_var(program, ctx, var) else {
         return;
     };
-    copy_container_elements(program, ctx, at, from, to);
+    copy_container_elements(program, ctx, at, from, &to);
 }
 
 /// A container value stored in another container: copy the inner element
@@ -3506,7 +3518,7 @@ fn copy_container_elements(
     ctx: &mut LowerContext,
     at: Node,
     from: Elements,
-    to: Elements,
+    to: &Elements,
 ) {
     let from_canonical = canonical_specialization(program, ctx, &from.instance);
     let to_canonical = canonical_specialization(program, ctx, &to.instance);
@@ -3525,7 +3537,7 @@ fn copy_container_elements(
         src: loaded,
     });
     if let (Some(from_deep), Some(to_deep)) = (from.nested(program, ctx), to.nested(program, ctx)) {
-        copy_container_elements(program, ctx, at, from_deep, to_deep);
+        copy_container_elements(program, ctx, at, from_deep, &to_deep);
     }
 }
 

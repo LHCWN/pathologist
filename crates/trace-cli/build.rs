@@ -1,10 +1,8 @@
 mod build_support;
 
-use build_support::{civil_from_days, parse_dirty, BuildMetadata};
+use build_support::{current_utc_date, git_output, parse_dirty, BuildMetadata};
 use std::env;
 use std::path::Path;
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     for name in [
@@ -62,21 +60,4 @@ fn collect() -> BuildMetadata {
 fn nonempty(value: String) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
-}
-
-fn git_output(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-fn current_utc_date() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
-    format!("{year:04}-{month:02}-{day:02}")
 }

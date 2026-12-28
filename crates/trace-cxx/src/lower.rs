@@ -578,6 +578,10 @@ pub fn build_program_with_jobs(
 
 /// Build a complete program for analysis, releasing merge-only indexes before
 /// finalization. Use `build_program_with_jobs` when more units will be merged.
+#[allow(
+    dead_code,
+    reason = "public analysis builder with configurable jobs used by tests and embedders"
+)]
 pub fn build_program_for_analysis_with_jobs(
     root: &Path,
     opts: &PreprocessOptions,
@@ -723,8 +727,7 @@ fn build_program_inner(
         let directory = trace_ir::canonicalize(directory);
         let system_paths = database
             .shared_system_paths()
-            .unwrap_or(&opts.system_include_paths)
-            .to_vec();
+            .unwrap_or(opts.system_include_paths.as_slice());
         let mut probe = crate::compiler_includes::CompilerIncludes::default();
         if opts.compiler_predefines || opts.compiler.is_some() {
             // Probe only languages that project units/headers can use, so a
@@ -802,7 +805,7 @@ fn build_program_inner(
                 &mut project_compiler_warnings,
             ))
         } else {
-            probe.for_project(&directory, &system_paths)
+            probe.for_project(&directory, system_paths)
         }
     } else {
         None
@@ -1993,7 +1996,7 @@ fn build_program_inner(
         "pch-merge-done: {:.1}s",
         pch_merge_t.elapsed().as_secs_f64()
     ));
-    let header_ir = Arc::new(header_ir_map);
+    let header_ir = header_ir_map;
 
     if jobs == 1 {
         pool.install(|| {
@@ -5444,7 +5447,7 @@ fn register_typedef_alias(
             let name = format!("{cls}::{alias}");
             program.types.register_alias_with_reference_kind(
                 &name,
-                desc,
+                &desc,
                 reference,
                 rvalue_reference,
             );
@@ -5463,12 +5466,9 @@ fn register_typedef_alias(
     }
     if ctx.is_cpp && ctx.ns_stack.iter().any(Option::is_some) {
         let qual = ctx.qualify(&alias);
-        program.types.register_alias_with_reference_kind(
-            &qual,
-            desc.clone(),
-            reference,
-            rvalue_reference,
-        );
+        program
+            .types
+            .register_alias_with_reference_kind(&qual, &desc, reference, rvalue_reference);
         program.types.register_alias_qualification(&qual, cv);
         if let Some(spelling) = &type_spelling {
             program.types.set_alias_type_spelling(&qual, spelling);
@@ -5488,7 +5488,7 @@ fn register_typedef_alias(
     }
     program
         .types
-        .register_alias_with_reference_kind(&alias, desc, reference, rvalue_reference);
+        .register_alias_with_reference_kind(&alias, &desc, reference, rvalue_reference);
     if ctx.is_cpp {
         program.types.register_alias_qualification(&alias, cv);
     }
@@ -6560,7 +6560,7 @@ fn lower_struct_specifier(
         // The C++ spelling of a struct that keeps its C tag still names it.
         program.types.register_alias(
             &tag.spelling,
-            TypeDesc::Struct {
+            &TypeDesc::Struct {
                 name: reg_name.clone(),
                 fields: Vec::new(),
             },
@@ -6581,16 +6581,16 @@ fn lower_struct_specifier(
         } else {
             program.types.declare_struct(&reg_name);
         }
-        let derived = reg_name.clone();
+        let derived = reg_name.as_str();
         let anonymous_in =
             (has_body && ctx.in_anonymous_namespace()).then(|| node_span(program, ctx, node).file);
         if let Some(file) = anonymous_in {
-            program.mark_class_anonymous(&derived, file);
+            program.mark_class_anonymous(derived, file);
         }
         if class_specifier_is_final(source, node) {
             match anonymous_in {
-                Some(file) => program.mark_anonymous_class_final(&derived, file),
-                None => program.mark_class_final(&derived),
+                Some(file) => program.mark_anonymous_class_final(derived, file),
+                None => program.mark_class_final(derived),
             }
         }
         // Only the primary template records its parameters: a partial or
@@ -6609,7 +6609,7 @@ fn lower_struct_specifier(
             && source[node.end_byte()..].trim_start().starts_with(';');
         let in_template = ctx.template_depth.get() > 0;
         let modeled_template =
-            in_template && is_primary_template && ctx.container_models.get(&derived).is_some();
+            in_template && is_primary_template && ctx.container_models.get(derived).is_some();
         let path: Vec<Node> =
             if in_template && (has_bases || is_forward_declaration || modeled_template) {
                 ancestors(ctx, node).collect()
@@ -6635,9 +6635,7 @@ fn lower_struct_specifier(
             .and_then(|t| t.cached_field("parameters"));
         if in_template && is_primary_template {
             if let Some(params) = params.or_else(|| enclosing_template_parameters(node)) {
-                container_elements::record_template_defaults(
-                    program, ctx, source, &derived, params,
-                );
+                container_elements::record_template_defaults(program, ctx, source, derived, params);
             }
         }
         let mut own_template = params
@@ -6702,7 +6700,7 @@ fn lower_struct_specifier(
                             .cloned()
                             .unwrap_or_else(|| ctx.namespace_scope());
                         program.add_template_base(
-                            &derived,
+                            derived,
                             qualified,
                             &declaration_scope,
                             is_dependent,
@@ -6730,9 +6728,9 @@ fn lower_struct_specifier(
                         }
                     }
                     if let Some(file) = anonymous_in {
-                        program.add_anonymous_base(&derived, file, &resolved_base);
+                        program.add_anonymous_base(derived, file, &resolved_base);
                     }
-                    program.add_inheritance(&derived, &resolved_base);
+                    program.add_inheritance(derived, &resolved_base);
                 }
             }
         }
@@ -6742,7 +6740,7 @@ fn lower_struct_specifier(
             let anonymous_in = ctx
                 .in_anonymous_namespace()
                 .then(|| node_span(program, ctx, node).file);
-            program.add_class_template_fact(&derived, anonymous_in, &own_template);
+            program.add_class_template_fact(derived, anonymous_in, &own_template);
         }
         // What a concrete templated base reaches through its parameters is a
         // base too, and member lookups in the rest of this unit see it. The
@@ -6753,7 +6751,7 @@ fn lower_struct_specifier(
             for (spelling, declaration_scope) in concrete_template_bases {
                 crate::template_bases::add_parameter_bases(
                     program,
-                    &derived,
+                    derived,
                     &spelling,
                     &declaration_scope,
                     (file, unit),
@@ -7740,7 +7738,7 @@ fn register_class_prototypes(
         let Some((base, member)) = target.rsplit_once("::") else {
             continue;
         };
-        if last_segment_of(base) == member {
+        if trace_ir::last_qualified_segment(base) == member {
             let base =
                 declared_class_in_scope(program, ctx, base).unwrap_or_else(|| base.to_owned());
             if program
@@ -7953,7 +7951,7 @@ fn lower_class_definitions(
             *member
         };
         if member_function(ctx, source, member)
-            .is_some_and(|(_, name)| name == last_segment_of(cls_qual))
+            .is_some_and(|(_, name)| name == trace_ir::last_qualified_segment(cls_qual))
         {
             note_constructor_declaration(program, ctx, source, member, cls_qual);
         }
@@ -8897,7 +8895,7 @@ fn register_member_prototype(
             variadic: shape.variadic,
             non_deduced_pack,
             pack_positions: shape.pack_positions,
-            is_explicit_constructor: short == last_segment_of(cls_qual)
+            is_explicit_constructor: short == trace_ir::last_qualified_segment(cls_qual)
                 && explicitly_declared_constructor(program, ctx, source, node),
             defaulted_in_class: false,
             is_deleted: false,
@@ -9313,7 +9311,7 @@ fn lower_function_signature(
             variadic: shape.variadic,
             pack_positions: shape.pack_positions,
             is_explicit_constructor: eff_class.as_ref().is_some_and(|class| {
-                last_segment_of(class) == last_segment_of(&name)
+                trace_ir::last_qualified_segment(class) == trace_ir::last_qualified_segment(&name)
                     && explicitly_declared_constructor(program, ctx, source, node)
             }),
             // `A() = default;` in its class: not user-provided (C++17 aggregates).
@@ -11014,7 +11012,7 @@ fn c_utils_singleton(
     spelled: &str,
 ) -> Option<CUtilsSingleton> {
     let template = outermost_template(spelled)?;
-    let shared = match last_type_segment(&template) {
+    let shared = match trace_ir::last_qualified_segment(&template) {
         "DelayedSingleton" => true,
         "Singleton" | "DelayedRefSingleton" => false,
         _ => return None,
@@ -11067,7 +11065,7 @@ fn call_result_among(
                     "template_function" | "qualified_identifier"
                 )
                 && (is_std_smart_ptr_name(&name)
-                    || matches!(last_type_segment(&name), "sptr" | "wptr"))
+                    || matches!(trace_ir::last_qualified_segment(&name), "sptr" | "wptr"))
             {
                 let raw = normalize_spacing(node_text(source, &func));
                 // The whole callee must name a concrete, supported wrapper:
@@ -12274,7 +12272,7 @@ fn weak_ptr_upgrade(program: &Program, name: &str, method: &str) -> Option<Strin
     if !is_undefined_wrapper(program, name, &cls) {
         return None;
     }
-    let last = last_type_segment(&cls);
+    let last = trace_ir::last_qualified_segment(&cls);
     let &(_, _, strong) = WEAK_PTR_UPGRADES
         .iter()
         .find(|(weak, upgrade, _)| *weak == last && *upgrade == method)?;
@@ -12647,7 +12645,7 @@ fn from_this_result(
     // receiver's class declares; `enable_shared_from_this<C>::` the base's own.
     let raw_qualifier = qualifier;
     let qualifier = receiver_lookup_name(qualifier);
-    let names_base = last_type_segment(&qualifier) == ENABLE_SHARED_FROM_THIS;
+    let names_base = trace_ir::last_qualified_segment(&qualifier) == ENABLE_SHARED_FROM_THIS;
     // The receiver's class, and its instantiation as the call site spells it
     // (`Shared<M>` for `Shared<M> *p`), whose arguments a class template's
     // dependent base is substituted with.
@@ -12955,27 +12953,28 @@ fn select_from_this_level(
             let Some(target) = imported_start(program, ctx, start, cur, import) else {
                 continue;
             };
-            let found = if last_type_segment(&target.class) == ENABLE_SHARED_FROM_THIS {
-                match target.instance {
-                    Some(_) => Imported(target),
-                    // The base without its argument binds no class: the
-                    // importing class's own ancestry gives it.
-                    None => Standard,
-                }
-            } else {
-                match from_this_selection(
-                    program,
-                    ctx,
-                    &target,
-                    method,
-                    object_is_const,
-                    object_is_rvalue,
-                    memo,
-                ) {
-                    Standard => Imported(target),
-                    other => other,
-                }
-            };
+            let found =
+                if trace_ir::last_qualified_segment(&target.class) == ENABLE_SHARED_FROM_THIS {
+                    match target.instance {
+                        Some(_) => Imported(target),
+                        // The base without its argument binds no class: the
+                        // importing class's own ancestry gives it.
+                        None => Standard,
+                    }
+                } else {
+                    match from_this_selection(
+                        program,
+                        ctx,
+                        &target,
+                        method,
+                        object_is_const,
+                        object_is_rvalue,
+                        memo,
+                    ) {
+                        Standard => Imported(target),
+                        other => other,
+                    }
+                };
             match found {
                 Hidden => return Hidden,
                 HiddenConst => hidden_const = true,
@@ -13267,7 +13266,7 @@ fn takes_no_arguments(program: &Program, id: FnId) -> bool {
 /// that base: `cls` itself when it is the base (`enable_shared_from_this<M>
 /// &r`), else the nearest class of its ancestry naming it as a base.
 fn from_this_base(program: &Program, cls: &str) -> Option<(String, String)> {
-    if last_type_segment(cls) == ENABLE_SHARED_FROM_THIS {
+    if trace_ir::last_qualified_segment(cls) == ENABLE_SHARED_FROM_THIS {
         return Some((cls.to_owned(), cls.to_owned()));
     }
     program
@@ -13276,7 +13275,7 @@ fn from_this_base(program: &Program, cls: &str) -> Option<(String, String)> {
         .find_map(|(cls, _)| {
             program
                 .base_names(cls)
-                .find(|base| last_type_segment(base) == ENABLE_SHARED_FROM_THIS)
+                .find(|base| trace_ir::last_qualified_segment(base) == ENABLE_SHARED_FROM_THIS)
                 .map(|base| (cls.to_owned(), base.to_owned()))
         })
 }
@@ -13364,7 +13363,8 @@ fn import_target(
     if let Some(global) = head.strip_prefix("::") {
         let class = declared_class_of(program, global).or_else(|| {
             let lookup = receiver_lookup_name(global);
-            (last_type_segment(&lookup) == ENABLE_SHARED_FROM_THIS).then(|| lookup.into_owned())
+            (trace_ir::last_qualified_segment(&lookup) == ENABLE_SHARED_FROM_THIS)
+                .then(|| lookup.into_owned())
         })?;
         return Some((class, spelled_instantiation(program, global, global)));
     }
@@ -13390,7 +13390,7 @@ fn import_target(
         scope = scope.rsplit_once("::").map_or("", |(parent, _)| parent);
     }
     let lookup = receiver_lookup_name(head);
-    (last_type_segment(&lookup) == ENABLE_SHARED_FROM_THIS).then(|| {
+    (trace_ir::last_qualified_segment(&lookup) == ENABLE_SHARED_FROM_THIS).then(|| {
         (
             lookup.into_owned(),
             spelled_instantiation(program, head, head),
@@ -13417,7 +13417,9 @@ fn qualifier_in_class_scope(
         if let Some(class) = declared_class_of(program, &candidate) {
             return Some((class, spelled_instantiation(program, &candidate, name)));
         }
-        if !bare.contains("::") && last_type_segment(&receiver_lookup_name(cur)) == bare {
+        if !bare.contains("::")
+            && trace_ir::last_qualified_segment(&receiver_lookup_name(cur)) == bare
+        {
             // An injected name spells no scope; the resolved class supplies
             // it, so substitution finds the template from any caller
             // (`p->H<M>::` on an `n::H<M> *p` is `n::H<M>`).
@@ -13455,7 +13457,8 @@ fn declared_class_of(program: &Program, name: &str) -> Option<String> {
                 return None;
             };
             let class = receiver_lookup_name(name);
-            (last_type_segment(&class) == ENABLE_SHARED_FROM_THIS).then(|| class.into_owned())
+            (trace_ir::last_qualified_segment(&class) == ENABLE_SHARED_FROM_THIS)
+                .then(|| class.into_owned())
         })
 }
 
@@ -13465,7 +13468,7 @@ fn declared_class_of(program: &Program, name: &str) -> Option<String> {
 fn is_standard_from_this_declaration(program: &Program, base: &str, id: FnId) -> bool {
     let name = &program.symbols.function(id).name;
     name.rsplit_once("::").is_none_or(|(cls, _)| {
-        last_type_segment(cls) == ENABLE_SHARED_FROM_THIS
+        trace_ir::last_qualified_segment(cls) == ENABLE_SHARED_FROM_THIS
             || cls == base
             || program.derives_from(base, cls)
     })
@@ -13489,12 +13492,17 @@ fn from_this_held_class(
     let instance = start.instance.as_deref();
     let templates = unit_templates(program, ctx);
     let reached = |spelling: &str, scope: &str| {
-        if last_type_segment(&receiver_lookup_name(spelling)) == ENABLE_SHARED_FROM_THIS {
+        if trace_ir::last_qualified_segment(&receiver_lookup_name(spelling))
+            == ENABLE_SHARED_FROM_THIS
+        {
             return Some(spelling.to_owned());
         }
         crate::template_bases::substituted_bases(program, spelling, scope, templates)
             .into_iter()
-            .find(|base| last_type_segment(&receiver_lookup_name(base)) == ENABLE_SHARED_FROM_THIS)
+            .find(|base| {
+                trace_ir::last_qualified_segment(&receiver_lookup_name(base))
+                    == ENABLE_SHARED_FROM_THIS
+            })
     };
     let held_argument = |spelling: &str| -> Option<String> {
         let [arg]: [String; 1] = template_arguments(spelling).try_into().ok()?;
@@ -13541,7 +13549,7 @@ fn from_this_held_class(
 /// arguments then decide a [`from_this_call`]'s result, so a spelling of it
 /// keeps them (`Shared<M> *p`).
 fn template_reaches_from_this(program: &Program, ctx: &LowerContext, cls: &str) -> bool {
-    if last_type_segment(cls) == ENABLE_SHARED_FROM_THIS {
+    if trace_ir::last_qualified_segment(cls) == ENABLE_SHARED_FROM_THIS {
         return true;
     }
     if program.class_templates.is_empty() && program.anonymous_class_templates.is_empty() {
@@ -13562,7 +13570,7 @@ fn template_reaches_from_this(program: &Program, ctx: &LowerContext, cls: &str) 
         };
         for base in &template.dependent_bases {
             let head = receiver_lookup_name(base);
-            if last_type_segment(&head) == ENABLE_SHARED_FROM_THIS {
+            if trace_ir::last_qualified_segment(&head) == ENABLE_SHARED_FROM_THIS {
                 return true;
             }
             if depth < MAX_FROM_THIS_BASE_DEPTH && seen.insert(head.clone().into_owned()) {
@@ -14208,7 +14216,7 @@ fn factory_constructed_class(
     }
     if !SMART_PTR_FACTORIES
         .iter()
-        .any(|factory| text.contains(last_type_segment(factory.name)))
+        .any(|factory| text.contains(trace_ir::last_qualified_segment(factory.name)))
     {
         return None;
     }
@@ -14242,8 +14250,8 @@ fn standard_library_class(spelled: &str) -> Option<String> {
     let (_, indirection) = split_pointer_suffix(class);
     if !indirection.is_empty()
         || class.ends_with(']')
-        || is_fundamental_type_name(last_type_segment(bare))
-        || last_type_segment(bare) == "nullptr_t"
+        || is_fundamental_type_name(trace_ir::last_qualified_segment(bare))
+        || trace_ir::last_qualified_segment(bare) == "nullptr_t"
     {
         return None;
     }
@@ -14270,7 +14278,9 @@ fn static_factory_class(
         return None;
     }
     let scope = static_member_call_scope(ctx, source, func, member)?;
-    if !scope.is_template_id || last_type_segment(&outermost_template(&scope.spelled)?) != wrapper {
+    if !scope.is_template_id
+        || trace_ir::last_qualified_segment(&outermost_template(&scope.spelled)?) != wrapper
+    {
         return None;
     }
     // `static_call_scope` already rejected a dependent spelling.
@@ -15097,7 +15107,7 @@ fn register_template_return(
     let Some(class_name) = class.cached_field("name") else {
         return;
     };
-    if node_text(source, &class_name) != last_type_segment(owner) {
+    if node_text(source, &class_name) != trace_ir::last_qualified_segment(owner) {
         return;
     }
     let Some(params) = template.cached_field("parameters") else {
@@ -21274,7 +21284,8 @@ fn enumerator_type(
     // Enum-shaped only: a type-cased scope and an ALL_CAPS value
     // (`SceneMode::CAPTURE`). An out-of-tree namespace's constant
     // (`ext::kFooPtr`, `std::cout`) keeps its unknown type.
-    let type_cased = last_type_segment(scope).starts_with(|c: char| c.is_ascii_uppercase());
+    let type_cased =
+        trace_ir::last_qualified_segment(scope).starts_with(|c: char| c.is_ascii_uppercase());
     let all_caps = member.chars().any(|c| c.is_ascii_uppercase())
         && member
             .chars()
@@ -24264,7 +24275,7 @@ fn lower_designated_subobjects(
                         let name = node_text(source, &name_node);
                         let cls = match selected.desc.as_ref() {
                             TypeDesc::Struct { name, .. } | TypeDesc::Union { name, .. } => {
-                                name.clone()
+                                name.as_str()
                             }
                             _ => {
                                 valid = false;
@@ -24274,7 +24285,7 @@ fn lower_designated_subobjects(
                         let fields = if at_root {
                             elements.clone()
                         } else {
-                            initializer_subobjects(program, ctx, &selected, &cls, span)
+                            initializer_subobjects(program, ctx, &selected, cls, span)
                         };
                         if let Some(index) = fields
                             .iter()
@@ -24292,7 +24303,7 @@ fn lower_designated_subobjects(
                         } else {
                             // A union's positional list contains only its first
                             // member; a designator may name any declared member.
-                            let tid = program.types.class_type_id(&cls).unwrap_or_else(|| {
+                            let tid = program.types.class_type_id(cls).unwrap_or_else(|| {
                                 program.types.intern(selected.desc.as_ref().clone())
                             });
                             let Some(fid) = program.types.field_id_by_name(tid, name) else {
@@ -24303,7 +24314,7 @@ fn lower_designated_subobjects(
                             let layout = program.types.get(tid).layout.fields[&fid].clone();
                             let location = node_span(program, ctx, designator);
                             selected = initializer_field(
-                                program, ctx, &selected, &cls, fid, &layout, location,
+                                program, ctx, &selected, cls, fid, &layout, location,
                             );
                         }
                         at_root = false;
@@ -24963,7 +24974,8 @@ fn lower_omitted_member_defaults(
 }
 
 fn names_class_or_base(name: &str, class: &str) -> bool {
-    receiver_lookup_name(class) == name || !name.contains("::") && last_segment_of(class) == name
+    receiver_lookup_name(class) == name
+        || !name.contains("::") && trace_ir::last_qualified_segment(class) == name
 }
 
 /// Defaults of an object a body builds run at the construction. Their reparsed
@@ -25222,10 +25234,6 @@ fn holds_no_address(value: Node) -> bool {
     )
 }
 
-fn last_segment_of(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
-}
-
 fn node_has_compound_body(node: Node) -> bool {
     node.children(&mut node.walk())
         .any(|c| c.cached_kind() == "compound_statement")
@@ -25388,7 +25396,7 @@ fn same_signature_loosely(program: &Program, a: FnId, b: FnId) -> bool {
             }
             (TypeDesc::Ptr(a), TypeDesc::Ptr(b)) => same_type(a, b),
             (TypeDesc::Struct { name: a, .. }, TypeDesc::Struct { name: b, .. }) => {
-                last_type_segment(a) == last_type_segment(b)
+                trace_ir::last_qualified_segment(a) == trace_ir::last_qualified_segment(b)
             }
             _ => a == b,
         }
@@ -26095,7 +26103,7 @@ fn is_owning_pointer(cls: &str) -> bool {
 /// recognised by the `operator->` it declares (#64).
 fn is_std_smart_ptr_name(cls: &str) -> bool {
     matches!(
-        last_type_segment(cls),
+        trace_ir::last_qualified_segment(cls),
         "shared_ptr" | "unique_ptr" | "weak_ptr"
     )
 }
@@ -27856,12 +27864,12 @@ fn constructed_class_in_scope(program: &Program, ctx: &LowerContext, name: &str)
     if let Some(TypeDesc::Struct { name, .. }) = local_alias(ctx, name) {
         return program.types.is_struct_declared(name).then(|| name.clone());
     }
-    let last = last_type_segment(name);
+    let last = trace_ir::last_qualified_segment(name);
     find_in_scope(program, ctx, name, |candidate, _| {
         let is_constructor = candidate
             .strip_suffix(last)
             .and_then(|scope| scope.strip_suffix("::"))
-            .is_some_and(|scope| last_type_segment(scope) == last);
+            .is_some_and(|scope| trace_ir::last_qualified_segment(scope) == last);
         if names_function(program, ctx, candidate) && !is_constructor {
             return Some(None);
         }
@@ -28706,7 +28714,7 @@ fn record_initializer_element_origins(
 /// Declared field names of the struct type behind `base`, in order.
 fn positional_struct_fields(program: &Program, base: VarId) -> Vec<Option<String>> {
     let ty = program.symbols.variable(base).type_id;
-    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref().clone() else {
+    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref() else {
         return Vec::new();
     };
     if name.is_empty() {
@@ -28714,7 +28722,7 @@ fn positional_struct_fields(program: &Program, base: VarId) -> Vec<Option<String
     }
     let Some(tid) = program
         .types
-        .type_id_by_tag(&name, trace_ir::TypeKind::Struct)
+        .type_id_by_tag(name, trace_ir::TypeKind::Struct)
     else {
         return Vec::new();
     };
@@ -28730,12 +28738,12 @@ fn positional_struct_fields(program: &Program, base: VarId) -> Vec<Option<String
 
 fn field_id_for(program: &Program, base: VarId, fname: &str) -> Option<trace_ir::FieldId> {
     let ty = program.symbols.variable(base).type_id;
-    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref().clone() else {
+    let TypeDesc::Struct { name, .. } = program.types.get(ty).desc.as_ref() else {
         return None;
     };
     let tid = program
         .types
-        .type_id_by_tag(&name, trace_ir::TypeKind::Struct)?;
+        .type_id_by_tag(name, trace_ir::TypeKind::Struct)?;
     program.types.field_id_by_name(tid, fname)
 }
 
@@ -35151,7 +35159,7 @@ fn spelled_type_cv(
     // the wrapper itself is read as one.
     if spelled.contains('<') && peel_outer_declarator(spelled).is_none() {
         let head = type_name_before_template(spelled).trim();
-        let seg = last_type_segment(head).trim();
+        let seg = trace_ir::last_qualified_segment(head).trim();
         if matches!(
             seg,
             "shared_ptr" | "unique_ptr" | "weak_ptr" | "sptr" | "wptr"
@@ -38826,10 +38834,6 @@ fn type_name_before_template(raw: &str) -> &str {
         Some(i) => s[..i].trim(),
         None => s,
     }
-}
-
-fn last_type_segment(qual: &str) -> &str {
-    qual.rsplit("::").next().unwrap_or(qual)
 }
 
 /// `std::function<Sig>` / `::std::function<Sig>` is a callable wrapper:

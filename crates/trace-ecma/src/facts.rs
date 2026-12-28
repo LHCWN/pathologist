@@ -201,10 +201,6 @@ impl EcmaFacts {
         id
     }
 
-    pub fn module_id(&self, key: &str) -> Option<EcmaModuleId> {
-        self.module_by_key.get(key).copied()
-    }
-
     pub(crate) fn add_function(&mut self, info: EcmaFunctionInfo) {
         self.functions.insert(info.fn_id, info);
     }

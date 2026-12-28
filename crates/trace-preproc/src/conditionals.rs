@@ -52,6 +52,10 @@ pub enum ArmOutcome {
 
 impl ArmOutcome {
     #[must_use]
+    #[allow(
+        dead_code,
+        reason = "public condition-outcome label used by reports and tests"
+    )]
     pub fn as_str(self) -> &'static str {
         match self {
             ArmOutcome::Taken => "taken",

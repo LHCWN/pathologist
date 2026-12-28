@@ -32,6 +32,10 @@ pub struct ExportOptions {
 }
 
 impl ExportOptions {
+    #[allow(
+        dead_code,
+        reason = "public minimal export constructor used by integration tests and embedders"
+    )]
     pub fn minimal(output: PathBuf) -> Self {
         Self {
             output,
@@ -114,7 +118,7 @@ pub fn export_to_sqlite_with_bridge_facts(
                 opts.trace_version,
                 SCHEMA_VERSION,
                 program.root.display().to_string(),
-                chrono_lite_now(),
+                crate::unix_timestamp_secs(),
                 options_json
             ],
         )?;
@@ -164,14 +168,6 @@ pub fn export_to_sqlite_with_bridge_facts(
     }
     fs::rename(&temp, &opts.output)?;
     Ok(())
-}
-
-fn chrono_lite_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}", dur.as_secs())
 }
 
 fn export_files(conn: &Connection, program: &Program) -> Result<()> {

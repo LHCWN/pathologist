@@ -1,8 +1,12 @@
-//! Pure helpers shared by `build.rs` and its unit tests. Everything that
-//! touches the environment, the clock or `git` lives in `build.rs`, so the
-//! test binary that includes this file compiles none of it.
+//! Build-identity helpers shared by the `trace-cli` and `trace-capi` build
+//! scripts and the CLI's unit tests. Clock and git helpers are excluded from
+//! test builds, which cover only the pure helpers.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::process::Command;
+#[cfg(not(test))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct BuildMetadata {
     pub commit: String,
@@ -58,6 +62,25 @@ pub fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
     year += i64::from(month <= 2);
     (year, month, day)
+}
+
+#[cfg(not(test))]
+pub fn git_output(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(not(test))]
+pub fn current_utc_date() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[cfg(test)]

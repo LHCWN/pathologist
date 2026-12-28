@@ -21,6 +21,10 @@ pub enum RenderFormat {
 
 impl RenderFormat {
     /// Parse `text` (default), `json`, `graphviz`, or `mermaid`.
+    #[allow(
+        dead_code,
+        reason = "public render-format parser used by tests and embedders"
+    )]
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "text" => Ok(Self::Text),
@@ -33,6 +37,10 @@ impl RenderFormat {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "public render-format label used by tests and embedders"
+    )]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
@@ -322,7 +330,7 @@ fn render_text(
         }
     }
 
-    for &(root, depth) in &graph.order.clone() {
+    for &(root, depth) in &graph.order {
         if depth == 0 && !seen.contains(&root) {
             walk(
                 root, 0, None, &children, &mut seen, label, &mut buf, &mut out,

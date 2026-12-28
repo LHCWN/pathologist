@@ -15,7 +15,7 @@ mod span;
 mod symbol;
 mod types;
 
-pub use call_name::CallName;
+pub use call_name::{last_qualified_segment, CallName};
 pub use cfg::*;
 pub use container_models::*;
 pub use cpp_type_names::*;

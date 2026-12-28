@@ -14,7 +14,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use trace_db::{MultiInstance, SequencingMarker, INDEXES_V8, SCHEMA_VERSION, TABLES_V8};
 mod linking;
 
@@ -180,10 +179,11 @@ fn site_keys(
 fn require_reads(conn: &Connection, path: &Path, reads: &[(&str, &str)]) -> Result<()> {
     for (table, query) in reads {
         conn.prepare(query).map_err(|error| {
-            anyhow::anyhow!(
+            let message = format!(
                 "missing snapshot linking capability in {} ({table}): {error}; re-analyze the input with the current trace version",
                 path.display()
-            )
+            );
+            anyhow::Error::new(error).context(message)
         })?;
     }
     Ok(())
@@ -927,13 +927,14 @@ pub(super) fn link_native_snapshots<P: AsRef<Path>>(
     }
 
     if output.exists() {
-        if let Ok(out_canon) = output.canonicalize() {
-            if seen_inputs.contains(&out_canon) {
-                bail!(
-                    "output database '{}' matches an input database; cannot overwrite an active input database",
-                    output.display()
-                );
-            }
+        let out_canon = output
+            .canonicalize()
+            .with_context(|| format!("failed to access output database {}", output.display()))?;
+        if seen_inputs.contains(&out_canon) {
+            bail!(
+                "output database '{}' matches an input database; cannot overwrite an active input database",
+                output.display()
+            );
         }
     }
 
@@ -2171,7 +2172,7 @@ pub(super) fn link_native_snapshots<P: AsRef<Path>>(
                 env!("CARGO_PKG_VERSION"),
                 SCHEMA_VERSION,
                 target_root,
-                chrono_lite_now(),
+                trace_db::unix_timestamp_secs(),
                 options_json
             ],
         )?;
@@ -2346,13 +2347,6 @@ pub(super) fn link_native_snapshots<P: AsRef<Path>>(
         .with_context(|| format!("failed to publish merged database {}", output.display()))?;
 
     Ok(report)
-}
-
-fn chrono_lite_now() -> String {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}", dur.as_secs())
 }
 
 #[cfg(test)]

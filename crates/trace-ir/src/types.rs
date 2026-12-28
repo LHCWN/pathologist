@@ -272,10 +272,6 @@ static EMPTY_FIELDS: std::sync::LazyLock<IndexMap<FieldId, FieldLayout>> =
     std::sync::LazyLock::new(IndexMap::new);
 
 impl TypeFields {
-    pub fn new() -> Self {
-        Self(None)
-    }
-
     pub fn clear(&mut self) {
         self.0 = None;
     }
@@ -1111,6 +1107,10 @@ impl TypeTable {
     /// shares: answered by address when this table holds the same
     /// allocation, which is the common case when a unit re-merges a header
     /// whose types it already imported through another header.
+    #[allow(
+        dead_code,
+        reason = "public Arc-based type interning API used by tests and embedders"
+    )]
     pub fn intern_arc(&mut self, desc: &Arc<TypeDesc>) -> TypeId {
         if !canonicalize_may_rewrite(desc) {
             if let Some(&id) = self.by_ptr.0.get(&(Arc::as_ptr(desc) as usize)) {
@@ -1334,10 +1334,6 @@ impl TypeTable {
         self.prelude_id(&TypeDesc::Int)
     }
 
-    pub fn double(&self) -> TypeId {
-        self.prelude_id(&TypeDesc::Double)
-    }
-
     /// The placeholder a lookup that resolves nothing falls back to.
     pub fn unknown(&self) -> TypeId {
         self.prelude_id(&TypeDesc::Unknown)
@@ -1349,26 +1345,22 @@ impl TypeTable {
 
     /// Record a typedef alias (`typedef void (*fn_t)(int);` → `fn_t`) so that
     /// later declarations using the bare alias keep their pointer-ness.
-    pub fn register_alias(&mut self, alias: &str, desc: TypeDesc) {
-        self.register_alias_ref(alias, &desc);
+    pub fn register_alias(&mut self, alias: &str, desc: &TypeDesc) {
+        self.register_alias_ref(alias, desc);
     }
 
     pub fn register_alias_ref(&mut self, alias: &str, desc: &TypeDesc) {
         self.register_alias_ref_with_reference(alias, desc, false);
     }
 
-    pub fn register_alias_with_reference(&mut self, alias: &str, desc: TypeDesc, reference: bool) {
-        self.register_alias_ref_with_reference(alias, &desc, reference);
-    }
-
     pub fn register_alias_with_reference_kind(
         &mut self,
         alias: &str,
-        desc: TypeDesc,
+        desc: &TypeDesc,
         reference: bool,
         rvalue_reference: bool,
     ) {
-        self.register_alias_ref_with_reference_kind(alias, &desc, reference, rvalue_reference);
+        self.register_alias_ref_with_reference_kind(alias, desc, reference, rvalue_reference);
     }
 
     pub fn register_alias_ref_with_reference(
@@ -1509,19 +1501,6 @@ impl TypeTable {
         self.enumerators.insert(name, tag);
     }
 
-    pub fn note_integer_enumerator(&mut self, name: String, tag: Option<Arc<str>>) {
-        self.note_enumerator(name, tag);
-    }
-
-    pub fn is_integer_enumerator(&self, name: &str) -> bool {
-        self.integer_enumerator_tag(name).is_some()
-    }
-
-    pub fn integer_enumerator_tag(&self, name: &str) -> Option<Option<&str>> {
-        self.enumerator_tag(name)
-            .filter(|tag| tag.is_none_or(|tag| self.enum_is_scoped(tag) != Some(true)))
-    }
-
     /// The tag of a known enumerator, if its enum has a name.
     pub fn enumerator_tag(&self, name: &str) -> Option<Option<&str>> {
         self.enumerators.get(name).map(Option::as_deref)
@@ -1529,14 +1508,6 @@ impl TypeTable {
 
     pub fn note_enum_tag(&mut self, name: String, scoped: bool) {
         self.enum_tags.insert(name, scoped);
-    }
-
-    pub fn note_integer_enum(&mut self, name: String) {
-        self.note_enum_tag(name, false);
-    }
-
-    pub fn is_integer_enum(&self, name: &str) -> bool {
-        self.enum_is_scoped(name) == Some(false)
     }
 
     /// Whether a known enum is scoped and thus lacks implicit integer promotion.
@@ -3096,9 +3067,9 @@ mod tests {
             name: name.into(),
             fields: Vec::new(),
         };
-        types.register_alias("ns::A", alias("ns::H<ns::X<int>>"));
-        types.register_alias("ns::B", alias("ns::H<int>::Inner<int>"));
-        types.register_alias("ns::C", alias("ns::H"));
+        types.register_alias("ns::A", &alias("ns::H<ns::X<int>>"));
+        types.register_alias("ns::B", &alias("ns::H<int>::Inner<int>"));
+        types.register_alias("ns::C", &alias("ns::H"));
         assert_eq!(types.declared_class("ns::A").as_deref(), Some("ns::H"));
         assert_eq!(types.declared_class("ns::B"), None);
         assert_eq!(types.declared_class("ns::C").as_deref(), Some("ns::H"));
@@ -3489,7 +3460,10 @@ mod tests {
         let t = TypeTable::new();
         assert_eq!(t.get(t.void()).desc.as_ref(), &TypeDesc::Void);
         assert_eq!(t.get(t.int()).desc.as_ref(), &TypeDesc::Int);
-        assert_eq!(t.get(t.double()).desc.as_ref(), &TypeDesc::Double);
+        assert_eq!(
+            t.get(t.prelude_id(&TypeDesc::Double)).desc.as_ref(),
+            &TypeDesc::Double
+        );
         assert_eq!(t.get(t.unknown()).desc.as_ref(), &TypeDesc::Unknown);
     }
 
@@ -3693,8 +3667,8 @@ mod tests {
     #[test]
     fn merging_enum_names_shares_the_source_layer() {
         let mut header = TypeTable::new();
-        header.note_integer_enum("ns::E".to_owned());
-        header.note_integer_enumerator("ns::A".to_owned(), Some("ns::E".into()));
+        header.note_enum_tag("ns::E".to_owned(), false);
+        header.note_enumerator("ns::A".to_owned(), Some("ns::E".into()));
         header.note_enumerator("ns::E::A".to_owned(), Some("ns::E".into()));
         header.note_enum_tag("ns::Scoped".to_owned(), true);
         header.note_enumerator("ns::Scoped::B".to_owned(), Some("ns::Scoped".into()));
@@ -3704,10 +3678,6 @@ mod tests {
 
         assert_eq!(dst.enum_is_scoped("ns::E"), Some(false));
         assert_eq!(dst.enum_is_scoped("ns::Scoped"), Some(true));
-        assert!(dst.is_integer_enum("ns::E"));
-        assert!(!dst.is_integer_enum("ns::Scoped"));
-        assert!(dst.is_integer_enumerator("ns::A"));
-        assert!(!dst.is_integer_enumerator("ns::Scoped::B"));
         assert_eq!(dst.enumerator_tag("ns::A"), Some(Some("ns::E")));
         assert_eq!(dst.enumerator_tag("ns::E::A"), Some(Some("ns::E")));
         assert_eq!(
@@ -3736,7 +3706,7 @@ mod tests {
     #[test]
     fn alias_leaves_cover_every_scope_spelling() {
         let mut header = TypeTable::new();
-        header.register_alias("ns::Callback", TypeDesc::Ptr(Box::new(TypeDesc::Int)));
+        header.register_alias("ns::Callback", &TypeDesc::Ptr(Box::new(TypeDesc::Int)));
         assert!(header.may_name_alias("Callback"));
         assert!(header.may_name_alias("ns::Callback"));
         assert!(header.may_name_alias("other::Callback"));

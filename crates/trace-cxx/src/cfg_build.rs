@@ -6,7 +6,7 @@
 //! a block-local sequenced-before order. Semantics and limits:
 //! docs/USAGE.md, "Call sequencing (control-flow sidecar)".
 
-use super::{last_segment_of, node_span, operator_call, LowerContext, MAX_AST_WALK_DEPTH};
+use super::{node_span, operator_call, LowerContext, MAX_AST_WALK_DEPTH};
 use crate::node_metadata::NodeMetadata;
 use crate::parse::node_text;
 use rustc_hash::FxHashMap as HashMap;
@@ -890,7 +890,7 @@ fn event_kind(site: &CallSite) -> EventKind {
     if member.starts_with('~') {
         return EventKind::Destroy;
     }
-    let class = last_segment_of(scope);
+    let class = trace_ir::last_qualified_segment(scope);
     let class = class.split('<').next().unwrap_or(class);
     if class == member {
         EventKind::Construct

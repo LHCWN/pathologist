@@ -176,10 +176,10 @@ impl CompilerIncludes {
             append_system_paths(&mut flags, system_paths);
         }
         self.probe(
-            executable,
+            &executable,
             directory,
             language,
-            flags,
+            &flags,
             mode,
             unsupported_predefines,
         )
@@ -289,10 +289,10 @@ impl CompilerIncludes {
                 continue;
             };
             let c = self.probe(
-                executable.clone(),
+                &executable,
                 directory,
                 Language::C,
-                flags.clone(),
+                &flags,
                 DiscoveryMode {
                     includes: true,
                     predefines: false,
@@ -300,10 +300,10 @@ impl CompilerIncludes {
                 false,
             );
             let cpp = self.probe(
-                executable,
+                &executable,
                 directory,
                 Language::Cpp,
-                flags.clone(),
+                &flags,
                 DiscoveryMode {
                     includes: true,
                     predefines: false,
@@ -334,10 +334,10 @@ impl CompilerIncludes {
 
     fn probe(
         &mut self,
-        executable: PathBuf,
+        executable: &Path,
         directory: &Path,
         language: Language,
-        flags: Vec<String>,
+        flags: &[String],
         mode: DiscoveryMode,
         unsupported_predefines: bool,
     ) -> CompilerSearch {
@@ -368,10 +368,10 @@ impl CompilerIncludes {
         let environment_paths =
             environment_include_paths(directory, &environment[..INCLUDE_ENV.len()]);
         let key = (
-            executable.clone(),
+            executable.to_path_buf(),
             directory.to_path_buf(),
             language,
-            flags.clone(),
+            flags.to_vec(),
             environment,
             mode,
             unsupported_predefines,
@@ -381,14 +381,14 @@ impl CompilerIncludes {
             return search.clone();
         }
         let mut search = if !unsupported_predefines {
-            run_probe(&executable, directory, language, &flags, mode)
+            run_probe(executable, directory, language, flags, mode)
         } else {
             let mut search = if mode.includes {
                 run_probe(
-                    &executable,
+                    executable,
                     directory,
                     language,
-                    &flags,
+                    flags,
                     DiscoveryMode {
                         includes: true,
                         predefines: false,

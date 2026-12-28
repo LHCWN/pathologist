@@ -974,12 +974,6 @@ pub struct CallChain {
     pub edges: Vec<CallChainEdge>,
 }
 
-impl CallChain {
-    pub fn depth(&self) -> usize {
-        self.edges.len()
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct CallChainsResult {
     pub chains: Vec<CallChain>,
@@ -1404,7 +1398,7 @@ pub(crate) fn flow_nodes_of_variables(
         .prepare("SELECT EXISTS(SELECT 1 FROM flow_edges WHERE src_node = ?1 OR dst_node = ?1)")?;
     let mut touches_any = false;
     for &n in &starts {
-        if touches.query_row([n], |r| r.get::<_, i64>(0)).unwrap_or(0) != 0 {
+        if touches.query_row([n], |r| r.get::<_, i64>(0))? != 0 {
             touches_any = true;
             break;
         }

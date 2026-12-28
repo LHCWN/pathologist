@@ -267,7 +267,7 @@ impl CompilationDatabase {
             if !in_root || dep_roots.iter().any(|dep| file.starts_with(dep)) {
                 continue;
             }
-            match entry.options(directory.clone(), &file, overrides, wants_objects) {
+            match entry.options(&directory, &file, overrides, wants_objects) {
                 Ok((mut opts, output, args)) => {
                     let excluded_cli = include_searches
                         .as_ref()
@@ -400,17 +400,16 @@ impl CompilationDatabase {
             output: None,
         };
         // No synthetic source operand: trailing options must stay errors.
-        let parsed =
-            match entry.parse_options(directory.to_path_buf(), first, overrides, false, true) {
-                Ok((parsed, _, _)) => parsed,
-                Err(error) => {
-                    self.warnings.push(format!(
-                        "{}: {error}; using inferred configuration",
-                        path.display()
-                    ));
-                    return;
-                }
-            };
+        let parsed = match entry.parse_options(directory, first, overrides, false, true) {
+            Ok((parsed, _, _)) => parsed,
+            Err(error) => {
+                self.warnings.push(format!(
+                    "{}: {error}; using inferred configuration",
+                    path.display()
+                ));
+                return;
+            }
+        };
         self.shared_configuration = Some(SharedConfiguration {
             path: path.clone(),
             probe_args: compiler_args[1..].to_vec(),
@@ -530,7 +529,7 @@ impl Entry {
     /// `directory` and `file` are already resolved against the database.
     fn options(
         self,
-        directory: PathBuf,
+        directory: &Path,
         file: &Path,
         overrides: &PreprocessOptions,
         wants_output: bool,
@@ -542,7 +541,7 @@ impl Entry {
 
     fn parse_options(
         self,
-        directory: PathBuf,
+        directory: &Path,
         file: &Path,
         overrides: &PreprocessOptions,
         wants_output: bool,
@@ -565,11 +564,11 @@ impl Entry {
                     .as_deref()
                     .or_else(|| crate::link_commands::command_output(&args).map(Path::new))
                     .filter(|path| crate::link_commands::is_object(path))
-                    .map(|path| trace_ir::resolve_against(&directory, path))
+                    .map(|path| trace_ir::resolve_against(directory, path))
             })
             .flatten();
         let mut opts = overrides.clone();
-        opts.working_directory = Some(directory.clone());
+        opts.working_directory = Some(directory.to_path_buf());
         opts.strict_include_search = true;
         let driver_idx = driver_index(&args);
         if args[driver_idx].starts_with('-') && driver_idx == 0 {
@@ -1371,7 +1370,7 @@ mod review_tests {
             output: None,
         }
         .options(
-            trace_ir::canonicalize(dir.path()),
+            &trace_ir::canonicalize(dir.path()),
             &trace_ir::canonicalize(&file),
             &PreprocessOptions::new(),
             true,
@@ -1524,7 +1523,7 @@ mod review_tests {
             ]),
         }
         .options(
-            trace_ir::canonicalize(dir.path()),
+            &trace_ir::canonicalize(dir.path()),
             &trace_ir::canonicalize(&file),
             &PreprocessOptions::new(),
             true,

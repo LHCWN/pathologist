@@ -305,9 +305,17 @@ impl CallSourceIndex {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "public CallSourceIndex size API used by tests and embedders"
+    )]
     pub fn len(&self) -> usize {
         self.len
     }
+    #[allow(
+        dead_code,
+        reason = "public CallSourceIndex size API used by integration tests and embedders"
+    )]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -1345,8 +1353,12 @@ impl Program {
         let mut out = vec![root.to_string()];
         let mut i = 0;
         while i < out.len() {
-            let cur = out[i].clone();
-            for &index in self.derived_by_class.get(&cur).into_iter().flatten() {
+            for &index in self
+                .derived_by_class
+                .get(out[i].as_str())
+                .into_iter()
+                .flatten()
+            {
                 let derived = &self.inheritance[index].0;
                 if !out.iter().any(|c| c == derived) {
                     out.push(derived.clone());
@@ -1363,12 +1375,12 @@ impl Program {
         let mut out = vec![root.to_string()];
         let mut i = 0;
         while i < out.len() {
-            let cur = out[i].clone();
+            let cur = out[i].as_str();
             i += 1;
-            if stops(&cur) {
+            if stops(cur) {
                 continue;
             }
-            for &index in self.derived_by_class.get(&cur).into_iter().flatten() {
+            for &index in self.derived_by_class.get(cur).into_iter().flatten() {
                 let derived = &self.inheritance[index].0;
                 if !out.iter().any(|c| c == derived) {
                     out.push(derived.clone());

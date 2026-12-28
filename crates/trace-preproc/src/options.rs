@@ -1,3 +1,4 @@
+// korsai-ignore-file[unwired-code]: PreprocessOptions builders are public configuration API used by integration tests and embedders
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -445,11 +446,6 @@ impl SourceCache {
     #[must_use]
     pub fn text(&self, path: &Path) -> Option<&Arc<str>> {
         self.texts.get(path)
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.texts.is_empty()
     }
 
     /// Whether `path` is a key of this cache that names no file on disk.

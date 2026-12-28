@@ -342,9 +342,9 @@ fn unrelated_field(node: Node<'_>, source: &str, program: &Program) -> bool {
     }
     if let Some(access) = node.parent().filter(|n| n.kind() == "field_expression") {
         if access.child_by_field_name("field") == Some(node)
-            && !access
+            && access
                 .child_by_field_name("argument")
-                .is_some_and(|base| base.kind() == "this")
+                .is_none_or(|base| base.kind() != "this")
         {
             return false;
         }

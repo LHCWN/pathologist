@@ -31,6 +31,14 @@ macro_rules! row_id {
     };
 }
 
+/// Seconds since the Unix epoch as a decimal string for `analysis_run.created_at`.
+pub fn unix_timestamp_secs() -> String {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}", duration.as_secs())
+}
+
 mod ecma;
 mod export;
 mod filter;

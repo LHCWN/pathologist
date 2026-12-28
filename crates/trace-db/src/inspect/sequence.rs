@@ -1717,8 +1717,8 @@ impl Builder<'_, '_> {
             } else {
                 true
             };
-            if let Some(kind) = shown.boundary.clone() {
-                self.boundary(frame, event, &kind, Some(target), None);
+            if let Some(kind) = shown.boundary.as_deref() {
+                self.boundary(frame, event, kind, Some(target), None);
             }
             if inline {
                 let variants = self.loader.cfgs_of(target.fn_id)?;
