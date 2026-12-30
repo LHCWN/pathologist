@@ -3468,6 +3468,295 @@ int other(ani_env *env) {{ ani_namespace *ns; env->FindNamespace("other", &ns); 
     }
 
     #[test]
+    fn ani_namespace_descriptor_recovers_builder_chain_and_keeps_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = include_str!("../../../tests/fixtures/ani_namespace_descriptor/native.cpp");
+        for (name, source) in [
+            (
+                "builder.h",
+                include_str!("../../../tests/fixtures/ani_namespace_descriptor/builder.h"),
+            ),
+            (
+                "demo.ets",
+                include_str!("../../../tests/fixtures/ani_namespace_descriptor/demo.ets"),
+            ),
+            ("native.cpp", fixture),
+        ] {
+            std::fs::write(dir.path().join(name), source).unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        let run = pipeline.run(dir.path()).unwrap();
+        let mut linked: Vec<_> = run
+            .ani
+            .bridges
+            .iter()
+            .map(|bridge| {
+                let ecma = run.programs.ecma.as_ref().unwrap();
+                let cxx = &run.programs.cxx.as_ref().unwrap().program;
+                (
+                    ecma.facts
+                        .function(bridge.arkts)
+                        .unwrap()
+                        .qualified_name
+                        .clone(),
+                    cxx.symbols.function(bridge.cxx).name.clone(),
+                    bridge.owner.clone(),
+                    bridge.registration.line,
+                    bridge.registration.col,
+                    bridge.signature.clone(),
+                )
+            })
+            .collect();
+        linked.sort();
+        assert_eq!(
+            linked,
+            [
+                (
+                    "demo.get".into(),
+                    "ANI_GetWithCallback".into(),
+                    "demo".into(),
+                    41,
+                    9,
+                    Some("C{std.core.String}C{std.core.Function2}C{std.core.Options}:".into()),
+                ),
+                (
+                    "demo.get".into(),
+                    "ANI_GetWithPromise".into(),
+                    "demo".into(),
+                    42,
+                    9,
+                    Some("C{std.core.String}C{std.core.Options}:".into()),
+                ),
+                (
+                    "demo.getSync".into(),
+                    "ANI_GetSync".into(),
+                    "demo".into(),
+                    43,
+                    9,
+                    None,
+                ),
+                (
+                    "demo.getSyncWithUniqueId".into(),
+                    "ANI_GetSyncWithUniqueId".into(),
+                    "demo".into(),
+                    44,
+                    9,
+                    None,
+                ),
+            ],
+            "{:?}",
+            run.ani
+        );
+        assert!(run.ani.diagnostics.is_empty(), "{:?}", run.ani);
+
+        let plain = fixture.replace(
+            "SignatureBuilder get_SignatureBuilder {};",
+            "SignatureBuilder get_SignatureBuilder;",
+        );
+        std::fs::write(dir.path().join("native.cpp"), plain).unwrap();
+        assert_eq!(pipeline.run(dir.path()).unwrap().ani.bridges.len(), 4);
+
+        let unresolved = fixture.replace(
+            "getWithPromise_SignatureStr.c_str()",
+            "unsupportedSignature()",
+        );
+        std::fs::write(dir.path().join("native.cpp"), unresolved).unwrap();
+        let partial = pipeline.run(dir.path()).unwrap();
+        let mut native: Vec<_> = partial
+            .ani
+            .bridges
+            .iter()
+            .map(|bridge| {
+                partial
+                    .programs
+                    .cxx
+                    .as_ref()
+                    .unwrap()
+                    .program
+                    .symbols
+                    .function(bridge.cxx)
+                    .name
+                    .clone()
+            })
+            .collect();
+        native.sort();
+        assert_eq!(
+            native,
+            [
+                "ANI_GetSync".to_owned(),
+                "ANI_GetSyncWithUniqueId".to_owned()
+            ],
+            "{:?}",
+            partial.ani
+        );
+        assert!(
+            partial
+                .ani
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("ambiguous ArkTS native declaration demo.get")),
+            "{:?}",
+            partial.ani
+        );
+    }
+
+    #[test]
+    fn ani_namespace_descriptor_rejects_unverified_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = include_str!("../../../tests/fixtures/ani_namespace_descriptor/builder.h");
+        let managed = include_str!("../../../tests/fixtures/ani_namespace_descriptor/demo.ets");
+        let fixture = include_str!("../../../tests/fixtures/ani_namespace_descriptor/native.cpp");
+        std::fs::write(dir.path().join("builder.h"), header).unwrap();
+        std::fs::write(dir.path().join("demo.ets"), managed).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+        let run = |source: &str| {
+            std::fs::write(dir.path().join("native.cpp"), source).unwrap();
+            pipeline.run(dir.path()).unwrap()
+        };
+        assert_eq!(run(fixture).ani.bridges.len(), 4);
+        let shadowed = fixture.replace(
+            "using namespace arkts::ani_signature;",
+            "namespace lookalike {\n\
+             class Namespace { public: std::string Descriptor() const; };\n\
+             class Builder { public: static Namespace BuildNamespace(std::string_view fullName); };\n\
+             }\n\
+             using namespace lookalike;",
+        );
+        for (label, source) in [
+            ("shadowed builder", shadowed),
+            (
+                "descriptor reassignment",
+                fixture.replace(
+                    "    ani_namespace *ns;",
+                    "    namespaceDescriptor = \"other\";\n    ani_namespace *ns;",
+                ),
+            ),
+            (
+                "descriptor escape",
+                fixture
+                    .replace(
+                        "static int ANI_GetWithCallback(",
+                        "void inspect(const std::string &);\nstatic int ANI_GetWithCallback(",
+                    )
+                    .replace(
+                        "    ani_namespace *ns;",
+                        "    inspect(namespaceDescriptor);\n    ani_namespace *ns;",
+                    ),
+            ),
+            (
+                "descriptor alias",
+                fixture.replace(
+                    "    ani_namespace *ns;",
+                    "    const std::string &alias = namespaceDescriptor;\n    ani_namespace *ns;",
+                ),
+            ),
+        ] {
+            let output = run(&source);
+            assert!(output.ani.bridges.is_empty(), "{label}: {:?}", output.ani);
+            assert!(
+                output
+                    .ani
+                    .diagnostics
+                    .iter()
+                    .any(|message| message.contains("unsupported ANI registration")),
+                "{label}: {:?}",
+                output.ani
+            );
+        }
+    }
+
+    #[test]
+    fn ani_namespace_descriptor_rejects_conflicting_configured_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = include_str!("../../../tests/fixtures/ani_namespace_descriptor/builder.h");
+        let managed = include_str!("../../../tests/fixtures/ani_namespace_descriptor/demo.ets");
+        let fixture = include_str!("../../../tests/fixtures/ani_namespace_descriptor/native.cpp");
+        std::fs::write(dir.path().join("builder.h"), header).unwrap();
+        std::fs::write(dir.path().join("demo.ets"), managed).unwrap();
+        std::fs::write(dir.path().join("native.cpp"), fixture).unwrap();
+        let write_commands = |entries: Vec<serde_json::Value>| {
+            std::fs::write(
+                dir.path().join("compile_commands.json"),
+                serde_json::to_vec(&entries).unwrap(),
+            )
+            .unwrap();
+        };
+        let command = |file: &str, extra: Option<&str>| {
+            let mut arguments = vec!["c++".to_string()];
+            if let Some(extra) = extra {
+                arguments.push(extra.to_string());
+            }
+            arguments.extend(["-c".into(), file.into(), "-o".into(), format!("{file}.o")]);
+            serde_json::json!({
+                "directory": dir.path(),
+                "file": file,
+                "arguments": arguments,
+            })
+        };
+        let pipeline = Pipeline::new(PipelineConfig {
+            bridges: vec![BridgeSpec::new(BridgeKind::Ani)],
+            ..PipelineConfig::all().with_jobs(1)
+        });
+
+        let owner_variant = fixture.replace(
+            "    Namespace myNamespace = Builder::BuildNamespace(\"demo\");",
+            "#ifdef OTHER\n    Namespace myNamespace = Builder::BuildNamespace(\"other\");\n#else\n    Namespace myNamespace = Builder::BuildNamespace(\"demo\");\n#endif",
+        );
+        std::fs::write(dir.path().join("native.cpp"), &owner_variant).unwrap();
+        write_commands(vec![
+            command("native.cpp", None),
+            command("native.cpp", Some("-DOTHER")),
+        ]);
+        let output = pipeline.run(dir.path()).unwrap();
+        assert!(output.ani.bridges.is_empty(), "{:?}", output.ani);
+        assert!(
+            output
+                .ani
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("no unique configured ANI registration source")),
+            "{:?}",
+            output.ani
+        );
+
+        std::fs::write(dir.path().join("native.cpp"), fixture).unwrap();
+        let builder_variant = header.replace(
+            "class Builder {\npublic:\n    static Namespace BuildNamespace(std::string_view fullName);\n};",
+            "class Builder {\npublic:\n#ifdef OTHER\n    static Namespace BuildNamespace(std::string_view fullName, int extra);\n#else\n    static Namespace BuildNamespace(std::string_view fullName);\n#endif\n};",
+        );
+        std::fs::write(dir.path().join("builder.h"), &builder_variant).unwrap();
+        std::fs::write(
+            dir.path().join("other.cpp"),
+            "#include \"builder.h\"\nint Other() { return 0; }\n",
+        )
+        .unwrap();
+        write_commands(vec![command("native.cpp", None)]);
+        let output = pipeline.run(dir.path()).unwrap();
+        assert_eq!(output.ani.bridges.len(), 4, "{:?}", output.ani);
+        write_commands(vec![
+            command("native.cpp", None),
+            command("other.cpp", Some("-DOTHER")),
+        ]);
+        let output = pipeline.run(dir.path()).unwrap();
+        assert!(output.ani.bridges.is_empty(), "{:?}", output.ani);
+        assert!(
+            output
+                .ani
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("unsupported ANI registration")),
+            "{:?}",
+            output.ani
+        );
+    }
+
+    #[test]
     fn napi_discards_overwritten_exports_and_ambiguous_module_names() {
         let dir = tempfile::tempdir().unwrap();
         let js = include_str!("../../../tests/fixtures/napi_bridge/demo.js");

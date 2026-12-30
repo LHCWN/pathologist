@@ -324,7 +324,7 @@ fn ani_arity(signature: &str) -> Option<usize> {
                 }
                 *rest = &rest[1..];
             }
-            b'C' | b'E' => {
+            b'C' | b'E' | b'P' => {
                 let (name, tail) = rest.strip_prefix('{')?.split_once('}')?;
                 if name.split('.').any(str::is_empty)
                     || name
@@ -478,6 +478,10 @@ mod tests {
     fn ani_overload_arity_requires_complete_nested_descriptors() {
         assert_eq!(
             ani_arity("X{A{C{std.core.String}}E{demo.Kind}}i:A{A{i}}"),
+            Some(2)
+        );
+        assert_eq!(
+            ani_arity("C{std.core.String}P{demo.Options}:X{C{std.core.Null}}"),
             Some(2)
         );
         for invalid in [

@@ -220,6 +220,26 @@ existing language-local format.
   A qualified owner argument must agree with the indexed binding.
   For lookups in header macros, the invocation site determines whether
   the owner is local to the invoking file.
+- A namespace lookup also admits one bounded descriptor-built form:
+  a local `Namespace` value initialized from
+  `arkts::ani_signature::Builder::BuildNamespace("literal")`, a local string
+  value initialized from that object's `Descriptor()`, and
+  `descriptor.c_str()` passed as the lookup's first argument. The builder and
+  descriptor calls must resolve directly at their original source positions to
+  unique, non-synthetic declarations with the expected builder and descriptor
+  types; the indexed builder result, descriptor value, `c_str()` temporary and
+  lookup argument must carry the same local variables. Each declaration or
+  configured definition must be backed by consistent configured source
+  variants. The locals must be single declarations; apart from the namespace
+  object's `Descriptor()` receiver and the string's `c_str()` argument, neither
+  may be used, reassigned, addressed or escaped before the lookup. A shadowed
+  lookalike builder or conflicting configured builder or owner definitions
+  leaves the owner unresolved. An unresolved descriptor form also leaves the
+  binder call unresolved, reporting `unsupported ANI registration at
+  FILE:LINE:COL (Namespace_BindNativeFunctions)`; conflicting configured
+  source variants report `no unique configured ANI registration source for
+  PATH`. Each table entry resolves independently, so an unresolved signature on
+  one entry does not suppress its ordinary siblings.
 - The normal path uses a lookup in the binder function. Two bounded helper
   forms are also supported within one translation unit. A direct helper
   may receive the environment and handle as parameters. Every observed
@@ -246,7 +266,14 @@ existing language-local format.
   `ani_native_function` with a literal member name, a literal signature
   (including adjacent C++ strings) or `nullptr`, and a named C++ implementation.
   A signature may also name a preceding file-scope `const` or `constexpr`
-  character array with a literal initializer. The unqualified name must occur
+  character array with a literal initializer, a stable local `std::string`
+  initialized from a literal or adjacent C++ strings and passed through
+  `c_str()`, or a local `std::string` initialized by
+  `BuildSignatureDescriptor()` on a stable default-constructed
+  `arkts::ani_signature::SignatureBuilder` that earlier receives only a fluent
+  chain of literal `Add*` and `SetReturn*` method calls. The builder declaration
+  or configured definition must be source-backed across observed variants. The
+  unqualified name must occur
   only at its declaration and in ANI signature slots in the configured TU.
   The C/C++ index
   supplies the preprocessed tokens and their original source positions for
