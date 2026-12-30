@@ -481,6 +481,125 @@ fn ani_bundle_connects_an_arkts_call_to_cpp_and_records_provenance() {
 }
 
 #[test]
+fn ani_namespace_descriptor_bundle_matches_offline_relink_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("src");
+    std::fs::create_dir(&source).unwrap();
+    for (name, contents) in [
+        (
+            "builder.h",
+            include_str!("../../../../tests/fixtures/ani_namespace_descriptor/builder.h"),
+        ),
+        (
+            "demo.ets",
+            include_str!("../../../../tests/fixtures/ani_namespace_descriptor/demo.ets"),
+        ),
+        (
+            "native.cpp",
+            include_str!("../../../../tests/fixtures/ani_namespace_descriptor/native.cpp"),
+        ),
+    ] {
+        std::fs::write(source.join(name), contents).unwrap();
+    }
+    let run = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mixed = dir.path().join("mixed");
+    run(trace()
+        .arg("analyze")
+        .arg(&source)
+        .arg("--ecma-all")
+        .arg("--bundle")
+        .arg(&mixed));
+    let cxx = dir.path().join("cxx.db");
+    run(trace()
+        .arg("analyze")
+        .arg(&source)
+        .arg("--emit-bridge-facts")
+        .arg("-o")
+        .arg(&cxx));
+    let ecma = dir.path().join("ecma.db");
+    run(trace()
+        .arg("analyze")
+        .arg(&source)
+        .args(["--languages", "ecma", "--emit-bridge-facts", "-o"])
+        .arg(&ecma));
+    std::fs::rename(&source, dir.path().join("hidden")).unwrap();
+    let offline = dir.path().join("offline");
+    run(trace()
+        .arg("merge")
+        .arg("--cxx")
+        .arg(&cxx)
+        .arg("--ecma")
+        .arg(&ecma)
+        .arg("--bundle")
+        .arg(&offline));
+    let rows = |bundle: &std::path::Path| {
+        let db = Connection::open(bundle.join("trace.meta.db")).unwrap();
+        let rows = db
+            .prepare(
+                "SELECT b.kind, b.caller_symbol_key, b.callee_symbol_key, s.owner,
+                        s.file_path, s.line, s.col, s.signature
+                 FROM language_bridges b JOIN bridge_sites s ON s.bridge_id=b.id
+                 ORDER BY s.line",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u32>(5)?,
+                    row.get::<_, u32>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    };
+    let mixed_rows = rows(&mixed);
+    assert_eq!(mixed_rows, rows(&offline));
+    assert_eq!(mixed_rows.len(), 4, "{mixed_rows:?}");
+    for (index, (member, native, signature)) in [
+        (
+            "get",
+            "ANI_GetWithCallback",
+            Some("C{std.core.String}C{std.core.Function2}C{std.core.Options}:"),
+        ),
+        (
+            "get",
+            "ANI_GetWithPromise",
+            Some("C{std.core.String}C{std.core.Options}:"),
+        ),
+        ("getSync", "ANI_GetSync", None),
+        ("getSyncWithUniqueId", "ANI_GetSyncWithUniqueId", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (kind, caller, callee, owner, path, line, col, got_signature) = &mixed_rows[index];
+        assert_eq!(kind, "ani");
+        assert!(caller.contains(&format!("#demo.{member}")), "{caller}");
+        assert!(callee.ends_with(&format!("#{native}@")), "{callee}");
+        assert_eq!(owner, "demo");
+        assert!(path.ends_with("native.cpp"));
+        assert_eq!(
+            (*line, *col, got_signature.as_deref()),
+            (41 + index as u32, 9, signature)
+        );
+    }
+}
+
+#[test]
 fn ani_requires_an_active_binding_with_a_unique_owner_and_implementation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("src");

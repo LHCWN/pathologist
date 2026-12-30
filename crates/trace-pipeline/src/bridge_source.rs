@@ -21,12 +21,15 @@ pub(crate) struct SourceViews {
     ani: bool,
     napi: bool,
     units: Mutex<BTreeMap<PathBuf, ObservedSource>>,
+    non_builder_files: Mutex<std::collections::HashSet<PathBuf>>,
 }
 
 #[derive(Debug)]
 struct ObservedSource {
     source: Option<ConfiguredSource>,
+    source_observed: bool,
     field_variants: Vec<ConfiguredSource>,
+    builder_variants: Vec<ConfiguredSource>,
 }
 
 impl trace_preproc::IndexedSourceObserver for SourceViews {
@@ -76,18 +79,43 @@ impl trace_preproc::IndexedSourceObserver for SourceViews {
                     && (part.contains("constexpr")
                         || (part.contains("const") && part.contains("char")))
             });
-        if !has_ani && !has_napi && !header {
+        let builder_candidate = self.ani
+            && (text.contains("BuildNamespace")
+                || text.contains("BuildSignatureDescriptor")
+                || text.contains("Namespace::Descriptor")
+                || (text.contains("Descriptor")
+                    && text.contains("Namespace")
+                    && (text.contains("class Namespace") || text.contains("struct Namespace"))));
+        if self.ani && !builder_candidate {
+            let mut seen = self.non_builder_files.lock().expect("indexed source views");
+            for path in &line_map.files {
+                let unit_path = path == unit;
+                let is_header = matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("h" | "hh" | "hpp" | "hxx" | "inc" | "inl")
+                );
+                if (unit_path || is_header) && !seen.contains(path) {
+                    seen.insert(path.clone());
+                }
+            }
+        }
+        if !has_ani && !has_napi && !header && !builder_candidate {
             return;
         }
-        let source = (has_ani || has_napi || owner_header).then(|| ConfiguredSource {
+        let source_observation = has_ani || has_napi || header;
+        let configured = || ConfiguredSource {
             text: text.clone(),
             line_map: line_map.clone(),
-        });
+        };
+        let source = (has_ani || has_napi || owner_header).then(configured);
+        let builder_source = builder_candidate.then(configured);
         let mut views = self.units.lock().expect("indexed source views");
         match views.entry(unit.to_path_buf()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(ObservedSource {
+                    source_observed: source_observation,
                     field_variants: source.iter().filter(|_| registry_field).cloned().collect(),
+                    builder_variants: builder_source.into_iter().collect(),
                     source,
                 });
             }
@@ -98,8 +126,18 @@ impl trace_preproc::IndexedSourceObserver for SourceViews {
                         observed.field_variants.push(view.clone());
                     }
                 }
-                if observed.source != source {
-                    observed.source = None;
+                if let Some(view) = builder_source {
+                    if !observed.builder_variants.contains(&view) {
+                        observed.builder_variants.push(view);
+                    }
+                }
+                if source_observation {
+                    if !observed.source_observed {
+                        observed.source = source;
+                        observed.source_observed = true;
+                    } else if observed.source != source {
+                        observed.source = None;
+                    }
                 }
             }
         }
@@ -112,6 +150,7 @@ impl SourceViews {
             ani,
             napi,
             units: Mutex::default(),
+            non_builder_files: Mutex::default(),
         }
     }
 
@@ -133,11 +172,32 @@ impl SourceViews {
             .map(|(path, observed)| (path.clone(), observed.field_variants.clone()))
             .collect()
     }
+
+    pub(crate) fn file_seen_without_builder_markers(&self, path: &Path) -> bool {
+        self.non_builder_files
+            .lock()
+            .expect("indexed source views")
+            .contains(path)
+    }
+
+    pub(crate) fn builder_units(&self) -> Vec<(PathBuf, Vec<ConfiguredSource>)> {
+        self.units
+            .lock()
+            .expect("indexed source views")
+            .iter()
+            .filter(|(_, observed)| !observed.builder_variants.is_empty())
+            .map(|(path, observed)| (path.clone(), observed.builder_variants.clone()))
+            .collect()
+    }
 }
 
 impl ConfiguredSource {
     pub(crate) fn parse(&self) -> Result<ParseResult, String> {
         parse_source_with_lang(self.text.clone(), SourceLang::Cpp)
+    }
+
+    pub(crate) fn has_file(&self, path: &Path) -> bool {
+        self.line_map.files.iter().any(|file| file == path)
     }
 
     pub(crate) fn position(&self, files: &BTreeMap<&Path, FileId>, node: Node<'_>) -> Option<Span> {
